@@ -269,11 +269,14 @@ namespace usb_pad
 		m_friction_effect.condition.center[0] = ClampS16(ff.u.condition.center);
 
 		if (!SDL_UpdateHapticEffect(m_haptic, m_friction_effect_id, &m_friction_effect))
+			Console.Warning("SDL_UpdateHapticEffect() for friction failed: %s", SDL_GetError());
+
+		if (!m_friction_effect_running)
 		{
-			if (!m_friction_effect_running && SDL_RunHapticEffect(m_haptic, m_friction_effect_id, SDL_HAPTIC_INFINITY))
+			if (SDL_RunHapticEffect(m_haptic, m_friction_effect_id, SDL_HAPTIC_INFINITY))
 				m_friction_effect_running = true;
 			else
-				Console.Error("SDL_UpdateHapticEffect() for friction failed: %s", SDL_GetError());
+				Console.Error("SDL_RunHapticEffect() for friction failed: %s", SDL_GetError());
 		}
 	}
 

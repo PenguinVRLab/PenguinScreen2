@@ -517,6 +517,7 @@ namespace VR::ModsMenu
 		out.written = placed;
 		out.removed = removals;
 		out.ok = true;
+		VR::Mods::NoteFilesChanged();
 		return out;
 	}
 }

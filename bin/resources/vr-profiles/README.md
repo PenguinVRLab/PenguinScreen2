@@ -12,20 +12,23 @@ read-only in a flatpak install.
 
 1. Copy the game's file into your **user profiles folder**. The emulator
    creates that folder on first use and leaves a short note in it, along with
-   a ready-to-edit copy of one shipped profile, `SLUS-20851.yaml` (Ace Combat
-   5). Because that copy is in your folder, it is the one in effect for that
-   game.
+   an example, `SLUS-20851.yaml.example` (Ace Combat 5). Only files that end
+   in `.yaml` are loaded, so the example changes nothing until you copy it to
+   `SLUS-20851.yaml`.
 2. Edit the copy. A user file overrides the shipped file for the same serial,
    whole file for whole file.
 3. A log line containing `user profile overrides shipped` confirms your copy
    is in effect. It appears whenever the profiles are loaded: when the
    emulator starts, and again after you change a profile file.
 
-To go back to the shipped profile, delete your copy. If you delete the seeded
-`SLUS-20851.yaml`, the emulator recreates it as a fresh copy of the shipped one,
-which gives the same result. While any copy of a game's profile is in your
-folder - including the untouched seed - updates to that game's shipped profile
-do not reach you until you delete it.
+To go back to the shipped profile, delete your copy. While your copy of a
+game's profile is in your folder, updates to that game's shipped profile do
+not reach you.
+
+Older versions put a live copy of `SLUS-20851.yaml` in your folder for you.
+If you never edited it, it is renamed to `SLUS-20851.yaml.old-seed` so the
+shipped profile applies again. If you edited it, it is yours and stays in
+effect.
 
 Every profile is checked at launch. An invalid file is reported in a dialog
 that names the file and the reason, and that one game falls back; other games
@@ -47,6 +50,21 @@ SLUS-20851:              # the disc serial; must match the file name
 screen, `stereo` adds per-eye depth, `immersive` adds a head-driven camera. It
 is a label: it does not switch anything on or off. A value outside those three
 rejects the profile.
+
+`tiers` names the views the profile offers, in any order: `screen`,
+`stereo` (depth), `immersive` (the screen with the profile's head tracking)
+and `projection` (world projection). This list is what the emulator uses;
+`tier` above is an older single value it does not read. The game starts in the
+highest view named, and the VR menu lists them all so you can pick another for
+that game. A view whose block is missing, or a word the emulator does not
+know, is skipped with a warning; the profile still loads. An older profile
+file with no `tiers` offers one view, the one it had before: the screen with
+head tracking if it has head tracking, else the screen with depth, else the
+screen.
+
+```yaml
+  tiers: [projection, immersive, stereo]
+```
 
 ### Mods that share a serial
 
@@ -116,6 +134,18 @@ profiles use this for menus and alternate camera views. Each rule has a `when`
 block that identifies the game state; leave those as shipped. The values you
 can adjust are each rule's own `separation` and `convergence`. A rule that
 leaves one out inherits the base value. The first matching rule wins.
+
+A rule can also carry `holdVsyncs`, a whole number of screen refreshes (60 a second
+on NTSC games, 50 on PAL) for which the rule stays in force after the game
+state it watches has ended. Some games end that state a moment before the
+picture changes, so a menu can show depth while it fades out; `holdVsyncs` covers
+that gap. It can be 0 to 120, and leaving it out means 0. With it, depth comes
+back that many refreshes later than without it, after the usual 3. A value
+that is not a whole number written in plain digits (such as `1.5`, `-1`, `030`
+or a list), a value out of range, a second `holdVsyncs` on the same rule, or a
+`holdVsyncs` on a rule that sets no values of its own, is reported in the log and
+ignored. A whole number in quotes, such as `"30"`, is read as that number.
+Loading a save state ends a hold: the rule is checked again at once.
 
 **`map: bands`** gives each depth range its own setting, so near objects and
 the distant world can both have comfortable depth at once:

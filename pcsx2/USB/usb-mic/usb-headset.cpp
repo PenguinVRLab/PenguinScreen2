@@ -28,6 +28,9 @@
 #include "USB/qemu-usb/qusb.h"
 #include "USB/qemu-usb/desc.h"
 #include "USB/qemu-usb/USBinternal.h"
+#ifdef ENABLE_VR
+#include "VR/VoiceMic.h"
+#endif
 #include "USB/usb-mic/audio.h"
 #include "USB/usb-mic/usb-headset.h"
 #include "USB/usb-mic/audiodev.h"
@@ -810,6 +813,10 @@ namespace usb_mic
 		std::string output_devname(USB::GetConfigString(si, port, TypeName(), "output_device_name"));
 		const s32 input_latency = USB::GetConfigInt(si, port, TypeName(), "input_latency", AudioDevice::DEFAULT_LATENCY);
 		const s32 output_latency = USB::GetConfigInt(si, port, TypeName(), "output_latency", AudioDevice::DEFAULT_LATENCY);
+#ifdef ENABLE_VR
+		input_devname = VR::VoiceMic::HeadsetInput(port, std::move(input_devname),
+			USB::ConfigKeyExists(si, port, TypeName(), "input_device_name"), &AudioDevice::GetInputDeviceList);
+#endif
 
 		if (!input_devname.empty())
 			s->audsrc = AudioDevice::CreateDevice(AUDIODIR_SOURCE, 1, std::move(input_devname), input_latency);

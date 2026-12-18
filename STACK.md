@@ -10,21 +10,21 @@ The source repo's `build.sh` probes these before configuring (building from
 source means a source checkout - that script is not part of the install kit).
 CMake minimums (from the build system itself):
 
-| Dependency | Minimum | Distro package usually OK? |
-|---|---|---|
-| libpng | 1.6.40 | recent distros yes |
-| libjpeg (turbo) | any | yes |
-| zlib, lz4, libwebp, fontconfig, curl, libpcap | any | yes |
-| zstd | 1.5.5 | yes |
-| freetype | 2.10 | yes |
-| ffmpeg (libavcodec/format/util/swscale/swresample) | 4.x+ | yes |
-| shaderc | any | yes |
-| **SDL3** | **3.2.6** | **often NO - build from source or vendor repo** |
-| **Qt6** (widgets/gui/network/svg/linguist tools) | **6.10.1** | **usually NO - Qt online installer or prefix build** |
-| **KDDockWidgets-qt6** | **2.3.0** | **NO - build from source** |
-| **ryml (rapidyaml)** | recent | **NO - build from source** |
-| **plutovg / plutosvg** | 1.1.0 / 0.0.7 | **NO - build from source** |
-| X11/XRandR, Wayland, extra-cmake-modules, libbacktrace | any | yes |
+| Dependency                                             | Minimum       | Distro package usually OK?                           |
+| ------------------------------------------------------ | ------------- | ---------------------------------------------------- |
+| libpng                                                 | 1.6.40        | recent distros yes                                   |
+| libjpeg (turbo)                                        | any           | yes                                                  |
+| zlib, lz4, libwebp, fontconfig, curl, libpcap          | any           | yes                                                  |
+| zstd                                                   | 1.5.5         | yes                                                  |
+| freetype                                               | 2.10          | yes                                                  |
+| ffmpeg (libavcodec/format/util/swscale/swresample)     | 4.x+          | yes                                                  |
+| shaderc                                                | any           | yes                                                  |
+| **SDL3**                                               | **3.2.6**     | **often NO - build from source or vendor repo**      |
+| **Qt6** (widgets/gui/network/svg/linguist tools)       | **6.10.1**    | **usually NO - Qt online installer or prefix build** |
+| **KDDockWidgets-qt6**                                  | **2.3.0**     | **NO - build from source**                           |
+| **ryml (rapidyaml)**                                   | recent        | **NO - build from source**                           |
+| **plutovg / plutosvg**                                 | 1.1.0 / 0.0.7 | **NO - build from source**                           |
+| X11/XRandR, Wayland, extra-cmake-modules, libbacktrace | any           | yes                                                  |
 
 For the newer-than-distro set: build each into one local prefix and pass
 `-DCMAKE_PREFIX_PATH=$HOME/deps` to that script (forwarded to cmake). The
@@ -70,6 +70,13 @@ commit-pinned module; from-source is the enthusiast path.
   in or you ask for it. Licences: Monado BSL-1.0, Mesa and libdrm MIT, Eigen
   MPL-2.0; the texts are installed beside the GPL
   (`share/licenses/<app-id>/`).
+- **RayNeo Air 3s glasses driver (PenguinLens) in that Monado**: BSL-1.0
+  (Copyright 2026, Patrick Carey). Its source is the public PenguinLens repository
+  (`https://github.com/PenguinVRLab/PenguinLens`) at the commit `flatpak/modules/30-monado.json`
+  pins; the build applies it to Monado with that repository's own `monado/apply-to-monado.py`,
+  builds the driver in (`XRT_BUILD_DRIVER_PENGUIN_RAYNEO`), installs the glasses' 2D tool,
+  `penguinlens-2d`, and installs its licence text beside the others
+  (`share/licenses/<app-id>/PENGUINLENS-LICENSE`).
 
 ## Host-side requirements (documented, never bundled)
 - OpenXR runtime: **WiVRn, the current Flathub release**. WiVRn bundles Monado as its runtime. The install is

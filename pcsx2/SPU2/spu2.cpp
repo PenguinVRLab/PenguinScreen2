@@ -11,6 +11,9 @@
 #include "MTGS.h"
 #include "R3000A.h"
 #include "VMManager.h"
+#ifdef ENABLE_VR
+#include "VR/SeatAudio.h"
+#endif
 
 #include "common/Error.h"
 
@@ -124,6 +127,9 @@ void SPU2::CreateOutputStream()
 	SPU2::UpdateOutputVolume();
 	s_output_stream->SetNominalRate(GetNominalRate());
 	s_output_stream->SetPaused(VMManager::GetState() == VMState::Paused);
+#ifdef ENABLE_VR
+	VR::SeatAudio::OpenSeatStreams(sample_rate, s_output_stream.get());
+#endif
 }
 
 void SPU2::UpdateSampleRate()
@@ -187,6 +193,9 @@ void SPU2::UpdateOutputVolume()
 	s_output_stream->SetOutputVolume(s_output_muted ?
 										 0 : (VMManager::GetTargetSpeed() == 1.0f ?
 										 	s_standard_volume : s_fast_forward_volume));
+#ifdef ENABLE_VR
+	VR::SeatAudio::FollowMainStream(s_output_stream.get(), false);
+#endif
 }
 
 void SPU2::SaveOutputVolume()
@@ -203,6 +212,9 @@ void SPU2::SaveOutputVolume()
 void SPU2::SetOutputPaused(bool paused)
 {
 	s_output_stream->SetPaused(paused);
+#ifdef ENABLE_VR
+	VR::SeatAudio::FollowMainStream(s_output_stream.get(), false);
+#endif
 }
 
 void SPU2::SetAudioCaptureActive(bool active)
@@ -251,13 +263,17 @@ void SPU2::OnTargetSpeedChanged()
 	if (!s_output_stream)
 		return;
 
-	if (!s_output_stream->IsStretchEnabled())
+	const bool emptied = !s_output_stream->IsStretchEnabled();
+	if (emptied)
 	{
 		s_output_stream->EmptyBuffer();
 		s_current_chunk_pos = 0;
 	}
 
 	s_output_stream->SetNominalRate(GetNominalRate());
+#ifdef ENABLE_VR
+	VR::SeatAudio::FollowMainStream(s_output_stream.get(), emptied);
+#endif
 
 	if (!s_output_muted)
 	{
@@ -272,6 +288,9 @@ void SPU2::OnTargetSpeedChanged()
 			s_output_stream->SetOutputVolume(s_fast_forward_volume);
 		}
 	}
+#ifdef ENABLE_VR
+	VR::SeatAudio::FollowMainStream(s_output_stream.get(), false);
+#endif
 }
 
 bool SPU2::Open()
@@ -304,6 +323,9 @@ void SPU2::Close()
 	FileLog("[%10d] SPU2 Close\n", Cycles);
 
 	s_output_stream.reset();
+#ifdef ENABLE_VR
+	VR::SeatAudio::CloseSeatStreams();
+#endif
 
 #ifdef PCSX2_DEVBUILD
 	WaveDump::Close();

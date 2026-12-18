@@ -9,9 +9,13 @@
 #include "VR/PadXR.h"
 #include "VR/WorldProjection.h"
 #include "VR/SplitState.h"
+#include "VR/SeatAudio.h"
 #include "VR/VRMods.h"
 #include "VR/VRProfileDB.h"
 #include "VR/VRManager.h"
+#include "VR/SceneGlue.h"
+#include "VR/VRBigPicture.h"
+#include "VR/VRRelaunch.h"
 #endif
 #include "CDVD/CDVD.h"
 #include "CDVD/IsoReader.h"
@@ -32,6 +36,7 @@
 #include "ImGui/FullscreenUI.h"
 #include "ImGui/ImGuiOverlays.h"
 #include "Input/InputManager.h"
+#include "Input/PortClaims.h"
 #include "IopBios.h"
 #include "MTGS.h"
 #include "MTVU.h"
@@ -187,6 +192,21 @@ static std::string s_title_en_replace;
 static u32 s_disc_crc;
 static u32 s_current_crc;
 static u32 s_elf_entry_point = 0xFFFFFFFFu;
+static GSTextureReplacements::LaunchPack s_launch_pack;
+static GSTextureReplacements::PackChoice s_pack_choice;
+
+static GSTextureReplacements::PackChoice ChooseTexturePack()
+{
+	std::string pack, source;
+	bool allow_only_pack = true;
+#ifdef ENABLE_VR
+	VR::ProfileDB::NamedPack named = VR::ProfileDB::TexturePackFor(s_disc_serial, s_disc_crc);
+	pack = std::move(named.pack);
+	source = std::move(named.source);
+	allow_only_pack = !VR::ProfileDB::HasConversion(s_disc_serial);
+#endif
+	return GSTextureReplacements::ChoosePack(s_disc_serial, s_disc_crc, s_launch_pack, pack, source, allow_only_pack);
+}
 static std::string s_elf_path;
 static std::pair<u32, u32> s_elf_text_range;
 static bool s_elf_executed = false;
@@ -207,7 +227,12 @@ static bool s_use_vsync_for_timing = false;
 
 static std::atomic<bool> s_online_locked{false};
 static std::atomic<bool> s_online_lock_forced{false};
+static std::atomic<bool> s_game_no_network{false};
 static std::atomic<u32> s_online_lock_refusals{0};
+static std::atomic<bool> s_cpu_faulted{false};
+static std::atomic<u32> s_cpu_fault_resume_refusals{0};
+static std::mutex s_cpu_fault_mutex;
+static std::string s_cpu_fault_what;
 static std::atomic<u32> s_vr_speed_refusals{0};
 static bool s_online_override_logged = false;
 
@@ -278,8 +303,19 @@ void VMManager::ResetResumeTimestamp()
 	s_session_resume_timestamp = static_cast<u64>(Common::Timer::GetCurrentValue());
 }
 
-void VMManager::SetState(VMState state)
+bool VMManager::SetState(VMState state)
 {
+	if (state == VMState::Running && HasCpuFaulted())
+	{
+		s_cpu_fault_resume_refusals.fetch_add(1, std::memory_order_relaxed);
+		Console.Warning("(VMManager) Resume refused: the game has crashed (%s). Close the game, reset it or load a state.",
+			GetCpuFaultDescription().c_str());
+		Host::AddIconOSDMessage("CpuFault", ICON_FA_TRIANGLE_EXCLAMATION,
+			TRANSLATE_STR("VMManager", "The game has crashed and cannot resume. Close the game, reset it or load a state."),
+			Host::OSD_WARNING_DURATION);
+		return false;
+	}
+
 	const VMState old_state = s_state.load(std::memory_order_acquire);
 	pxAssert(state != VMState::Initializing && state != VMState::Shutdown);
 	SetTimerResolutionIncreased(state == VMState::Running);
@@ -321,6 +357,12 @@ void VMManager::SetState(VMState state)
 	{
 		Cpu->ExitExecution();
 	}
+	return true;
+}
+
+bool VMManager::IsTexturePackName(std::string_view name)
+{
+	return GSTextureReplacements::IsPackFolderName(name) || GSTextureReplacements::IsPackBaseName(name);
 }
 
 bool VMManager::HasValidVM()
@@ -647,6 +689,7 @@ void VMManager::LoadCoreSettings(SettingsInterface& si)
 {
 	SettingsLoadWrapper slw(si);
 	EmuConfig.LoadSave(slw);
+	PortClaims::ApplyToConfig(EmuConfig);
 	Patch::ApplyPatchSettingOverrides();
 
 	EnforceAchievementsChallengeModeSettings();
@@ -701,6 +744,9 @@ bool VMManager::HasAnyBindingsForPad(const SettingsInterface& si, u32 port)
 
 void VMManager::WarnAboutUnconfiguredController()
 {
+	if (PortClaims::IsPadClaimed(0))
+		return;
+
 	std::unique_lock<std::mutex> lock = Host::GetSettingsLock();
 	SettingsInterface* si = Host::GetSettingsInterface();
 	if (!si || HasAnyBindingsForPad(*si, 0))
@@ -713,12 +759,18 @@ void VMManager::WarnAboutUnconfiguredController()
 #ifdef ENABLE_VR
 static void ApplyProfileTextures()
 {
+	GSTextureReplacements::PackChoice now = ChooseTexturePack();
+	if (!GSTextureReplacements::SamePack(now, s_pack_choice))
+	{
+		s_pack_choice = now;
+		if (GSTextureReplacements::SetPackChoice(std::move(now)) && MTGS::IsOpen())
+			MTGS::RunOnGSThread(&GSTexturePackChoiceChanged);
+	}
 	const VR::ProfileDB::Profile* p = s_disc_serial.empty() ? nullptr : VR::ProfileDB::Lookup(s_disc_serial, s_disc_crc);
-	GSTextureReplacements::SetWantedPack(p ? p->textures.pack : std::string());
 	if (!p || !p->textures.classic_names.value_or(false) || s_classic_defaults_user_overridden)
 		return;
 	const std::string dir = Path::Combine(Path::Combine(EmuFolders::Textures, s_disc_serial), "replacements");
-	if (!GSTextureReplacements::SelectPackDirectory(dir, p->textures.pack, nullptr).has_value())
+	if (!GSTextureReplacements::SelectPackDirectory(dir, s_pack_choice.wanted, nullptr, s_pack_choice.allow_only_pack).has_value())
 		return;
 	EmuConfig.GS.LoadTextureReplacements = true;
 	EmuConfig.GS.ClassicTextureNames = true;
@@ -728,7 +780,48 @@ static void ApplyProfileTextures()
 	{
 		s_logged = key;
 		Console.WriteLn(fmt::format("(VR) Textures: {} — the profile's textures.classicNames turns Classic (pre-4034) names and "
-									"replacements on (pack: {}).", s_disc_serial, p->textures.pack.empty() ? "the only one there" : p->textures.pack));
+									"replacements on (pack: {}).", s_disc_serial, s_pack_choice.wanted.empty() ? "the only one there" : s_pack_choice.wanted));
+	}
+}
+#endif
+
+#ifdef ENABLE_VR
+static void ApplyModOverclock()
+{
+	if (s_disc_serial.empty())
+		return;
+	SettingsInterface* gsi = Host::Internal::GetGameSettingsLayer();
+	const std::vector<std::string> patches_off =
+		gsi ? gsi->GetStringList(Patch::PATCHES_CONFIG_SECTION, Patch::PATCH_DISABLE_CONFIG_KEY) : std::vector<std::string>();
+	const std::optional<VR::Mods::ShippedRate> shipped = VR::Mods::ShippedOverclock(s_disc_serial, s_disc_crc,
+		VR::Mods::NetModeFor(s_disc_serial, EmuConfig.DEV9.EthEnable), patches_off);
+	std::optional<int> per_game;
+	if (gsi && gsi->ContainsValue("EmuCore/Speedhacks", "EECycleRate"))
+		per_game = gsi->GetIntValue("EmuCore/Speedhacks", "EECycleRate", 0);
+	const int before = EmuConfig.Speedhacks.EECycleRate;
+	const int rate = VR::Mods::ResolveEECycleRate(per_game, shipped ? std::optional<int>(shipped->rate) : std::nullopt, before);
+	EmuConfig.Speedhacks.EECycleRate = static_cast<s8>(std::clamp(rate, -3, 3));
+	static std::string s_logged;
+	const std::string key = fmt::format("{}:{:08X}:{}:{}:{}", s_disc_serial, s_disc_crc, rate, per_game.has_value(), shipped.has_value());
+	if (shipped.has_value() && s_logged != key)
+	{
+		s_logged = key;
+		Console.WriteLn(fmt::format("(VR) Mods: shipped EE cycle rate {} from '{}'; {} (EE cycle rate now {}).", shipped->rate,
+			shipped->name, per_game.has_value() ? fmt::format("the game's own Properties value {} wins", per_game.value()) :
+												  std::string("no Properties value for this game, so it applies"), rate));
+	}
+	if (!shipped.has_value() && EmuConfig.DEV9.EthEnable)
+	{
+		const std::optional<VR::Mods::ShippedRate> offline =
+			VR::Mods::ShippedOverclock(s_disc_serial, s_disc_crc, VR::Mods::NetMode::Offline, patches_off);
+		const std::string held_key = fmt::format("{}:{:08X}:held:{}", s_disc_serial, s_disc_crc, offline.has_value());
+		if (offline.has_value() && s_logged != held_key)
+		{
+			s_logged = held_key;
+			Console.WriteLn(fmt::format("(VR) Mods: shipped EE cycle rate {} from '{}' not applied: the network adapter is on "
+										"and the entry runs offline only (EE cycle rate stays {}).",
+				offline->rate, offline->name, rate));
+		}
 	}
 }
 #endif
@@ -750,6 +843,7 @@ void VMManager::ApplyGameFixes()
 
 #ifdef ENABLE_VR
 	ApplyProfileTextures();
+	ApplyModOverclock();
 #endif
 
 	const GameDatabaseSchema::GameEntry* game = GameDatabase::findGame(s_disc_serial);
@@ -778,6 +872,22 @@ void VMManager::ApplySettings()
 	EmuConfig.CopyRuntimeConfig(old_config);
 	LoadSettings();
 	CheckForConfigChanges(old_config);
+}
+
+void VMManager::SetPortClaims(const PortClaims::Claims& claims)
+{
+	if (!HasValidVM())
+	{
+		Console.Error("(VMManager) Port claims need a running machine; a boot takes them in its parameters.");
+		return;
+	}
+
+	const PortClaims::Claims before = PortClaims::Get();
+	if (!PortClaims::Set(claims))
+		return;
+
+	ApplySettings();
+	PortClaims::ReleaseChangedPorts(before, claims);
 }
 
 void VMManager::ApplyCoreSettings()
@@ -824,6 +934,24 @@ std::string VMManager::GetGameSettingsPath(const std::string_view game_serial, u
 	return game_serial.empty() ?
 	           Path::Combine(EmuFolders::GameSettings, fmt::format("{:08X}.ini", game_crc)) :
 	           Path::Combine(EmuFolders::GameSettings, fmt::format("{}_{:08X}.ini", sanitized_serial, game_crc));
+}
+
+std::string VMManager::ResolveGameSettingsPath(const std::string_view serial_for_settings, u32 game_crc)
+{
+	std::string filename(GetGameSettingsPath(serial_for_settings, game_crc));
+	if (!FileSystem::FileExists(filename.c_str()))
+	{
+		std::string legacy(GetGameSettingsPath({}, game_crc));
+		if (FileSystem::FileExists(legacy.c_str()))
+			return legacy;
+	}
+	return filename;
+}
+
+std::string VMManager::GetCurrentGameSettingsPath()
+{
+	const u32 crc = GetDiscCRC();
+	return (crc != 0) ? ResolveGameSettingsPath(GetSerialForGameSettings(), crc) : std::string();
 }
 
 std::string VMManager::GetDiscOverrideFromGameSettings(const std::string& elf_path)
@@ -976,11 +1104,9 @@ bool VMManager::UpdateGameSettingsLayer()
 	std::unique_ptr<INISettingsInterface> new_interface;
 	if (s_disc_crc != 0)
 	{
-		std::string filename(GetGameSettingsPath(GetSerialForGameSettings(), s_disc_crc));
+		std::string filename(ResolveGameSettingsPath(GetSerialForGameSettings(), s_disc_crc));
 		if (!FileSystem::FileExists(filename.c_str()))
-		{
 			filename = GetGameSettingsPath({}, s_disc_crc);
-		}
 
 		if (FileSystem::FileExists(filename.c_str()))
 		{
@@ -991,6 +1117,16 @@ bool VMManager::UpdateGameSettingsLayer()
 				Console.Error("Failed to parse game settings ini '%s'", new_interface->GetFileName().c_str());
 				new_interface.reset();
 			}
+#ifdef ENABLE_VR
+			else if (Pcsx2Config::VROptions::CarryOverGameScreenDistance(*new_interface))
+			{
+				Console.WriteLn("(VR) Screen sizes: carried this game's ScreenDistance %.2f m over to its FlatScreenDistance (once).",
+					new_interface->GetFloatValue("VR", "FlatScreenDistance", 2.0f));
+				if (!new_interface->Save())
+					Console.Warning("(VR) Screen sizes: could not save '%s'; the carry-over holds for this session.",
+						new_interface->GetFileName().c_str());
+			}
+#endif
 		}
 		else
 		{
@@ -1152,6 +1288,20 @@ void VMManager::UpdateDiscDetails(bool booting)
 
 	s_classic_defaults_user_overridden = false;
 
+	if (booting && !s_launch_pack.pack.empty() && !s_launch_pack.bound)
+	{
+		s_launch_pack.bound = true;
+		s_launch_pack.serial = s_disc_serial;
+		s_launch_pack.crc = s_disc_crc;
+	}
+	s_pack_choice = ChooseTexturePack();
+	GSTextureReplacements::SetPackChoice(s_pack_choice);
+	if (!s_pack_choice.wanted.empty())
+	{
+		Console.WriteLn(fmt::format("Texture pack choice: {} {:08X}: the pack is {} ({}).", s_disc_serial, s_disc_crc,
+			s_pack_choice.wanted, s_pack_choice.source));
+	}
+
 	UpdateGameSettingsLayer();
 	ApplySettings();
 
@@ -1183,6 +1333,10 @@ void VMManager::ClearDiscDetails()
 		s_disc_elf = {};
 		s_disc_serial = {};
 	}
+	s_game_no_network.store(false, std::memory_order_release);
+	s_pack_choice = {};
+	s_launch_pack = {};
+	GSTextureReplacements::SetPackChoice({});
 
 #ifdef ENABLE_VR
 	VR::ClearSpatialControls();
@@ -1380,12 +1534,17 @@ VMBootResult VMManager::Initialize(const VMBootParameters& boot_params, Error* e
 		UpdateGameSettingsLayer();
 		s_state.store(VMState::Shutdown, std::memory_order_release);
 		Host::OnVMDestroyed();
+		PortClaims::Clear();
 		ApplySettings();
 	};
 
 	std::string state_to_load;
 
+	PortClaims::Set(boot_params.port_claims);
+
 	s_elf_override = boot_params.elf_override;
+	s_launch_pack = {};
+	s_launch_pack.pack = boot_params.texture_pack;
 	if (!boot_params.save_state.empty())
 		state_to_load = boot_params.save_state;
 
@@ -1625,18 +1784,28 @@ VMBootResult VMManager::Initialize(const VMBootParameters& boot_params, Error* e
 	{
 		if (!DoLoadState(state_to_load.c_str(), error))
 		{
+#ifdef ENABLE_VR
+			VR::Relaunch::OnBootEnded(boot_params, false);
+#endif
 			Shutdown(false);
 			return VMBootResult::StartupFailure;
 		}
 	}
 
 	PerformanceMetrics::Clear();
+#ifdef ENABLE_VR
+	VR::Relaunch::OnBootEnded(boot_params, true);
+#endif
+
 	return VMBootResult::StartupSuccess;
 }
 
 void VMManager::Shutdown(bool save_resume_state)
 {
 	s_state.store(VMState::Stopping, std::memory_order_release);
+	const bool crashed = HasCpuFaulted();
+	const std::string crashed_what = GetCpuFaultDescription();
+	ClearCpuFault();
 
 	SetTimerResolutionIncreased(false);
 
@@ -1644,7 +1813,12 @@ void VMManager::Shutdown(bool save_resume_state)
 		vu1Thread.WaitVU();
 	MTGS::WaitGS();
 
-	if (!GSDumpReplayer::IsReplayingDump() && save_resume_state)
+	if (!GSDumpReplayer::IsReplayingDump() && save_resume_state && !SaveResumeStateOnShutdown(save_resume_state, crashed))
+	{
+		Console.Warning("(VMManager) Not saving the resume state: the game has crashed (%s). The last resume state is kept.",
+			crashed_what.c_str());
+	}
+	else if (!GSDumpReplayer::IsReplayingDump() && SaveResumeStateOnShutdown(save_resume_state, crashed))
 	{
 		std::string resume_file_name(GetCurrentSaveStateFileName(-1));
 		if (!resume_file_name.empty())
@@ -1721,7 +1895,20 @@ void VMManager::Shutdown(bool save_resume_state)
 	SetEmuThreadAffinities();
 	Host::OnVMDestroyed();
 
+	PortClaims::Clear();
 	LoadSettings();
+
+#ifdef ENABLE_VR
+	VR::PadXR::OnVMStopped();
+	VR::BigPicture::GameEndSteps steps;
+	steps.clear_profile = []() { VR::UpdateSettings(); };
+	steps.world_projection_off = []() { VR::WorldProjection::OnGameEnded(); };
+	steps.gs_game_end = []() { VR::OnGameEnded(); };
+	steps.run_on_gs_thread = [](void (*call)()) { MTGS::RunOnGSThread(call); };
+	steps.gs_open = []() { return MTGS::IsOpen(); };
+	VR::BigPicture::RunGameEnd(VR::BigPicture::DecideGameEnd(VR::LaunchRequestedVR(), s_gs_open_on_initialize), steps);
+	VR::Relaunch::OnVMShutdown();
+#endif
 }
 
 bool VMManager::RequestReset()
@@ -1753,6 +1940,8 @@ void VMManager::Reset()
 	if (!Achievements::ConfirmSystemReset())
 		return;
 
+	ClearCpuFault();
+
 	if (!GSDumpReplayer::IsReplayingDump() && Achievements::ResetHardcoreMode(false))
 		ApplySettings();
 
@@ -1761,6 +1950,7 @@ void VMManager::Reset()
 	MTGS::WaitGS();
 #ifdef ENABLE_VR
 	VR::WorldProjection::OnReset();
+	VR::PadXR::OnVMStopped();
 #endif
 
 	const bool elf_was_changed = (s_current_crc != 0);
@@ -1787,7 +1977,7 @@ void VMManager::Reset()
 	ResetFrameLimiter();
 
 	if (s_state.load(std::memory_order_acquire) == VMState::Resetting)
-		s_state.store(VMState::Running, std::memory_order_release);
+		SetState(VMState::Running);
 }
 
 bool SaveStateBase::vmFreeze()
@@ -1878,6 +2068,15 @@ bool VMManager::DoLoadState(const char* filename, Error* error)
 	if (!SaveState_UnzipFromDisk(filename, error))
 		return false;
 
+	ClearCpuFault();
+	const bool ee_pc_mapped = !CHECK_EEREC || recEEPcIsMapped(cpuRegs.pc);
+	const bool iop_pc_mapped = !CHECK_IOPREC || recIOPPcIsMapped(psxRegs.pc);
+	if (const std::string loaded_fault = CpuFaultInLoadedPcs(cpuRegs.pc, psxRegs.pc, ee_pc_mapped, iop_pc_mapped); !loaded_fault.empty())
+	{
+		NoteCpuFault(loaded_fault.c_str());
+		SetPaused(true);
+	}
+
 	Host::OnSaveStateLoaded(filename, true);
 #ifdef ENABLE_VR
 	VR::CameraDriver::OnStateLoaded();
@@ -1885,6 +2084,7 @@ bool VMManager::DoLoadState(const char* filename, Error* error)
 	VR::FovDriver::OnStateLoaded();
 	VR::WorldProjection::OnStateLoaded();
 	VR::Mods::OnStateLoaded();
+	VR::SceneGlue::OnStateLoaded();
 #endif
 	if (g_InputRecording.isActive())
 	{
@@ -1904,8 +2104,18 @@ void VMManager::DoSaveState(const char* filename, s32 slot_for_message, bool zip
 		return;
 	}
 
+	if (HasCpuFaulted())
+		Console.Warning("(VMManager) Saving a state of a crashed game (%s): loading it gives back the crashed game, paused.",
+			GetCpuFaultDescription().c_str());
+
 	Error error;
+#ifdef ENABLE_VR
+	VR::FovDriver::BeforeStateSave();
+#endif
 	std::unique_ptr<ArchiveEntryList> elist = SaveState_DownloadState(&error);
+#ifdef ENABLE_VR
+	VR::FovDriver::AfterStateSave();
+#endif
 	if (!elist)
 	{
 		error_callback(error.GetDescription());
@@ -2327,7 +2537,8 @@ void VMManager::FrameAdvance(u32 num_frames )
 	}
 
 	s_frame_advance_count = num_frames;
-	SetState(VMState::Running);
+	if (!SetState(VMState::Running))
+		s_frame_advance_count = 0;
 }
 
 bool VMManager::ChangeDisc(CDVD_SourceType source, std::string path)
@@ -2754,7 +2965,7 @@ void VMManager::IdlePollUpdate()
 
 void VMManager::SetPaused(bool paused)
 {
-	if (paused && RefuseWhileOnline("pausing"))
+	if (paused && !HasCpuFaulted() && RefuseWhileOnline("pausing"))
 		return;
 
 	if (!HasValidVM())
@@ -2883,6 +3094,7 @@ void VMManager::Internal::VSyncOnCPUThread()
 	VR::CameraDriver::Apply();
 	VR::PadXR::Tick();
 	VR::WorldProjection::OnEeVsync();
+	VR::SeatAudio::OnVsync();
 	VR::FovDriver::Apply();
 	VR::Mods::OnVsync();
 	VR::ApplySceneStereo();
@@ -3001,7 +3213,10 @@ void VMManager::CheckForDEV9ConfigChanges(const Pcsx2Config& old_config)
 
 void VMManager::UpdateOnlineLock()
 {
-	const bool adapter_on = EmuConfig.DEV9.EthEnable;
+#ifdef ENABLE_VR
+	s_game_no_network.store(!s_disc_serial.empty() && VR::Mods::NoNetworkPlay(s_disc_serial), std::memory_order_release);
+#endif
+	const bool adapter_on = IsNetworkAdapterOnForGame();
 	const bool locked = (adapter_on && EmuConfig.OnlineLock) || s_online_lock_forced.load(std::memory_order_acquire);
 	const bool was_locked = s_online_locked.exchange(locked, std::memory_order_acq_rel);
 
@@ -3037,13 +3252,15 @@ void VMManager::UpdateOnlineLock()
 	}
 }
 
+bool VMManager::IsNetworkAdapterOnForGame()
+{
+	return EmuConfig.DEV9.EthEnable && !s_game_no_network.load(std::memory_order_acquire);
+}
+
+
 bool VMManager::IsOnlineLocked()
 {
-#ifdef VR_FORKBUGS_PLANTED_ONLINELOCK
-	return false;
-#else
 	return s_online_locked.load(std::memory_order_acquire);
-#endif
 }
 
 bool VMManager::RefuseWhileOnline(const char* what)
@@ -3060,7 +3277,7 @@ bool VMManager::RefuseWhileOnline(const char* what)
 
 bool VMManager::IsVRSpeedLocked()
 {
-#if defined(ENABLE_VR) && !defined(VR_GSHIP21_PLANTED_NOLOCK)
+#if defined(ENABLE_VR)
 	return VR::LaunchRequestedVR();
 #else
 	return false;
@@ -3106,10 +3323,72 @@ u32 VMManager::GetOnlineLockRefusalCount()
 	return s_online_lock_refusals.load(std::memory_order_relaxed);
 }
 
-void VMManager::SetOnlineLockForcedForTest(bool forced)
+
+bool VMManager::SaveResumeStateOnShutdown(bool requested, bool crashed)
 {
-	s_online_lock_forced.store(forced, std::memory_order_release);
-	UpdateOnlineLock();
+	return requested && !crashed;
+}
+
+
+void VMManager::NoteCpuFault(const char* what)
+{
+	{
+		std::lock_guard<std::mutex> lock(s_cpu_fault_mutex);
+		if (s_cpu_faulted.load(std::memory_order_acquire))
+			return;
+		s_cpu_fault_what = what ? what : "";
+		s_cpu_faulted.store(true, std::memory_order_release);
+	}
+	Console.Error("(VMManager) The game has crashed (%s): it stays paused; resuming is refused. Close the game, reset it or load a state.",
+		what ? what : "CPU fault");
+}
+
+bool VMManager::HasCpuFaulted()
+{
+	return s_cpu_faulted.load(std::memory_order_acquire);
+}
+
+bool VMManager::CanResume()
+{
+	return !HasCpuFaulted();
+}
+
+VMManager::ResumeRow VMManager::GetResumeRow(bool paused)
+{
+	if (HasCpuFaulted())
+		return ResumeRow::Crashed;
+	return paused ? ResumeRow::Unpause : ResumeRow::Pause;
+}
+
+std::string VMManager::CpuFaultInLoadedPcs(u32 ee_pc, u32 iop_pc, bool ee_pc_mapped, bool iop_pc_mapped)
+{
+	if (ee_pc & 3u)
+		return fmt::format("R5900: the loaded state's PC is not aligned (PC 0x{:08x})", ee_pc);
+	if (iop_pc & 3u)
+		return fmt::format("R3000A: the loaded state's PC is not aligned (PC 0x{:08x})", iop_pc);
+	if (!ee_pc_mapped)
+		return fmt::format("R5900: the loaded state's PC is on no mapped recompiler page (PC 0x{:08x})", ee_pc);
+	if (!iop_pc_mapped)
+		return fmt::format("R3000A: the loaded state's PC is on no mapped recompiler page (PC 0x{:08x})", iop_pc);
+	return std::string();
+}
+
+std::string VMManager::GetCpuFaultDescription()
+{
+	std::lock_guard<std::mutex> lock(s_cpu_fault_mutex);
+	return s_cpu_faulted.load(std::memory_order_acquire) ? s_cpu_fault_what : std::string();
+}
+
+void VMManager::ClearCpuFault()
+{
+	std::lock_guard<std::mutex> lock(s_cpu_fault_mutex);
+	s_cpu_fault_what.clear();
+	s_cpu_faulted.store(false, std::memory_order_release);
+}
+
+u32 VMManager::GetCpuFaultResumeRefusalCount()
+{
+	return s_cpu_fault_resume_refusals.load(std::memory_order_relaxed);
 }
 
 void VMManager::CheckForMemoryCardConfigChanges(const Pcsx2Config& old_config)

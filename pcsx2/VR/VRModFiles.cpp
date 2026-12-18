@@ -58,7 +58,24 @@ namespace
 				FILESYSTEM_FIND_FILES | FILESYSTEM_FIND_RECURSIVE | FILESYSTEM_FIND_SORT_BY_NAME, &files))
 			return;
 		for (const FILESYSTEM_FIND_DATA& fd : files)
+		{
+			if (StringUtil::compareNoCase(Path::GetFileName(fd.FileName), VR::ModFiles::kGameFileName))
+				continue;
 			out.push_back({fd.FileName, user, static_cast<s64>(fd.ModificationTime), static_cast<s64>(fd.Size)});
+		}
+	}
+
+	void scanGameDir(const std::string& dir, bool user, std::vector<std::pair<std::string, bool>>& out)
+	{
+		if (dir.empty() || !FileSystem::DirectoryExists(dir.c_str()))
+			return;
+		FileSystem::FindResultsArray files;
+		if (!FileSystem::FindFiles(dir.c_str(), "*.yaml",
+				FILESYSTEM_FIND_FILES | FILESYSTEM_FIND_RECURSIVE | FILESYSTEM_FIND_SORT_BY_NAME, &files))
+			return;
+		for (const FILESYSTEM_FIND_DATA& fd : files)
+			if (StringUtil::compareNoCase(Path::GetFileName(fd.FileName), VR::ModFiles::kGameFileName))
+				out.emplace_back(fd.FileName, user);
 	}
 }
 
@@ -84,10 +101,6 @@ namespace VR::ModFiles
 			}
 			return std::nullopt;
 		}
-#ifdef VR_MODFILES_PLANTED_NOVERSION
-		if (!name_ok)
-			return Name{folder, stem, "0", 0};
-#endif
 		if (!name_ok)
 		{
 			if (why)
@@ -218,20 +231,13 @@ namespace VR::ModFiles
 	namespace
 	{
 		const std::vector<Feature> s_build_features = {};
-		std::vector<Feature> s_test_features;
-		bool s_test_table = false;
 	}
 
 	const std::vector<Feature>& Features()
 	{
-		return s_test_table ? s_test_features : s_build_features;
+		return s_build_features;
 	}
 
-	void SetFeaturesForTest(std::vector<Feature> features)
-	{
-		s_test_table = !features.empty();
-		s_test_features = std::move(features);
-	}
 
 	std::optional<u32> FeatureVersion(std::string_view slug)
 	{
@@ -658,6 +664,109 @@ namespace VR::ModFiles
 				out.enabled = trueOrFalse(e["enabled"]);
 			return out;
 		}
+	}
+
+	std::vector<GameFile> ScanGames(std::vector<std::string>* issues)
+	{
+		std::vector<std::pair<std::string, bool>> found;
+		scanGameDir(EmuFolders::VRMods, true, found);
+		scanGameDir(Path::Combine(EmuFolders::Resources, kShippedDirName), false, found);
+		std::vector<GameFile> out;
+		struct Skipped
+		{
+			std::string path, serial, why;
+			bool user = false;
+			bool network_possible = false;
+		};
+		std::vector<Skipped> skipped;
+		std::string serial_now;
+		bool user_now = false;
+		const auto refuse = [&skipped, &serial_now, &user_now](const std::string& path, std::string why, bool network_possible = false) {
+			skipped.push_back({path, serial_now, std::move(why), user_now, network_possible});
+		};
+		for (const auto& [path, user] : found)
+		{
+			user_now = user;
+			serial_now.clear();
+			const std::string folder(Path::GetFileName(Path::GetDirectory(path)));
+			if (!std::regex_match(folder, s_serial_re))
+			{
+				refuse(path, fmt::format("'{}' is not in a folder named after a serial (<SERIAL>/{})", kGameFileName, kGameFileName));
+				continue;
+			}
+			const std::string serial = StringUtil::toLower(folder);
+			serial_now = serial;
+			if (std::any_of(out.begin(), out.end(), [&serial](const GameFile& g) { return g.serial == serial; }))
+				continue;
+			const std::optional<std::string> text = FileSystem::ReadFileToString(path.c_str());
+			if (!text.has_value())
+			{
+				refuse(path, "cannot be read");
+				continue;
+			}
+			Error error;
+			std::optional<ryml::Tree> tree = ParseYAMLFromString(ryml::to_csubstr(text.value()), ryml::to_csubstr(path), &error, true);
+			if (!tree.has_value())
+			{
+				refuse(path, fmt::format("not valid YAML: {}", error.GetDescription()));
+				continue;
+			}
+			const ryml::ConstNodeRef root = tree->crootref();
+			if (!root.is_map() || root.num_children() == 0)
+			{
+				refuse(path, "a game file is a map of keys; the one key today is `network: none`");
+				continue;
+			}
+			std::string why;
+			bool none = false;
+			for (const ryml::ConstNodeRef& k : root.children())
+			{
+				const std::string key = k.has_key() ? std::string(k.key().data(), k.key().size()) : std::string();
+				if (key != "network")
+				{
+					why = fmt::format("unknown key '{}' (the one key today is `network: none`)", key);
+					break;
+				}
+				const std::string_view v = val(k);
+				if (v != "none")
+				{
+					why = fmt::format("network: '{}' is not a known value (the one value today is `none`)", v);
+					break;
+				}
+				none = true;
+			}
+			if (!why.empty())
+			{
+				refuse(path, why, true);
+				continue;
+			}
+			out.push_back({serial, path, user, none});
+		}
+		if (issues)
+		{
+			for (const Skipped& s : skipped)
+			{
+				const auto used = std::find_if(out.begin(), out.end(), [&s](const GameFile& g) {
+					return !s.serial.empty() && g.serial == s.serial && !g.user;
+				});
+				if (s.user && used != out.end())
+					issues->push_back(fmt::format("{}: skipped: {}: the shipped file {} is used", s.path, s.why, used->path));
+				else if (s.network_possible)
+					issues->push_back(fmt::format("{}: skipped: {}: the game is treated as one with network play", s.path, s.why));
+				else
+					issues->push_back(fmt::format("{}: skipped: {}", s.path, s.why));
+			}
+		}
+		return out;
+	}
+
+	std::optional<GameFile> GameFileOf(std::string_view serial)
+	{
+		const std::string want = StringUtil::toLower(serial);
+		for (GameFile& g : ScanGames(nullptr))
+			if (g.serial == want)
+				return std::move(g);
+		return std::nullopt;
 	}
 
 	std::vector<File> Scan(std::vector<std::string>* notes)

@@ -174,9 +174,6 @@ namespace VR::VoiceCommand
 
 	private:
 		std::string m_owner;
-#ifdef VR_VOICE_PLANTED_TWO_MIC_OWNERS
-		std::vector<std::string> m_planted_owners;
-#endif
 	};
 
 	inline constexpr std::string_view kMicOwnerName = "voiceCommand";

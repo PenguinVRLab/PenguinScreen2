@@ -173,6 +173,7 @@ struct R3000Acpu {
 
 extern R3000Acpu *psxCpu;
 extern R3000Acpu psxInt;
+extern bool recIOPPcIsMapped(u32 pc);
 extern R3000Acpu psxRec;
 
 extern void psxReset();

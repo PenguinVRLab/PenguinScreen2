@@ -4,6 +4,7 @@
 #pragma once
 
 #include "VR/HandsGltf.h"
+#include "VR/SpatialControls.h"
 #include "VR/VRInputState.h"
 
 #include "common/Pcsx2Types.h"
@@ -32,11 +33,7 @@ namespace VR::NearField
 	inline constexpr u32 kLayers = 1;
 	constexpr u32 LayerCapacity(u32 screens, u32 levers, u32 ui)
 	{
-#ifdef VR_NEARFIELD_PLANTED_CAPACITY_SHORT
-		return screens + levers + ui;
-#else
 		return screens + levers + ui + kLayers;
-#endif
 	}
 	bool Fits(u32 layer_count, u32 capacity, u32 runtime_max);
 
@@ -46,6 +43,11 @@ namespace VR::NearField
 		bool grabbed = false;
 		float t = 0.0f;
 		float side = 0.0f, height = 0.0f, forward = 0.0f, yaw_deg = 0.0f;
+		float sweep_deg = 60.0f;
+		float arm_length = 0.20f;
+		bool upright = false;
+		u8 grip_axis = 0;
+		float grip_roll_deg = 0.0f;
 	};
 	struct Anchor
 	{
@@ -70,7 +72,60 @@ namespace VR::NearField
 		const std::array<LeverSlot, 2>& levers, const Anchor& anchor, const std::array<JointSet, 2>* joints = nullptr,
 		const std::array<u32, 2>& weighted = {kAllJointsMask, kAllJointsMask},
 		const std::array<bool, 2>& controller_in_hand = {true, true});
+	void GripFrameBasis(const HandsGltf::Vec3& axis, const HandsGltf::Vec3& arm_back, HandsGltf::Vec3* x, HandsGltf::Vec3* y,
+		HandsGltf::Vec3* z);
+	SpatialControls::LeverParams LeverSlotParams(const LeverSlot& slot);
+	SpatialControls::Frame LeverSlotFrame(const LeverSlot& slot, const Anchor& anchor);
+
+	enum class ControlModel : u8
+	{
+		None = 0,
+		Loaded = 1,
+		Refused = 2,
+	};
+	struct ControlDraw
+	{
+		bool cards = false;
+		bool model = false;
+	};
+	ControlDraw DecideControlDraw(bool slot_active, ControlModel model);
+	bool SlotModelMirrored(int slot, const std::string& left_path, const std::string& right_path);
+	bool LayerWanted(Hands hands, const std::array<ControlModel, 2>& models);
+	struct ControlPoseKey
+	{
+		bool valid = false;
+		int t_q = 0;
+		bool grabbed = false;
+		std::array<float, 8> where{};
+		std::array<float, 2> lever{};
+		u8 grip_axis = 0;
+		bool upright = false;
+		bool operator==(const ControlPoseKey& o) const
+		{
+			return valid == o.valid && t_q == o.t_q && grabbed == o.grabbed && where == o.where && lever == o.lever &&
+				   grip_axis == o.grip_axis && upright == o.upright;
+		}
+		bool operator!=(const ControlPoseKey& o) const { return !(*this == o); }
+	};
+	ControlPoseKey MakeControlPoseKey(const LeverSlot& slot, const Anchor& anchor);
+
+	inline constexpr size_t kControlParts = 4;
+	struct GpuRange
+	{
+		u32 first_vertex = 0, vertex_count = 0, first_index = 0, index_count = 0;
+	};
+	struct GpuLayout
+	{
+		std::array<GpuRange, 2> hands{};
+		std::array<GpuRange, kControlParts> controls{};
+		u32 total_vertices = 0, total_indices = 0;
+	};
+	GpuLayout MakeGpuLayout(const std::array<u32, 2>& hand_vertices, const std::array<u32, 2>& hand_indices,
+		const std::array<u32, kControlParts>& part_vertices, const std::array<u32, kControlParts>& part_indices);
 	const std::array<JointSet, 2>* JointsForModel(Hands model, const std::array<JointSet, 2>& joints);
+	const char* NoDrawReason(const VRHandState& hand, bool actions_active, bool controller_in_hand, const JointSet* joints,
+		u32 weighted, bool on_lever);
+	std::string NoHandLine(Hands model, const std::array<std::string, 2>& profiles, const std::array<const char*, 2>& why);
 
 	struct EyeView
 	{

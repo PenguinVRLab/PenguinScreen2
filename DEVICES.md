@@ -14,7 +14,7 @@ every headset and host we know about, and how to connect each one.
 | **Meta Quest 3** (through WiVRn) | **Supported** over Wi-Fi | **Supported** over a USB-C cable, or docked on wired Ethernet; the Deck's own Wi-Fi is not supported | Not covered by this guide yet |
 | **Other WiVRn headsets** (Quest 2, Quest 3S, Quest Pro, Pico and others) | **Experimental**: they use the same app and path as the Quest 3 | As the Quest 3 | Not covered by this guide yet |
 | **PlayStation VR2** (with Sony's PC adapter) | **The flatpak**, through Monado: **Supported** on SteamOS (a Steam Machine with AMD graphics, in the Plasma X11 session); **Experimental** on other Linux. **The AppImage**, through SteamVR on Linux: the supported route for that build (`PSVR2.md`, Route 2) | Not covered by this guide yet | Not covered by this guide yet |
-| **Display glasses** (RayNeo Air 3s) | Not in this release | Not in this release | Not in this release |
+| **Display glasses** (RayNeo Air 3s) | **Experimental**, through the flatpak | **Supported**, through the flatpak, on the Deck's USB-C port | Not in this release |
 | **No headset** (flat play) | **Supported** | **Supported** | Not covered by this guide yet |
 
 ## Meta Quest and other WiVRn headsets
@@ -38,7 +38,13 @@ Update the server with `flatpak update --user io.github.wivrn.wivrn`, with the h
 ## Steam Deck
 
 Use **Desktop Mode** for installing and launching (Game Mode is a bonus where it works). Connect by IP as above.
-`bash launch-vr-session.sh --install-desktop` puts a double-click shortcut on the desktop.
+`bash launch-vr-session.sh --install-desktop` puts a double-click shortcut on the desktop. It asks how many players
+each time; add `--seats N` to write a shortcut that starts that many players without asking (for example
+`--install-desktop --runtime penguinlens --seats 1` for the glasses, one player).
+
+- **The VR quick menu:** hold **View and D-pad Down** together for one second to open it during a game, and again to
+  close it, as on every other controller. The Deck's Steam button belongs to Steam, so the home button that opens the
+  pause menu on other controllers is not there.
 
 - **Over the Deck's own Wi-Fi: not supported.** It connects, but the picture is not good enough to play. Use one of
   the two routes below.
@@ -78,7 +84,8 @@ PlayStation VR2 App under Proton; the full steps, and the traps, are in `PSVR2.m
 - **Controls:** use a gamepad.
 - **On other Linux:** your user needs access to the headset's USB device. If the headset is not found and the PS VR2
   driver's log says it cannot open the USB device, add a udev rule, for example `/etc/udev/rules.d/70-psvr2.rules` containing
-  `SUBSYSTEM=="usb", ATTRS{idVendor}=="054c", ATTRS{idProduct}=="0cde", TAG+="uaccess"`, then replug.
+  `SUBSYSTEM=="usb", ATTRS{idVendor}=="054c", ATTRS{idProduct}=="0cde", TAG+="uaccess"`, then run
+  `sudo udevadm control --reload` and replug. On SteamOS, check the file is still there after a system update.
 - **Start:** plug the headset in, then run `bash launch-vr-session.sh`. It offers the PS VR2 when it sees one plugged
   in; `bash launch-vr-session.sh --runtime monado-psvr2` picks it directly.
 - **If the headset is not found:** unplug the adapter's power, wait a few seconds, and plug it back in. Sometimes it
@@ -95,10 +102,25 @@ joining. Players 2 to 4 each use their own WiVRn headset. Every WiVRn headset pa
 own port: 9758, 9759 or 9760. If your system has a firewall, open 9758-9760 for TCP and UDP too (for example
 `sudo ufw allow 9758:9760/tcp` and `sudo ufw allow 9758:9760/udp`); `enable-vr-discovery.sh` opens only 9757.
 
+- **Split shared screen** (2 players, one game): works with every PS2 game. Player 1's picture is sent to the second
+  player's headset too, and each player plays on their own port, so any game two people can play on one TV can be
+  played in two headsets; the game needs no split layout. Choose "same game" when the launcher asks, or run
+  `bash launch-vr-session.sh --seats 2 --mode cast`. Head look is off for both players while the screen is shared: the
+  picture follows the game's own camera.
 - **Split split screen** (2 players, one game): the game's own split screen is split, and each player gets their own
   half in their own headset, on their own port. TimeSplitters is the only game with it today.
 - **Multi emulator** (2 to 4 players): each player runs their own emulator with their own game file, memory cards and
   saves.
+
+Each player's controller gets the rumble of the port that player holds. Sound: with a game each, every player hears
+their own game in their own headset; with one game, every headset hears the whole game. Per-player sound
+(`--vr-seat-audio`, off unless given) works today for some of TimeSplitters' sounds in split split screen; splitting
+the rest of its sound needs mods to the game, which we are working on.
+
+**Multitap:** your own multitap setting (controller settings, multitap on port 1) decides whether a game gets a multitap.
+The game's VR profile never turns it on or off. With the multitap off, players 1 and 2 are on pads 1 and 2, and players
+3 and 4 can watch but have no pad. The emulator shows "Multitap off: 2 seats" when a game's profile has places for more
+players on a multitap.
 
 The USB cable serves player 1 only. Windows has no multi-seat VR multiplayer.
 
@@ -109,8 +131,28 @@ system, so the Linux download carries `launch-vr-session.bat` and `launch-vr-ses
 
 ## Display glasses
 
-Not in this release. RayNeo Air 3s support is in development: the launcher's `penguinlens` option needs PenguinLens,
-a separate install that is not out yet.
+The flatpak drives the **RayNeo Air 3s** itself: its Monado carries the PenguinLens glasses driver (`STACK.md`), so there
+is nothing else to install. The glasses are player 1's headset; players 2 to 4, if any, wear WiVRn headsets. The
+AppImage has no glasses route.
+
+1. Plug the glasses into a USB-C port (on a Steam Deck, the Deck's own port) and wait a few seconds.
+2. Run `bash launch-vr-session.sh`. It offers the glasses when it sees them plugged in;
+   `bash launch-vr-session.sh --runtime penguinlens` picks them directly.
+3. Keep the glasses still, on a flat surface, while they calibrate. The launcher prints
+   `Glasses head tracking is live` and starts the game.
+4. When the game closes, the launcher puts the glasses back into their normal 2D display. If they stay in 3D, unplug
+   them and plug them back in.
+
+- **The view's tilt:** `--glasses-pitch DEG` (-90 to 90) tilts it, for example `--glasses-pitch -19` to play looking
+  slightly down.
+- **A desktop shortcut:** `bash launch-vr-session.sh --install-desktop --runtime penguinlens --seats 1`.
+- **"The glasses are on USB but could not be opened":** close any other program that uses the glasses (their own head
+  tracking service, for example). On a Linux PC your user may also need access to the glasses' USB device: add a udev
+  rule, for example `/etc/udev/rules.d/70-penguinlens.rules` containing
+  `SUBSYSTEM=="usb", ATTR{idVendor}=="1bbb", ATTR{idProduct}=="af50", TAG+="uaccess"`, then run
+  `sudo udevadm control --reload` and replug the glasses. On SteamOS, check the file is still there after a system
+  update.
+- **"No PenguinLens glasses on USB":** plug them in, wait a few seconds, and run the launcher again.
 
 ## No headset
 

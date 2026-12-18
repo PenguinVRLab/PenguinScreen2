@@ -1,0 +1,77 @@
+# SPDX-FileCopyrightText: 2026 Patrick Carey <patrickfcarey@gmail.com>
+# SPDX-License-Identifier: CC-BY-NC-4.0
+# Original vr-mods DATA (not GPL program code; not derived from PCSX2 or any game). Non-commercial
+# use/share/adapt with attribution; COMMERCIAL RIGHTS RESERVED. See vr-mods/LICENSE.md.
+SLUS-20824:
+  - name: "60 fps"
+    description: "Runs the race at 60 frames per second offline and in LAN play, at normal game speed."
+    origin: PenguinVR
+    kind: fix
+    version: "4"
+    crcs: [0x612542D0]
+    enabled: false
+    netplay:
+      effect: respecting
+      runs_in: [offline, lan]
+      gate: { address: 0x0038333C, lan: 0x4BA, online: 0x4B1 }
+    guards:
+      - { address: 0x002E4958, equals: 0x8F828368, width: 4 }
+      - { address: 0x002E4960, equals: 0x00000000, width: 4 }
+      - { address: 0x002E4964, equals: 0x00000000, width: 4 }
+      - { address: 0x002E4968, equals: 0x00000000, width: 4 }
+      - { address: 0x002E496C, equals: 0x1440FFFA, width: 4 }
+      - { address: 0x002E4970, equals: 0x00000000, width: 4 }
+      - { address: 0x002E4974, equals: 0x03E00008, width: 4 }
+      - { address: 0x001B34E4, equals: 0x0C0B9256, width: 4 }
+      - { address: 0x001B34EC, equals: 0x0C0B91A6, width: 4 }
+      - { address: 0x001B384C, equals: 0x0C0B9256, width: 4 }
+      - { address: 0x001B3854, equals: 0x0C0B91A6, width: 4 }
+      - { address: 0x002E4900, equals: 0xAF808368, width: 4 }
+      - { address: 0x002E3A10, equals: 0xAF828368, width: 4 }
+      - { address: 0x003E363A, equals: 0x01, width: 1 }
+      - { address: 0x002E0930, equals: 0x27BDFFF0, width: 4 }
+      - { address: 0x002E0934, equals: 0x00052880, width: 4 }
+      - { address: 0x002E093C, equals: 0x00852021, width: 4 }
+      - { address: 0x002E0940, equals: 0x0C0B8418, width: 4 }
+      - { address: 0x002E0944, equals: 0x8C840010, width: 4 }
+      - { address: 0x002E1060, equals: 0x9082001C, width: 4 }
+      - { address: 0x002E1064, equals: 0x14400003, width: 4 }
+      - { address: 0x002E1070, equals: 0x8C820004, width: 4 }
+      - { address: 0x002E1078, equals: 0x8C820018, width: 4 }
+      - { address: 0x001B0A64, equals: 0x2405000B, width: 4 }
+      - { address: 0x001B0A68, equals: 0x2403008E, width: 4 }
+      - { address: 0x00206400, equals: 0x3C020038, width: 4 }
+      - { address: 0x00206404, equals: 0x240304B1, width: 4 }
+      - { address: 0x00206408, equals: 0x8C44333C, width: 4 }
+      - { address: 0x00206414, equals: 0x240204BA, width: 4 }
+      - { address: 0x00206424, equals: 0x8CA2333C, width: 4 }
+      - { address: 0x00206438, equals: 0xAC44333C, width: 4 }
+      - { address: 0x00206DEC, equals: 0x0C08190C, width: 4 }
+      - { address: 0x00206DF0, equals: 0x240404BA, width: 4 }
+      - { address: 0x001E8D0C, equals: 0x0C08190C, width: 4 }
+      - { address: 0x001E8D10, equals: 0x240404B1, width: 4 }
+      - { address: 0x002068B0, equals: 0x0C08190C, width: 4 }
+      - { address: 0x002068B4, equals: 0x240404B1, width: 4 }
+      - { address: 0x0028F410, equals: 0x0C081900, width: 4 }
+      - { address: 0x0028F418, equals: 0x240304BA, width: 4 }
+    ee:
+      - { address: 0x000F1A00, value: 0x3C030042 }
+      - { address: 0x000F1A04, value: 0x8C637AFC }
+      - { address: 0x000F1A08, value: 0x1060000C }
+      - { address: 0x000F1A0C, value: 0x00000000 }
+      - { address: 0x000F1A10, value: 0x9062001C }
+      - { address: 0x000F1A14, value: 0x50400002 }
+      - { address: 0x000F1A18, value: 0x8C630004 }
+      - { address: 0x000F1A1C, value: 0x8C630018 }
+      - { address: 0x000F1A20, value: 0x2463FF72 }
+      - { address: 0x000F1A24, value: 0x2C630001 }
+      - { address: 0x000F1A28, value: 0x14600004 }
+      - { address: 0x000F1A2C, value: 0x3C020038 }
+      - { address: 0x000F1A30, value: 0x8C42333C }
+      - { address: 0x000F1A34, value: 0x2442FB46 }
+      - { address: 0x000F1A38, value: 0x2C430001 }
+      - { address: 0x000F1A3C, value: 0x8F828368 }
+      - { address: 0x000F1A40, value: 0x00431021 }
+      - { address: 0x000F1A44, value: 0x080B9259 }
+      - { address: 0x000F1A48, value: 0x28420002 }
+      - { address: 0x002E495C, value: 0x0803C680, original: 0x28420002 }

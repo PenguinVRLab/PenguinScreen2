@@ -5,16 +5,15 @@
 
 #include "common/Pcsx2Defs.h"
 
+#include "seatkit/sk_xrhealth.h"
+
 #include <openxr/openxr.h>
 
 namespace VR::XRFrameHealth
 {
-	constexpr u32 kMaxConsecutiveFrameFailures = 300;
+	constexpr u32 kMaxConsecutiveFrameFailures = SK_XR_MAX_CONSECUTIVE_FRAME_FAILURES;
 
-	constexpr bool IsTerminal(XrResult res)
-	{
-		return res == XR_ERROR_SESSION_LOST || res == XR_ERROR_INSTANCE_LOST || res == XR_ERROR_HANDLE_INVALID;
-	}
+	inline bool IsTerminal(XrResult res) { return sk_xr_is_terminal(static_cast<int32_t>(res)) != 0; }
 
 	struct Streak
 	{
@@ -22,18 +21,17 @@ namespace VR::XRFrameHealth
 
 		bool Record(XrResult res)
 		{
-			if (XR_SUCCEEDED(res) || res == XR_ERROR_SESSION_NOT_RUNNING)
-			{
-				failures = 0;
-				return false;
-			}
-#ifdef VR_FORKBUGS_PLANTED_FRAMELOSS
-			return false;
-#else
-			if (IsTerminal(res))
-				return true;
-			return ++failures >= kMaxConsecutiveFrameFailures;
-#endif
+			sk_xr_streak s = {failures};
+			const bool lost = sk_xr_streak_record(&s, static_cast<int32_t>(res)) != 0;
+			failures = s.failures;
+			return lost;
 		}
 	};
+
+	static_assert(XR_SUCCESS == SK_XR_SUCCESS && XR_TIMEOUT_EXPIRED == SK_XR_TIMEOUT_EXPIRED &&
+				  XR_SESSION_LOSS_PENDING == SK_XR_SESSION_LOSS_PENDING && XR_ERROR_RUNTIME_FAILURE == SK_XR_ERROR_RUNTIME_FAILURE &&
+				  XR_ERROR_HANDLE_INVALID == SK_XR_ERROR_HANDLE_INVALID && XR_ERROR_INSTANCE_LOST == SK_XR_ERROR_INSTANCE_LOST &&
+				  XR_ERROR_SESSION_NOT_RUNNING == SK_XR_ERROR_SESSION_NOT_RUNNING && XR_ERROR_SESSION_LOST == SK_XR_ERROR_SESSION_LOST &&
+				  XR_ERROR_CALL_ORDER_INVALID == SK_XR_ERROR_CALL_ORDER_INVALID,
+		"SeatKit's XrResult numbers are the registry's");
 }

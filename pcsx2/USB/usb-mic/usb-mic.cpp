@@ -985,7 +985,7 @@ namespace usb_mic
 		if (subtype >= MIC_COUNT)
 			return nullptr;
 
-		static const bool dual_mic = subtype == MIC_SINGSTAR;
+		const bool dual_mic = subtype == MIC_SINGSTAR;
 		return CreateDevice(si, port, subtype, dual_mic, 48000, MicrophoneDevice::TypeName());
 	}
 
@@ -1136,7 +1136,8 @@ namespace usb_mic
 			return false;
 
 		sw.Do(&s->f.intf);
-		sw.Do(&s->f.mode);
+		MicMode mode = s->f.mode;
+		sw.Do(&mode);
 		sw.Do(&s->f.altset);
 		sw.Do(&s->f.mute);
 		sw.DoPODArray(&s->f.vol, std::size(s->f.vol));
@@ -1209,6 +1210,7 @@ std::unique_ptr<AudioDevice> AudioDevice::CreateNoopDevice(AudioDir dir, u32 cha
 {
 	return std::make_unique<usb_mic::audiodev_noop::NoopAudioDevice>(dir, channels);
 }
+
 
 std::unique_ptr<AudioDevice> AudioDevice::CreateDevice(AudioDir dir, u32 channels, std::string devname, s32 latency)
 {

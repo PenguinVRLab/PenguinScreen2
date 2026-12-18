@@ -1,17 +1,18 @@
 # SPDX-FileCopyrightText: 2026 Patrick Carey
 # SPDX-License-Identifier: CC-BY-NC-4.0
-# PenguinScreen2 shipped profile — generated, data only.
+# PenguinScreen2 shipped profile: generated, data only.
 # Copyright (c) 2026 Patrick Carey. Licensed CC BY-NC 4.0 (non-commercial
 # use/share/adapt with attribution); COMMERCIAL RIGHTS RESERVED. This is
-# DATA, not part of the GPL emulator — see LICENSE.md in this folder.
+# DATA, not part of the GPL emulator; see LICENSE.md in this folder.
 # To customize: COPY this file into your user profiles folder and edit
-# the copy — a user file for the same serial overrides this one at
+# the copy. A user file for the same serial overrides this one at
 # launch. Do not edit here (read-only in flatpak installs).
 
 SCUS-97436:
   name: "Gran Turismo 4 Spec II"
-  crcs: [0x646B2E29]
+  crcs: [0x646B2E29, 0x746B2E29]
   tier: stereo
+  tiers: [projection, immersive, stereo]
   separation_note: "see stereo.bands; the scalars below are the linear fallback"
   stereo:
     separation: 0.02
@@ -44,6 +45,27 @@ SCUS-97436:
                   { address: 0x00C66110, equals: 0x006B5728, width: 4 },
                   { address: 0x00C66294, equals: 0x12, width: 4 },
                   { address: 0x00C6644C, equals: 0x0, width: 4 } ] }
+    scenes:
+      - label: offline race, server-patch disc
+        when:
+          - { pointer: 0x0065FD2C, offset: 0x50, equals: 0x006B5188, width: 4 }
+          - { pointer: 0x0065FD2C, offset: 0x1A4, notEquals: 0x00C66110, width: 4 }
+          - { pointer: 0x0065FD2C, derefOffsets: [0x1A4], offset: 0x0, equals: 0x006B5728, width: 4 }
+        base:
+          pointer: 0x0065FD2C
+          derefOffsets: [0x70, 0x4840, 0x18, 0x10, 0x44]
+          validate: { offset: 0x150, equals: 0xC2B40000 }
+        writes:
+          - { address: 0x250, relative: true, encoding: f32, source: head_yaw, compose: anchored, anchorHead: false, scale: 57.29578, axisSign: -1,
+              clampMin: -90, clampMax: 90, angles: head,
+              when: [ { pointer: 0x0065FD2C, derefOffsets: [0x1A4], offset: 0x308, equals: 0xFFFFFFFF, width: 4 },
+                      { pointer: 0x0065FD2C, derefOffsets: [0x1A4], offset: 0x184, equals: 0x12, width: 4 },
+                      { address: 0x00735088, equals: 0x0, width: 4 } ] }
+          - { address: 0x24C, relative: true, encoding: f32, source: head_pitch, compose: anchored, anchorHead: false, scale: 57.29578, axisSign: -1,
+              clampMin: -32, clampMax: 28, angles: head,
+              when: [ { pointer: 0x0065FD2C, derefOffsets: [0x1A4], offset: 0x308, equals: 0xFFFFFFFF, width: 4 },
+                      { pointer: 0x0065FD2C, derefOffsets: [0x1A4], offset: 0x184, equals: 0x12, width: 4 },
+                      { address: 0x00735088, equals: 0x0, width: 4 } ] }
   fov:
     levers:
       - name: view-zoom
@@ -57,6 +79,16 @@ SCUS-97436:
         calibration:
           model: invtan
           pairs: [[1.2, 113.71], [1.8, 91.69], [2.4, 75.42]]
+      - name: view-zoom-patched
+        address: 0x258
+        encoding: f32
+        base:
+          pointer: 0x0065FD2C
+          derefOffsets: [0x70, 0x4840, 0x18, 0x10, 0x44]
+          validate: { offset: 0x150, equals: 0xC2B40000 }
+        calibration:
+          model: invtan
+          pairs: [[1.2, 113.71], [1.8, 91.69], [2.4, 75.42]]
     scenes:
       - label: cockpit
         lever: view-zoom
@@ -66,7 +98,18 @@ SCUS-97436:
                 { address: 0x00C66110, equals: 0x006B5728, width: 4 },
                 { address: 0x00C66294, equals: 0x12, width: 4 },
                 { address: 0x00C6644C, equals: 0x0, width: 4 } ]
+      - label: cockpit, server-patch disc
+        lever: view-zoom-patched
+        target: screen
+        ramp: 0.0
+        when: [ { pointer: 0x0065FD2C, offset: 0x50, equals: 0x006B5188, width: 4 },
+                { pointer: 0x0065FD2C, offset: 0x1A4, notEquals: 0x00C66110, width: 4 },
+                { pointer: 0x0065FD2C, derefOffsets: [0x1A4], offset: 0x0, equals: 0x006B5728, width: 4 },
+                { pointer: 0x0065FD2C, derefOffsets: [0x1A4], offset: 0x308, equals: 0xFFFFFFFF, width: 4 },
+                { pointer: 0x0065FD2C, derefOffsets: [0x1A4], offset: 0x184, equals: 0x12, width: 4 },
+                { address: 0x00735088, equals: 0x0, width: 4 } ]
   projection:
+    fallback: flat
     yaw: 0x00C6615C
     pitch: 0x00C66160
     fovReadback: 0x00C6611C
@@ -80,3 +123,17 @@ SCUS-97436:
             { address: 0x00C66110, equals: 0x006B5728, width: 4 },
             { address: 0x00C66294, equals: 0x12, width: 4 },
             { address: 0x00C6644C, equals: 0x0, width: 4 } ]
+    scenes:
+      - label: offline race, server-patch disc
+        when: [ { pointer: 0x0065FD2C, offset: 0x50, equals: 0x006B5188, width: 4 },
+                { pointer: 0x0065FD2C, offset: 0x1A4, notEquals: 0x00C66110, width: 4 },
+                { pointer: 0x0065FD2C, derefOffsets: [0x1A4], offset: 0x0, equals: 0x006B5728, width: 4 },
+                { pointer: 0x0065FD2C, derefOffsets: [0x1A4], offset: 0x308, equals: 0xFFFFFFFF, width: 4 },
+                { pointer: 0x0065FD2C, derefOffsets: [0x1A4], offset: 0x184, equals: 0x12, width: 4 },
+                { address: 0x00735088, equals: 0x0, width: 4 } ]
+        base: { pointer: 0x0065FD2C, derefOffsets: [0x1A4], validate: { offset: 0x0, equals: 0x006B5728 } }
+        yaw: 0x4C
+        pitch: 0x50
+        fovReadback: 0x0C
+        yawOp: 2
+        pitchOp: 3

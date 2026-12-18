@@ -481,11 +481,7 @@ namespace VR::HandsGltf
 				b = Add(Mul(back, 0.8f), Mul(thumbward, 0.6f));
 				b = Normalize(Sub(b, Mul(d, Dot(b, d))));
 			}
-#ifdef VR_HANDS_PLANTED_FLEX_SIGN
-			const Vec3 flex_axis = Normalize(Cross(d, b));
-#else
 			const Vec3 flex_axis = Normalize(Cross(d, Mul(b, -1.0f)));
-#endif
 			const float fl = angles.deg[n][0] * (kPi / 180.0f);
 			const float sw = angles.deg[n][1] * (kPi / 180.0f);
 			const Mat4 R = Mat4::Rotation(back, sw) * Mat4::Rotation(flex_axis, fl);
@@ -506,12 +502,7 @@ namespace VR::HandsGltf
 		std::array<Mat4, kJointCount> M;
 		for (int j = 0; j < kJointCount; j++)
 		{
-#ifdef VR_HANDS_PLANTED_NO_SKIN
-			M[j] = world_from_asset;
-			(void)fk;
-#else
 			M[j] = world_from_asset * fk[j];
-#endif
 		}
 		out_p->resize(static_cast<size_t>(h.vertex_count) * 3);
 		out_n->resize(static_cast<size_t>(h.vertex_count) * 3);

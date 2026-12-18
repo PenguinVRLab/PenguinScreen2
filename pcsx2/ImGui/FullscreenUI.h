@@ -8,6 +8,7 @@
 #include "common/SmallString.h"
 
 #include <ctime>
+#include <functional>
 #include <string>
 #include <memory>
 #include <optional>
@@ -25,6 +26,9 @@ namespace FullscreenUI
 	void OnVMDestroyed();
 	void GameChanged(std::string title, std::string path, std::string serial, u32 disc_crc, u32 crc);
 	void OpenPauseMenu();
+#ifdef ENABLE_VR
+	void OpenOrClosePauseMenu(std::function<bool()> can_open);
+#endif
 
 	void OpenVRQuickMenu();
 	bool IsVRQuickMenuOpen();

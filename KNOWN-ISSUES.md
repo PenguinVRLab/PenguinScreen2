@@ -28,7 +28,7 @@ here so a quirk you notice has an explanation instead of a surprise.
   rather say so here than let you discover it.
 
 - **VR only starts when you launch with the VR launch script - by design.**
-  Running the emulator directly (a plain `pcsx2-qt`, or launching it from a
+  Running the emulator directly (a plain `pscreen2-qt`, or launching it from a
   desktop icon / Steam) always plays **flat on your monitor**, even with VR
   enabled in Settings. This is deliberate: it guarantees the emulator never
   grabs a headset runtime you didn't ask for (e.g. a background Monado). To

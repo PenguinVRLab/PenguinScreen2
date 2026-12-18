@@ -13,6 +13,7 @@
 
 #include <algorithm>
 #include <cinttypes>
+#include <cstdlib>
 #include <cmath>
 #include <limits>
 #include <cstddef>
@@ -20,6 +21,7 @@
 #include <cstring>
 #include <map>
 #include <numeric>
+#include <set>
 
 namespace VR::HandCapture
 {
@@ -127,8 +129,8 @@ namespace VR::HandCapture
 		}
 
 		[[maybe_unused]] bool FitWrist(const WristFrame& hint, BackRank rank, double mpu, double l_ref, const std::vector<u32>& tris,
-			const std::vector<ViewPoint>& view, const std::vector<u8>& view_ok, const std::vector<u32>& indices, const char* side, WristFit* out,
-			std::string* why)
+			const std::vector<u32>& reach, double w_min, double w_max, const std::vector<ViewPoint>& view, const std::vector<u8>& view_ok,
+			const std::vector<u32>& indices, const char* side, WristFit* out, std::string* why)
 		{
 			double area = 0.0;
 			V3 m{0, 0, 0};
@@ -211,6 +213,15 @@ namespace VR::HandCapture
 				first = false;
 			}
 			out->length_m = mpu * (tmax - tmin);
+			double tfar = tmax;
+			for (u32 t : reach)
+				for (int k = 0; k < 3; k++)
+				{
+					const u32 i = indices[t * 3 + k];
+					if (!view_ok[i] || !(view[i].z >= w_min) || !(view[i].z <= w_max))
+						continue;
+					tfar = std::max(tfar, (view[i].x - ref[0] - m[0]) * d[0] + (view[i].y - ref[1] - m[1]) * d[1] + (view[i].z - ref[2] - m[2]) * d[2]);
+				}
 			if (!(out->length_m >= 0.05))
 			{
 				*why = fmt::format("the {} hand is too small to fit a wrist frame ({:.4f} m along its long axis)", side, out->length_m);
@@ -231,16 +242,13 @@ namespace VR::HandCapture
 				const V3 y{sign * e[k][0], sign * e[k][1], sign * e[k][2]};
 				const V3 x = Cross3(y, z);
 				out->palm_axis = static_cast<u8>(k + 1);
-				const double back = tmax - l_ref / mpu;
+				const double back = tfar - l_ref / mpu;
 				out->frame.origin = {ref[0] + m[0] + back * d[0], ref[1] + m[1] + back * d[1], ref[2] + m[2] + back * d[2]};
 				out->frame.x_axis = x;
 				out->frame.y_axis = y;
 				out->rule = WristFit::Rule::Fitted;
 				return true;
 			};
-#ifdef VR_HANDCAP_PLANTED_BACK_NEAREST_HINT
-			rank = BackRank::Nearest;
-#endif
 			if (rank == BackRank::Nearest)
 			{
 				const int k = std::fabs(c2) >= std::fabs(c3) ? 1 : 2;
@@ -441,9 +449,6 @@ namespace VR::HandCapture
 		{
 			h->inverse_bind = ref.inverse_bind;
 			h->rest = ref.rest;
-#ifdef VR_HANDCAP_PLANTED_IBM_PERTURBED
-			h->inverse_bind[HandsGltf::IndexTip].m[12] += 0.01f;
-#endif
 		}
 
 		void RigidOnWrist(HandAsset* h)
@@ -479,11 +484,7 @@ namespace VR::HandCapture
 			return false;
 		const double x_px = (X - ofx) / 16.0;
 		const double y_px = (Y - ofy) / 16.0;
-#ifdef VR_HANDCAP_PLANTED_Q_AS_W
-		const double w = q;
-#else
 		const double w = p.k / q;
-#endif
 		out->x = (x_px - p.cx) * w / p.fx;
 		out->y = (y_px - p.cy) * w / p.fy;
 		out->z = w;
@@ -525,9 +526,6 @@ namespace VR::HandCapture
 				}
 			}
 		}
-#ifdef VR_HANDCAP_PLANTED_NO_PARTITION
-		std::fill(parent.begin(), parent.end(), 0u);
-#endif
 		std::vector<u32> label(nt, 0xFFFFFFFFu);
 		u32 n = 0;
 		for (u32 t = 0; t < nt; t++)
@@ -622,6 +620,12 @@ namespace VR::HandCapture
 			RestFix rf;
 			if (r.has_side[s] && !MakeRestFix(r.wrist[s], r.metres_per_unit, &rf))
 				return fail(fmt::format("rest_fix: the {} wrist frame or metres_per_unit is degenerate", SideName(s)));
+			if (!r.cuff_ring[s].empty() && !r.has_side[s])
+				return fail(fmt::format("cuff_ring.{} names a side the recipe does not capture", SideName(s)));
+			for (const std::array<double, 6>& f : r.cuff_ring[s])
+				for (const double x : f)
+					if (!std::isfinite(x))
+						return fail(fmt::format("cuff_ring.{} holds a UV that is not a finite number", SideName(s)));
 		}
 		return true;
 	}
@@ -711,8 +715,6 @@ namespace VR::HandCapture
 			return refuse("the texture was not decoded");
 		if (!cap.flags.empty() && cap.flags.size() != nt)
 			return refuse("the capture's triangle flags do not match its triangles");
-		const auto built = [&cap](size_t t) { return cap.flags.empty() || (cap.flags[t] & kFaceDrawn) != 0; };
-
 		std::vector<ViewPoint> view(nv);
 		std::vector<u8> view_ok(nv, 0);
 		std::vector<u64> keys(nt * 3);
@@ -722,11 +724,44 @@ namespace VR::HandCapture
 			view_ok[i] = Unproject(v.x, v.y, v.ofx, v.ofy, v.q, recipe.projection, &view[i]) ? 1 : 0;
 		}
 		for (size_t i = 0; i < nt * 3; i++)
-		{
 			if (cap.indices[i] >= nv)
 				return refuse("a captured index is out of range");
+		std::vector<u8> built_face(nt, 1);
+		for (size_t t = 0; t < nt; t++)
+		{
+			if (cap.flags.empty())
+				continue;
+			const u8 f = cap.flags[t];
+			if (!(f & kFaceDrawn))
+			{
+				built_face[t] = 0;
+				continue;
+			}
+			if (!(f & kFaceAdc))
+				continue;
+			for (int k = 0; k < 3; k++)
+			{
+				const u32 i = cap.indices[t * 3 + k];
+				const CapturedVertex& cv = cap.vertices[i];
+				const double px = (static_cast<double>(cv.x) - cv.ofx) / 16.0, py = (static_cast<double>(cv.y) - cv.ofy) / 16.0;
+				const bool tested = !cap.has_scissor ||
+									(px >= cap.sc_x0 && px < cap.sc_x1 + 1.0 && py >= cap.sc_y0 && py < cap.sc_y1 + 1.0);
+				if (!view_ok[i] || (tested && (!(view[i].z >= recipe.w_min) || !(view[i].z <= recipe.w_max))))
+				{
+					built_face[t] = 0;
+					res.slot_faces_left_out++;
+					break;
+				}
+			}
+		}
+		const auto built = [&built_face](size_t t) { return built_face[t] != 0; };
+		for (size_t i = 0; i < nt * 3; i++)
+		{
 			if (!view_ok[cap.indices[i]] && built(i / 3))
+			{
+				res.q_refused = true;
 				return refuse("a vertex has no usable Q");
+			}
 			const CapturedVertex& v = cap.vertices[cap.indices[i]];
 			keys[i] = PositionKey(v.x, v.y, v.z);
 		}
@@ -773,27 +808,6 @@ namespace VR::HandCapture
 		std::vector<int> tri_side(nt, -1);
 		for (size_t t = 0; t < nt; t++)
 			tri_side[t] = object_side[object[t]];
-#ifdef VR_HANDCAP_PLANTED_SIDE_FROM_UV
-		{
-			std::map<std::array<u64, 3>, int> first;
-			for (size_t t = 0; t < nt; t++)
-			{
-				std::array<u64, 3> k;
-				for (int i = 0; i < 3; i++)
-				{
-					const CapturedVertex& v = cap.vertices[cap.indices[t * 3 + i]];
-					const float u = v.s / v.q, w = v.t / v.q;
-					u32 a, b;
-					std::memcpy(&a, &u, 4);
-					std::memcpy(&b, &w, 4);
-					k[i] = static_cast<u64>(a) | (static_cast<u64>(b) << 32);
-				}
-				std::sort(k.begin(), k.end());
-				const auto [it, inserted] = first.try_emplace(k, tri_side[t]);
-				tri_side[t] = it->second;
-			}
-		}
-#endif
 		std::array<std::vector<u32>, 2> side_tris;
 		for (size_t t = 0; t < nt; t++)
 			if (tri_side[t] >= 0)
@@ -812,39 +826,251 @@ namespace VR::HandCapture
 						sv++;
 					}
 			const u32 st = static_cast<u32>(side_tris[s].size());
-#ifndef VR_HANDCAP_PLANTED_NO_FINGERPRINT
 			if (sv < recipe.vertices_min || sv > recipe.vertices_max)
+			{
+				res.fingerprint_refused = true;
 				return refuse(fmt::format("fingerprint mismatch (vertices {}, want {}..{}) on the {} side", sv, recipe.vertices_min,
 					recipe.vertices_max, SideName(s)));
+			}
 			if (st < recipe.triangles_min || st > recipe.triangles_max)
+			{
+				res.fingerprint_refused = true;
 				return refuse(fmt::format("fingerprint mismatch (triangles {}, want {}..{}) on the {} side", st, recipe.triangles_min,
 					recipe.triangles_max, SideName(s)));
+			}
 			if (recipe.texture_w && (cap.texture.width != recipe.texture_w || cap.texture.height != recipe.texture_h))
 				return refuse(fmt::format("fingerprint mismatch (texture {}x{}, want {}x{})", cap.texture.width, cap.texture.height,
 					recipe.texture_w, recipe.texture_h));
-#endif
-#ifndef VR_HANDCAP_PLANTED_NO_OPEN_EDGE_CHECK
 			const u32 open = OpenEdges(keys, side_tris[s]);
 			if (open < recipe.open_edges_min || open > recipe.open_edges_max)
 				return refuse(fmt::format("the {} hand is not whole (open edges {}, want {}..{})", SideName(s), open, recipe.open_edges_min,
 					recipe.open_edges_max));
-#endif
 		}
 
-		std::array<std::vector<u32>, 2> tris;
+		std::array<std::vector<u32>, 2> tris, reach;
 		for (int s = 0; s < 2; s++)
 		{
 			for (u32 t : side_tris[s])
 			{
+				const bool placed = view_ok[cap.indices[t * 3]] && view_ok[cap.indices[t * 3 + 1]] && view_ok[cap.indices[t * 3 + 2]];
+				const std::array<double, 3> c = placed ? tri_centroid(t) : std::array<double, 3>{0.0, 0.0, 0.0};
+				if (placed && recipe.has_trim && recipe.trim_box.Contains(c[0], c[1], c[2]))
+					continue;
+				(void)placed;
+				reach[s].push_back(t);
 				if (!built(t))
 					continue;
-#ifndef VR_HANDCAP_PLANTED_NO_TRIM
-				const std::array<double, 3> c = tri_centroid(t);
-				if (recipe.has_trim && recipe.trim_box.Contains(c[0], c[1], c[2]))
-					continue;
-#endif
 				tris[s].push_back(t);
 			}
+		}
+		for (int s = 0; s < 2; s++)
+		{
+			const std::vector<std::array<double, 6>>& ring = recipe.cuff_ring[s];
+			if (!recipe.has_side[s] || ring.empty())
+				continue;
+			auto cuff_refuse = [&](std::string why) {
+				res.cuff_refused = true;
+				return refuse(fmt::format("the {} cuff ring {}", SideName(s), why));
+			};
+			auto uv_near = [&](u32 i, double u, double v) {
+				const CapturedVertex& cv = cap.vertices[i];
+				const double cu = static_cast<double>(cv.s) / cv.q, cw = static_cast<double>(cv.t) / cv.q;
+				return std::fabs(cu - u) <= kCuffUvTol && std::fabs(cw - v) <= kCuffUvTol;
+			};
+			using Edge = std::pair<u64, u64>;
+			auto edge_of = [&](u32 t, int k) {
+				const u64 a = keys[t * 3 + k], b = keys[t * 3 + (k + 1) % 3];
+				return Edge{std::min(a, b), std::max(a, b)};
+			};
+			std::set<Edge> ring_edges;
+			std::vector<std::pair<u32, Edge>> seeds;
+			for (size_t n = 0; n < ring.size(); n++)
+			{
+				const std::array<double, 6>& e = ring[n];
+				std::vector<std::pair<u32, Edge>> hits;
+				for (u32 t : tris[s])
+					for (int c = 0; c < 3; c++)
+					{
+						const u32 ic = cap.indices[t * 3 + c], ia = cap.indices[t * 3 + (c + 1) % 3], ib = cap.indices[t * 3 + (c + 2) % 3];
+						if (uv_near(ic, e[4], e[5]) &&
+							((uv_near(ia, e[0], e[1]) && uv_near(ib, e[2], e[3])) || (uv_near(ia, e[2], e[3]) && uv_near(ib, e[0], e[1]))))
+						{
+							hits.push_back({t, edge_of(t, (c + 1) % 3)});
+							break;
+						}
+					}
+				if (hits.empty())
+					return cuff_refuse(fmt::format("is not whole (ring face {} of {} matches no built face)", n + 1, ring.size()));
+				if (hits.size() > 1)
+					return cuff_refuse(fmt::format("is ambiguous (ring face {} of {} matches {} built faces)", n + 1, ring.size(), hits.size()));
+				if (hits[0].second.first == hits[0].second.second || !ring_edges.insert(hits[0].second).second)
+					return cuff_refuse(fmt::format("is ambiguous (ring face {} of {} has no edge of its own)", n + 1, ring.size()));
+				seeds.push_back(hits[0]);
+			}
+			std::map<Edge, std::vector<u32>> edge_faces;
+			for (u32 t : tris[s])
+				for (int k = 0; k < 3; k++)
+					if (const Edge e = edge_of(t, k); e.first != e.second)
+						edge_faces[e].push_back(t);
+			std::vector<u8> glove(nt, 0);
+			std::vector<u32> todo;
+			for (const auto& seed : seeds)
+				if (!glove[seed.first])
+				{
+					glove[seed.first] = 1;
+					todo.push_back(seed.first);
+				}
+			while (!todo.empty())
+			{
+				const u32 t = todo.back();
+				todo.pop_back();
+				for (int k = 0; k < 3; k++)
+				{
+					const Edge e = edge_of(t, k);
+					if (e.first == e.second || ring_edges.count(e))
+						continue;
+					for (u32 f : edge_faces[e])
+						if (!glove[f])
+						{
+							glove[f] = 1;
+							todo.push_back(f);
+						}
+				}
+			}
+			for (const auto& seed : seeds)
+				for (u32 f : edge_faces[seed.second])
+					if (f != seed.first && glove[f])
+						return cuff_refuse("does not separate the glove (a face beyond it is reached from the glove side)");
+			const size_t before = tris[s].size();
+			std::erase_if(tris[s], [&](u32 t) { return glove[t] == 0; });
+			res.cuff_cut[s] = static_cast<u32>(before - tris[s].size());
+		}
+		for (int s = 0; s < 2; s++)
+		{
+			std::map<std::pair<u64, u64>, std::vector<u32>> edge_faces;
+			std::map<std::pair<u64, u64>, u32> holders;
+			std::set<std::array<u64, 3>> distinct;
+			auto edge = [&](u32 t, int k) {
+				const u64 a = keys[t * 3 + k], b = keys[t * 3 + (k + 1) % 3];
+				return std::pair<u64, u64>{std::min(a, b), std::max(a, b)};
+			};
+			for (u32 t : reach[s])
+			{
+				std::array<u64, 3> c = {keys[t * 3], keys[t * 3 + 1], keys[t * 3 + 2]};
+				std::sort(c.begin(), c.end());
+				if (c[0] != c[1] && c[1] != c[2] && distinct.insert(c).second)
+					for (int k = 0; k < 3; k++)
+						holders[edge(t, k)]++;
+				for (int k = 0; k < 3; k++)
+					if (const auto e = edge(t, k); e.first != e.second)
+						edge_faces[e].push_back(t);
+			}
+			auto third = [&](u32 f, const std::pair<u64, u64>& e) {
+				int off = -1, na = 0, nb = 0;
+				for (int k = 0; k < 3; k++)
+				{
+					const u64 c = keys[f * 3 + k];
+					na += c == e.first, nb += c == e.second;
+					if (c != e.first && c != e.second)
+						off = k;
+				}
+				return na == 1 && nb == 1 ? off : -1;
+			};
+			auto corner = [&](u32 f, u64 key) {
+				int j = 0;
+				while (j < 2 && keys[f * 3 + j] != key)
+					j++;
+				return cap.indices[f * 3 + j];
+			};
+			auto side = [&](u32 f, const std::pair<u64, u64>& e, std::array<double, 3>* d) {
+				const u32 a = corner(f, e.first), b = corner(f, e.second), c = cap.indices[f * 3 + third(f, e)];
+				if (!view_ok[a] || !view_ok[b] || !view_ok[c])
+					return false;
+				const std::array<double, 3> u = {view[b].x - view[a].x, view[b].y - view[a].y, view[b].z - view[a].z};
+				const std::array<double, 3> w = {view[c].x - view[a].x, view[c].y - view[a].y, view[c].z - view[a].z};
+				const double uu = u[0] * u[0] + u[1] * u[1] + u[2] * u[2];
+				const double along = (w[0] * u[0] + w[1] * u[1] + w[2] * u[2]) / uu;
+				for (int i = 0; i < 3; i++)
+					(*d)[i] = w[i] - along * u[i];
+				return uu > 0.0 && (*d)[0] * (*d)[0] + (*d)[1] * (*d)[1] + (*d)[2] * (*d)[2] > 0.0;
+			};
+			auto same_uvs = [&](u32 f, u32 g, const std::pair<u64, u64>& e) {
+				for (const u64 key : {e.first, e.second})
+				{
+					const CapturedVertex& p = cap.vertices[corner(f, key)];
+					const CapturedVertex& q = cap.vertices[corner(g, key)];
+					if (p.s / p.q != q.s / q.q || p.t / p.q != q.t / q.q)
+						return false;
+				}
+				return true;
+			};
+			std::vector<u8> reached(nt, 0);
+			std::vector<u32> todo = tris[s];
+			for (u32 t : todo)
+				reached[t] = 1;
+			for (;;)
+			{
+				while (!todo.empty())
+				{
+					const u32 t = todo.back();
+					todo.pop_back();
+					for (int k = 0; k < 3; k++)
+					{
+						const auto e = edge(t, k);
+						if (e.first == e.second)
+							continue;
+						if (const auto h = holders.find(e); h != holders.end() && h->second > 2)
+							continue;
+						for (u32 f : edge_faces[e])
+							if (!reached[f])
+							{
+								reached[f] = 1;
+								todo.push_back(f);
+							}
+					}
+				}
+				std::vector<u32> add;
+				for (const auto& [e, fs] : edge_faces)
+				{
+					if (const auto h = holders.find(e); h == holders.end() || h->second <= 2)
+						continue;
+					std::vector<u32> on;
+					std::set<std::array<u64, 3>> on_distinct;
+					for (u32 f : fs)
+						if (reached[f] && third(f, e) >= 0)
+						{
+							on.push_back(f);
+							std::array<u64, 3> c = {keys[f * 3], keys[f * 3 + 1], keys[f * 3 + 2]};
+							std::sort(c.begin(), c.end());
+							on_distinct.insert(c);
+						}
+					if (on.empty())
+						continue;
+					std::vector<std::array<double, 3>> dir(on.size());
+					bool placed = true, closed = false;
+					for (size_t i = 0; i < on.size(); i++)
+						placed = side(on[i], e, &dir[i]) && placed;
+					if (!placed)
+						closed = on_distinct.size() >= 2;
+					for (size_t i = 0; placed && i < on.size(); i++)
+						for (size_t j = i + 1; j < on.size(); j++)
+							closed = closed || dir[i][0] * dir[j][0] + dir[i][1] * dir[j][1] + dir[i][2] * dir[j][2] < 0.0;
+					if (closed)
+						continue;
+					for (u32 f : fs)
+						if (!reached[f] && std::any_of(on.begin(), on.end(), [&](u32 g) { return same_uvs(f, g, e); }))
+							add.push_back(f);
+				}
+				for (u32 f : add)
+					if (!reached[f])
+					{
+						reached[f] = 1;
+						todo.push_back(f);
+					}
+				if (todo.empty())
+					break;
+			}
+			std::erase_if(reach[s], [&](u32 t) { return !reached[t]; });
 		}
 
 		for (int s = 0; s < 2; s++)
@@ -858,19 +1084,21 @@ namespace VR::HandCapture
 			WristFit& fit = res.wrist[s];
 			fit.rule = WristFit::Rule::Recipe;
 			fit.frame = recipe.wrist[s];
-#ifndef VR_HANDCAP_PLANTED_WRIST_RECIPE
-			if (!IsIdentityHint(recipe.wrist[s]))
+			const bool as_given = recipe.wrist_as_given;
+			if (!as_given && IsIdentityHint(recipe.wrist[s]))
+				return refuse(fmt::format("the {} wrist frame of the recipe is the identity: no hint to fit the wrist frame from", SideName(s)));
+			if (!as_given)
 			{
 				const HandsGltf::Vec3 tip = reference[s]->rest[HandsGltf::MiddleTip], wr = reference[s]->rest[HandsGltf::Wrist];
 				const double l_ref = std::sqrt(static_cast<double>(tip.x - wr.x) * (tip.x - wr.x) + static_cast<double>(tip.y - wr.y) * (tip.y - wr.y) +
 											   static_cast<double>(tip.z - wr.z) * (tip.z - wr.z));
-				if (!FitWrist(recipe.wrist[s], recipe.back[s], recipe.metres_per_unit, l_ref, tris[s], view, view_ok, cap.indices, SideName(s), &fit, &why))
+				if (!FitWrist(recipe.wrist[s], recipe.back[s], recipe.metres_per_unit, l_ref, tris[s], reach[s], recipe.w_min, recipe.w_max, view,
+						view_ok, cap.indices, SideName(s), &fit, &why))
 				{
 					res.fit_refused = true;
 					return refuse(why);
 				}
 			}
-#endif
 			RestFix rf;
 			if (!MakeRestFix(fit.frame, recipe.metres_per_unit, &rf))
 				return refuse(fmt::format("the fitted {} wrist frame is degenerate", SideName(s)));
@@ -878,11 +1106,7 @@ namespace VR::HandCapture
 			h.right = (s == 1);
 			h.double_sided = true;
 			std::vector<u8> flip;
-#ifndef VR_HANDCAP_PLANTED_NO_ORIENT
 			res.orient[s] = OrientFaces(tris[s], keys, view, cap.indices, &flip);
-#else
-			flip.assign(tris[s].size(), 0);
-#endif
 			std::vector<s32> remap(nv, -1);
 			for (size_t f = 0; f < tris[s].size(); f++)
 			{
@@ -898,11 +1122,7 @@ namespace VR::HandCapture
 						const CapturedVertex& cv = cap.vertices[src];
 						const std::array<float, 3> f = VertexColourFactor(cv.rgba, cap.tfx);
 						h.colors.insert(h.colors.end(), {f[0], f[1], f[2]});
-#ifdef VR_HANDCAP_PLANTED_UVSWAP
-						h.uvs.insert(h.uvs.end(), {cv.t / cv.q, cv.s / cv.q});
-#else
 						h.uvs.insert(h.uvs.end(), {cv.s / cv.q, cv.t / cv.q});
-#endif
 					}
 				}
 				const int order[3] = {0, flip[f] ? 2 : 1, flip[f] ? 1 : 2};
@@ -958,6 +1178,10 @@ namespace VR::HandCapture
 			return;
 		m_pending = recipe ? std::make_unique<Recipe>(*recipe) : nullptr;
 		m_fit_retries = 0;
+		m_fp_retries = 0;
+		m_q_retries = 0;
+		m_cuff_retries = 0;
+		m_armed_recipe = false;
 		m_cfg_gen.fetch_add(1, std::memory_order_acq_rel);
 		{
 			std::lock_guard pub(m_pub_mutex);
@@ -982,6 +1206,26 @@ namespace VR::HandCapture
 			return;
 		}
 		Console.WriteLnFmt("(VR) HandCapture: armed for {}.", recipe->serial);
+		m_armed_recipe = true;
+		SetState(State::Watching);
+		m_active.store(true, std::memory_order_release);
+	}
+
+
+	void Module::RearmOnToggle()
+	{
+		std::lock_guard lock(m_cfg_mutex);
+		const State st = GetState();
+		if (!m_pending || !m_armed_recipe || (st != State::Refused && st != State::TimedOut))
+			return;
+		m_fit_retries = 0;
+		m_fp_retries = 0;
+		m_q_retries = 0;
+		m_cuff_retries = 0;
+		m_cfg_gen.fetch_add(1, std::memory_order_acq_rel);
+		Console.WriteLnFmt("(VR) HandCapture: Game Hands was switched on again after the capture {}: watching again from the start (the retries count from zero).",
+			st == State::Refused ? "was refused" : "timed out");
+		Console.WriteLnFmt("(VR) HandCapture: armed for {}.", m_pending->serial);
 		SetState(State::Watching);
 		m_active.store(true, std::memory_order_release);
 	}
@@ -1134,10 +1378,8 @@ namespace VR::HandCapture
 	{
 		GIFRegTEX0 tex0;
 		tex0.U64 = raw;
-#ifndef VR_HANDCAP_PLANTED_SELECTOR_NO_TBP0
 		if (tex0.TBP0 != m_recipe.tbp0)
 			return false;
-#endif
 		if (tex0.PSM != m_recipe.psm || tex0.TW != m_recipe.tw || tex0.TH != m_recipe.th)
 			return false;
 		if (m_recipe.has_clut && (tex0.CBP != m_recipe.cbp || tex0.CPSM != m_recipe.cpsm))
@@ -1159,7 +1401,6 @@ namespace VR::HandCapture
 
 	void Module::OnKick(const void* v0, const void* v1, const void* v2, u32 adc, u64 tex0, s64 frame)
 	{
-#ifndef VR_HANDCAP_PLANTED_TAP_BYPASSED
 		SyncConfig();
 		if (!m_have_recipe || !TextureMatches(tex0))
 		{
@@ -1191,9 +1432,6 @@ namespace VR::HandCapture
 		if (!flags)
 			m_stats.kicks_tapped++;
 		m_trace_tap = (flags & kFaceZeroArea) ? 2 : 1;
-#else
-		(void)v0, (void)v1, (void)v2, (void)adc, (void)tex0, (void)frame;
-#endif
 	}
 
 	bool Module::FindHands(const GsDraw& d, bool* from_tap)
@@ -1257,13 +1495,11 @@ namespace VR::HandCapture
 					break;
 				}
 				bool tested = true;
-#ifndef VR_HANDCAP_PLANTED_W_ALL_VERTICES
 				if (d.has_scissor)
 				{
 					const double px = (static_cast<double>(g.XYZ.X) - d.ofx) / 16.0, py = (static_cast<double>(g.XYZ.Y) - d.ofy) / 16.0;
 					tested = px >= d.sc_x0 && px < d.sc_x1 + 1.0 && py >= d.sc_y0 && py < d.sc_y1 + 1.0;
 				}
-#endif
 				const double w = m_recipe.projection.k / q;
 				if (tested && (w < m_recipe.w_min || w > m_recipe.w_max))
 				{
@@ -1315,6 +1551,7 @@ namespace VR::HandCapture
 	{
 		constexpr double kUvCell = 1e-4;
 		constexpr double kUvTol = 5e-5;
+		static_assert(kUvTol == kCuffUvTol, "THE CUFF CUT matches UVs across frames as HIDE does: one tolerance");
 		constexpr u32 kNoUv = 0xFFFFFFFFu, kUvUnset = 0xFFFFFFFEu;
 		u64 UvCellKey(s64 cx, s64 cy) { return static_cast<u64>(static_cast<u32>(cx)) | (static_cast<u64>(static_cast<u32>(cy)) << 32); }
 		u64 UvTriKey(u32 a, u32 b, u32 c)
@@ -1373,10 +1610,6 @@ namespace VR::HandCapture
 		const size_t nt = c.indices.size() / 3;
 		for (size_t t = 0; t < nt; t++)
 		{
-#ifdef VR_HANDCAP_PLANTED_HIDE_DRAWN_ONLY
-			if (!c.flags.empty() && (c.flags[t] & kFaceAdc))
-				continue;
-#endif
 			const u32 a = pid[c.indices[t * 3]], b = pid[c.indices[t * 3 + 1]], cc = pid[c.indices[t * 3 + 2]];
 			if (a == kNoUv || b == kNoUv || cc == kNoUv || m_hide_uv.size() >= (1u << 21))
 				continue;
@@ -1425,20 +1658,10 @@ namespace VR::HandCapture
 		if (!d.edit_indices || !d.edit_count)
 			return false;
 		u32 w = 0;
-#ifdef VR_HANDCAP_PLANTED_SPLIT_DROPS_ONE
-		bool dropped = false;
-#endif
 		for (u32 t = 0; t < kept; t++)
 		{
 			if (!m_keep[t])
 				continue;
-#ifdef VR_HANDCAP_PLANTED_SPLIT_DROPS_ONE
-			if (!dropped)
-			{
-				dropped = true;
-				continue;
-			}
-#endif
 			const u16 i0 = d.indices[t * 3], i1 = d.indices[t * 3 + 1], i2 = d.indices[t * 3 + 2];
 			d.edit_indices[w++] = i0;
 			d.edit_indices[w++] = i1;
@@ -1538,6 +1761,11 @@ namespace VR::HandCapture
 				c.indices.push_back(it->second);
 			}
 		}
+		if (c.draws == 0)
+		{
+			c.has_scissor = d.has_scissor;
+			c.sc_x0 = d.sc_x0, c.sc_x1 = d.sc_x1, c.sc_y0 = d.sc_y0, c.sc_y1 = d.sc_y1;
+		}
 		c.draws++;
 		c.tfx = tex0.TFX;
 		if (!c.texture.Valid() && d.mem)
@@ -1586,7 +1814,6 @@ namespace VR::HandCapture
 			if (!r.ok)
 			{
 				Console.WarningFmt("(VR) HandCapture: refused: {}. The glove stays.", r.reason);
-#ifndef VR_HANDCAP_PLANTED_FIT_REFUSAL_FINAL
 				if (r.fit_refused && m_fit_retries < kFitRetries)
 				{
 					m_fit_retries++;
@@ -1596,28 +1823,53 @@ namespace VR::HandCapture
 					SetState(State::Watching);
 					return;
 				}
-#endif
+				if (r.fingerprint_refused && m_fp_retries < kFingerprintRetries)
+				{
+					m_fp_retries++;
+					Console.WarningFmt("(VR) HandCapture: the fingerprint refused this capture: watching for another (retry {} of {}, after {} frames).",
+						m_fp_retries, kFingerprintRetries, kFingerprintRetryHoldFrames);
+					m_retry_reset.store(true, std::memory_order_release);
+					SetState(State::Watching);
+					return;
+				}
+				if (r.q_refused && m_q_retries < kQRetries)
+				{
+					m_q_retries++;
+					Console.WarningFmt("(VR) HandCapture: the Q check refused this capture: watching for another (retry {} of {}, after {} frames).",
+						m_q_retries, kQRetries, kQRetryHoldFrames);
+					m_retry_reset.store(true, std::memory_order_release);
+					SetState(State::Watching);
+					return;
+				}
+				if (r.cuff_refused && m_cuff_retries < kCuffRetries)
+				{
+					m_cuff_retries++;
+					Console.WarningFmt("(VR) HandCapture: the cuff cut refused this capture: watching for another (retry {} of {}, after {} frames).",
+						m_cuff_retries, kCuffRetries, kCuffRetryHoldFrames);
+					m_retry_reset.store(true, std::memory_order_release);
+					SetState(State::Watching);
+					return;
+				}
 				SetState(State::Refused);
 				m_active.store(false, std::memory_order_release);
 				return;
 			}
-#ifdef VR_HANDCAP_PLANTED_G01_MOVE_FIRST
-			{
-				std::lock_guard pub(m_pub_mutex);
-				for (int s = 0; s < 2; s++)
-					m_pub[s] = r.has[s] ? std::make_shared<const HandAsset>(std::move(r.hands[s])) : nullptr;
-			}
-#endif
 			const u32 built_left = r.has[0] ? r.hands[0].TriangleCount() : 0u;
 			const u32 built_right = r.has[1] ? r.hands[1].TriangleCount() : 0u;
-#ifndef VR_HANDCAP_PLANTED_G01_MOVE_FIRST
 			{
 				std::lock_guard pub(m_pub_mutex);
 				for (int s = 0; s < 2; s++)
 					m_pub[s] = r.has[s] ? std::make_shared<const HandAsset>(std::move(r.hands[s])) : nullptr;
 			}
-#endif
 			Console.WriteLnFmt("(VR) HandCapture: built the game's hands (left {} triangles, right {} triangles).", built_left, built_right);
+			if (!recipe.cuff_ring[0].empty() || !recipe.cuff_ring[1].empty())
+			{
+				auto cuff_text = [&](int s) { return recipe.cuff_ring[s].empty() ? std::string("no ring") : fmt::format("{} faces", r.cuff_cut[s]); };
+				Console.WriteLnFmt("(VR) HandCapture: cut at the cuff ring: left {}, right {}.", cuff_text(0), cuff_text(1));
+			}
+			if (r.slot_faces_left_out)
+				Console.WriteLnFmt("(VR) HandCapture: left out {} faces the game did not draw in the grabbed frame, drawn only in an earlier one, "
+								   "that fail the selector's Q and w test there (the slot rule).", r.slot_faces_left_out);
 			Console.WriteLnFmt("(VR) HandCapture: oriented the built triangles: left {}, right {}.", OrientText(r.orient[0], r.has[0]),
 				OrientText(r.orient[1], r.has[1]));
 			Console.WriteLnFmt("(VR) HandCapture: fitted the wrist frames: left {}, right {}.", WristFitText(r.wrist[0]), WristFitText(r.wrist[1]));
@@ -1628,17 +1880,8 @@ namespace VR::HandCapture
 
 	bool Module::RunInRow(s64 prev_seen, s64 frame) const
 	{
-#ifdef VR_HANDCAP_PLANTED_GRAB_FRAME_STEP
-		(void)prev_seen;
-		return m_last_frame + 1 == frame;
-#else
-#ifdef VR_HANDCAP_PLANTED_RUN_NO_STEP_LIMIT
-		const bool step_ok = true;
-#else
 		const bool step_ok = m_recipe.max_frame_step == 0 || frame - m_last_frame <= static_cast<s64>(m_recipe.max_frame_step);
-#endif
 		return m_last_frame >= 0 && prev_seen == m_last_frame && frame > m_last_frame && step_ok;
-#endif
 	}
 
 	void Module::EndFrame()
@@ -1651,9 +1894,6 @@ namespace VR::HandCapture
 		m_watch.frames++;
 		if (m_watch_prev_seen >= 0)
 			bucket(m_watch.seen_gaps, m_cur_frame - m_watch_prev_seen);
-#ifdef VR_HANDCAP_PLANTED_STATUS_GAP_FROM_SEEN
-		const s64 planted_prev_seen = m_watch_prev_seen;
-#endif
 		m_watch_prev_seen = m_cur_frame;
 		const s64 prev_seen = m_run_prev_seen;
 		m_run_prev_seen = m_cur_frame;
@@ -1672,11 +1912,7 @@ namespace VR::HandCapture
 		const bool in_row = RunInRow(prev_seen, m_cur_frame);
 		const bool same_totals = m_cur == m_last;
 		const double motion = m_last_frame >= 0 ? ShapeMotion(m_cur_shapes, m_last_shapes) : -1.0;
-#ifdef VR_HANDCAP_PLANTED_STILLNESS_OFF
-		const bool still = true;
-#else
 		const bool still = m_recipe.max_motion_px <= 0.0 || (motion >= 0.0 && motion <= m_recipe.max_motion_px);
-#endif
 		const bool continues = in_row && same_totals && still;
 		m_stable = continues ? m_stable + 1 : 1;
 		m_watch.hand_frames++;
@@ -1692,11 +1928,7 @@ namespace VR::HandCapture
 		}
 		if (m_last_frame >= 0)
 		{
-#ifdef VR_HANDCAP_PLANTED_STATUS_GAP_FROM_SEEN
-			bucket(m_watch.gaps, m_cur_frame - planted_prev_seen);
-#else
 			bucket(m_watch.gaps, m_cur_frame - m_last_frame);
-#endif
 			if (!continues)
 			{
 				const bool gap = !in_row;
@@ -1715,7 +1947,6 @@ namespace VR::HandCapture
 		m_watch.last_draws = m_cur.draws;
 		if (m_grab_frame == m_cur_frame)
 		{
-#ifndef VR_HANDCAP_PLANTED_UNSTABLE_GRAB
 			if (!continues)
 			{
 				m_watch.grab_aborts++;
@@ -1723,7 +1954,6 @@ namespace VR::HandCapture
 				m_capture.reset();
 			}
 			else
-#endif
 			{
 				WatchStatusLine("grab", std::chrono::duration<double>(std::chrono::steady_clock::now() - m_watch_start).count(),
 					HaveReference());
@@ -1831,12 +2061,7 @@ namespace VR::HandCapture
 		std::FILE* const f = m_trace.load(std::memory_order_relaxed);
 		if (!f || !m_have_recipe || !TextureMatches(tex0))
 			return;
-#ifdef VR_HANDCAP_PLANTED_TRACE_DROP
-		if (m_trace_kicks_in_batch++ == 1)
-			return;
-#else
 		m_trace_kicks_in_batch++;
-#endif
 		const GSVertex* g[3] = {static_cast<const GSVertex*>(v0), static_cast<const GSVertex*>(v1), static_cast<const GSVertex*>(v2)};
 		std::fprintf(f, "K %" PRId64 " %" PRIu64 " %u %u %u %u %u", static_cast<int64_t>(frame), static_cast<uint64_t>(m_trace_kseq++), prim,
 			adc ? 1u : 0u, invalid ? 1u : 0u, cull, tap);
@@ -2061,10 +2286,8 @@ namespace VR::HandCapture
 		bool from_tap = false;
 		if (st == State::Ready)
 		{
-#ifndef VR_HANDCAP_PLANTED_HIDE_IGNORES_TOGGLE
 			if (!Enabled())
 				return false;
-#endif
 #if defined(ENABLE_VR) && defined(VR_HANDCAP_EXPERIMENT_TAP_IN_READY)
 			if (!BatchMatches(d))
 				return false;
@@ -2084,10 +2307,6 @@ namespace VR::HandCapture
 #else
 			if (!BatchMatches(d))
 				return false;
-#endif
-#ifdef VR_HANDCAP_PLANTED_HIDE_WRITES
-			if (d.mem)
-				d.mem->vm8()[0] += 1;
 #endif
 			return Hide(d);
 		}
@@ -2117,7 +2336,6 @@ namespace VR::HandCapture
 					if (m_cfg_gen.load(std::memory_order_acquire) == m_seen_gen)
 					{
 						WatchStatusLine("timeout", waited, m_reference[0] && m_reference[1]);
-#ifndef VR_HANDCAP_PLANTED_TIMEOUT_FINAL
 						if (m_watch.timeout_retries < kTimeoutRetries)
 						{
 							m_watch.timeout_retries++;
@@ -2126,7 +2344,6 @@ namespace VR::HandCapture
 							retried = true;
 						}
 						else
-#endif
 						{
 							Console.WarningFmt("(VR) HandCapture: timed out after {:.0f} s without a stable match. The glove stays.", waited);
 							SetState(State::TimedOut);
@@ -2165,11 +2382,7 @@ namespace VR::HandCapture
 		m_cur_matched = true;
 		const bool first_batch = m_cur.draws == 0;
 		m_cur.objects += m_hand_objects;
-#ifdef VR_HANDCAP_PLANTED_GRAB_ON_DRAWN
-		m_cur.triangles += m_hand_drawn;
-#else
 		m_cur.triangles += m_hand_triangles;
-#endif
 		m_cur.draws++;
 		{
 			const size_t first = m_cur_shapes.size();
@@ -2211,11 +2424,7 @@ namespace VR::HandCapture
 			std::lock_guard lock(m_cfg_mutex);
 			have_reference = m_reference[0] && m_reference[1];
 		}
-#ifdef VR_HANDCAP_PLANTED_UNSTABLE_GRAB
-		const bool stable = true;
-#else
 		const bool stable = m_stable >= m_recipe.stable_frames && RunInRow(m_run_prev_seen, d.frame);
-#endif
 		if (m_grab_frame < 0 && stable && !have_reference && m_cur.draws == 1)
 			m_watch.stable_no_ref++;
 		if (m_grab_frame == d.frame)

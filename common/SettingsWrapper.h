@@ -18,6 +18,8 @@ public:
 	virtual bool IsLoading() const = 0;
 	virtual bool IsSaving() const = 0;
 
+	const SettingsInterface& GetSettingsInterface() const { return m_si; }
+
 	virtual void Entry(const char* section, const char* var, int& value, const int defvalue = 0) = 0;
 	virtual void Entry(const char* section, const char* var, uint& value, const uint defvalue = 0) = 0;
 	virtual void Entry(const char* section, const char* var, bool& value, const bool defvalue = false) = 0;

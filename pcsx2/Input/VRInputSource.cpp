@@ -153,10 +153,8 @@ void VRInputSource::SetActiveControls(std::vector<VR::ProfileDB::SpatialControlS
 	const bool live = !specs.empty();
 	{
 		std::lock_guard lock(s_specs_mutex);
-#ifndef VR_FORKBUGS_PLANTED_B2_EQUAL
 		if (specs == s_specs)
 			return;
-#endif
 		s_specs = std::move(specs);
 		s_specs_generation++;
 	}
@@ -174,10 +172,6 @@ void VRInputSource::SetGuestReader(GuestReader reader)
 	s_guest_reader.store(reader, std::memory_order_release);
 }
 
-u64 VRInputSource::EventsEmittedForTest()
-{
-	return s_events_emitted.load(std::memory_order_relaxed);
-}
 
 float VRInputSource::CompensateAxisScale(float value, float axis_scale)
 {
@@ -312,6 +306,7 @@ void VRInputSource::Instance::ResetState()
 	shifter_state.Reset();
 	stick_state.Reset();
 	at_stop = {};
+	end_stop_state = {};
 	break_away_flash_s = {};
 }
 
@@ -379,7 +374,8 @@ std::array<float, 2> VRInputSource::Instance::LeverValues() const
 	}
 }
 
-void VRInputSource::QueueHapticCues(Instance& in, const std::array<int, 2>& hands_before, const std::array<bool, 2>& at_stop_before)
+void VRInputSource::QueueHapticCues(Instance& in, const std::array<int, 2>& hands_before, const std::array<bool, 2>& at_stop_before,
+	float dt)
 {
 	const std::array<int, 2> hands_after = in.HoldingHands();
 	const std::array<bool, 2> broke = in.BrokeAway();
@@ -409,6 +405,7 @@ void VRInputSource::QueueHapticCues(Instance& in, const std::array<int, 2>& hand
 		if (std::isnan(levers[i]))
 		{
 			in.at_stop[i] = false;
+			in.end_stop_state[i] = {};
 			continue;
 		}
 		const bool at_stop = std::fabs(levers[i]) >= 1.0f;
@@ -418,6 +415,9 @@ void VRInputSource::QueueHapticCues(Instance& in, const std::array<int, 2>& hand
 		if (at_stop && !at_stop_before[i] && holder >= 0)
 			SendSpatialCue(holder, SC::kHapticRailHit);
 		in.at_stop[i] = at_stop;
+		const int buzz = SC::StepEndStopRumble(in.end_stop_rumble, levers[i], holder, dt, in.end_stop_state[i]);
+		if (buzz >= 0)
+			SendSpatialCue(buzz, SC::EndStopRumbleCue(in.end_stop_rumble));
 	}
 }
 
@@ -439,6 +439,7 @@ void VRInputSource::BuildInstance(Instance& in) const
 	grab.break_away = s.break_away;
 	grab.release = s.release;
 	grab.spring_rate = s.spring_rate;
+	in.end_stop_rumble = s.end_stop_rumble;
 
 	switch (in.kind)
 	{
@@ -447,6 +448,8 @@ void VRInputSource::BuildInstance(Instance& in) const
 			in.twin.lever.sweep_deg = s.sweep_deg;
 			in.twin.lever.arm_length = s.arm_length;
 			in.twin.lever.upright = s.upright;
+			in.twin.lever.grip_axis = s.grip_axis;
+			in.twin.lever.grip_roll_deg = s.grip_roll_deg;
 			in.twin.lever.one_way = false;
 			in.twin.grab = grab;
 			in.twin.lever_spacing = 2.0f * std::fabs(s.placement.side);
@@ -464,6 +467,8 @@ void VRInputSource::BuildInstance(Instance& in) const
 			in.throttle.lever.sweep_deg = s.sweep_deg;
 			in.throttle.lever.arm_length = s.arm_length;
 			in.throttle.lever.upright = s.upright;
+			in.throttle.lever.grip_axis = s.grip_axis;
+			in.throttle.lever.grip_roll_deg = s.grip_roll_deg;
 			in.throttle.lever.one_way = s.one_way;
 			in.throttle.grab = grab;
 			in.throttle.detented = s.detented;
@@ -575,10 +580,8 @@ void VRInputSource::SyncSpecs()
 	const bool had_instances = !m_instances.empty();
 	for (Instance& in : m_instances)
 	{
-#ifndef VR_FORKBUGS_PLANTED_B2_REST
 		if (in.ever_emitted)
 			Emit(in, SC::ControlValues{});
-#endif
 		if (in.announced)
 			Announce(in, false);
 	}
@@ -673,7 +676,10 @@ void VRInputSource::PollEvents()
 	}
 
 	if (m_instances.empty())
+	{
+		VR::PadXR::PublishControlOwned(0, 0, 0);
 		return;
+	}
 
 	if (snap.stale && VMManager::GetState() == VMState::Paused)
 		return;
@@ -700,6 +706,41 @@ void VRInputSource::PollEvents()
 	const SC::Hands hands = SC::HandsFromSnapshot(snap);
 	const bool split = VR::SplitState::Active();
 	const GuestReader reader = s_guest_reader.load(std::memory_order_acquire);
+
+	std::array<u8, 2> owned{};
+	const auto own = [&owned](const Instance& in) {
+		std::array<bool, 2> reach{};
+		const auto add = [&reach](const SC::GripEdges& g) {
+			for (size_t i = 0; i < 2; ++i)
+				reach[i] = reach[i] || g.in_reach[i];
+		};
+		switch (in.kind)
+		{
+			case SC::DeviceKind::TwinThrottles:
+				add(in.twin_state.left.grip);
+				add(in.twin_state.right.grip);
+				break;
+			case SC::DeviceKind::Throttle:
+				add(in.throttle_state.lever.grip);
+				add(in.throttle_state.notch.grip);
+				break;
+			case SC::DeviceKind::Wheel:
+				add(in.wheel_state.rotary.grip);
+				break;
+			case SC::DeviceKind::Shifter:
+				add(in.shifter_state.sel.grip);
+				break;
+			case SC::DeviceKind::Stick:
+				add(in.stick_state.gimbal.grip);
+				break;
+			default:
+				break;
+		}
+		const SC::OwnedInputs o = SC::OwnedBy(in.kind, in.HoldingHands(), reach);
+		for (size_t i = 0; i < 2; ++i)
+			owned[i] |= static_cast<u8>((o.grip[i] ? VR::PadXR::Motion::kOwnGrip : 0) |
+										(o.trigger[i] ? VR::PadXR::Motion::kOwnTrigger : 0));
+	};
 
 	for (Instance& in : m_instances)
 	{
@@ -739,7 +780,13 @@ void VRInputSource::PollEvents()
 				q.height = local.y;
 				q.forward = -local.z;
 				q.yaw_deg = 0.0f;
+				q.sweep_deg = in.twin.lever.sweep_deg;
+				q.arm_length = in.twin.lever.arm_length;
+				q.upright = in.twin.lever.upright;
+				q.grip_axis = static_cast<u8>(in.twin.lever.grip_axis);
+				q.grip_roll_deg = in.twin.lever.grip_roll_deg;
 				VR::ControlQuads::Publish(side == 0 ? VR::ControlQuads::kLeft : VR::ControlQuads::kRight, q);
+				VR::ControlQuads::PublishModel(side == 0 ? VR::ControlQuads::kLeft : VR::ControlQuads::kRight, in.spec.ModelForSide(side));
 			}
 		};
 
@@ -752,10 +799,11 @@ void VRInputSource::PollEvents()
 			continue;
 		}
 
-#ifndef VR_PADXR_PLANTED_LEVER_IGNORES_UI
 		if (VR::PadXR::UiOwnsInput()) [[unlikely]]
+		{
+			own(in);
 			continue;
-#endif
+		}
 
 		const SC::Frame frame = SC::PlaceControl(a, in.placement);
 		const std::array<int, 2> hands_before = in.HoldingHands();
@@ -789,10 +837,12 @@ void VRInputSource::PollEvents()
 			default:
 				break;
 		}
-		QueueHapticCues(in, hands_before, at_stop_before);
+		QueueHapticCues(in, hands_before, at_stop_before, dt);
 		Emit(in, values);
 		publish_cards(values, true);
+		own(in);
 	}
+	VR::PadXR::PublishControlOwned(0, owned[0], owned[1]);
 }
 
 std::vector<std::pair<std::string, std::string>> VRInputSource::EnumerateDevices()

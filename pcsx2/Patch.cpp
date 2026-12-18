@@ -20,6 +20,7 @@
 #include "R5900.h"
 #ifdef ENABLE_VR
 #include "VR/NetplayModList.h"
+#include "VR/VRMods.h"
 #endif
 
 #include "IconsFontAwesome.h"
@@ -140,6 +141,9 @@ namespace Patch
 	static std::vector<std::string> s_just_enabled_cheats;
 	static std::vector<std::string> s_just_enabled_patches;
 	static u32 s_patches_crc;
+#ifdef ENABLE_VR
+	static std::string s_patches_serial;
+#endif
 	static std::optional<float> s_override_aspect_ratio;
 	static std::optional<GSInterlaceMode> s_override_interlace_mode;
 
@@ -591,6 +595,33 @@ void Patch::ReloadEnabledLists()
 		}
 	}
 
+#ifdef ENABLE_VR
+	{
+		const VR::Mods::NetMode mode = VR::Mods::NetModeFor(s_patches_serial, EmuConfig.DEV9.EthEnable);
+		const std::vector<VR::Mods::PatchSwitch> switches = VR::Mods::PatchSwitches(s_patches_serial, s_patches_crc, mode);
+		if (mode == VR::Mods::NetMode::Networked)
+			for (const VR::Mods::PatchSwitch& s : VR::Mods::PatchSwitches(s_patches_serial, s_patches_crc, VR::Mods::NetMode::Offline))
+				if (std::none_of(switches.begin(), switches.end(), [&s](const VR::Mods::PatchSwitch& n) { return n.section == s.section && n.source == s.source; }))
+					Console.WriteLn(fmt::format("(VR) Mods: '{}' does not switch on the patch section '{}': the network adapter is on "
+												"and the entry runs offline only.", s.name, s.section));
+		const VR::Mods::PatchMerge merged = VR::Mods::MergePatchSwitches(s_enabled_patches, disabled_patches, switches);
+		s_enabled_patches = merged.enabled;
+		for (const VR::Mods::PatchSwitch& s : merged.switched_on)
+		{
+			const bool there = std::any_of(s_game_patches.begin(), s_game_patches.end(),
+				[&s](const PatchGroup& g) { return g.name == s.section; });
+			if (there)
+				Console.WriteLn(fmt::format("(VR) Mods: '{}' switches on the patch section '{}'.", s.name, s.section));
+			else
+				Console.WriteLn(fmt::format("(VR) Mods: '{}' asks for the patch section '{}', which this game's patch files "
+											"do not have.", s.name, s.section));
+		}
+		for (const VR::Mods::PatchSwitch& s : merged.kept_off)
+			Console.WriteLn(fmt::format("(VR) Mods: '{}' asks for the patch section '{}'; the game's Patches page has it off, "
+										"so it stays off.", s.name, s.section));
+	}
+#endif
+
 	for (auto it = s_enabled_patches.begin(); it != s_enabled_patches.end();)
 	{
 		if (std::find(disabled_patches.begin(), disabled_patches.end(), *it) != disabled_patches.end())
@@ -619,6 +650,9 @@ void Patch::ReloadEnabledLists()
 			s_just_enabled_patches.emplace_back(p);
 		}
 	}
+#ifdef ENABLE_VR
+	VR::Mods::OnPatchListsChanged();
+#endif
 }
 
 u32 Patch::EnablePatches(const std::vector<PatchGroup>* patches, const std::vector<std::string>& enable_list, const std::vector<std::string>* enable_immediately_list)
@@ -688,6 +722,10 @@ u32 Patch::EnablePatches(const std::vector<PatchGroup>* patches, const std::vect
 void Patch::ReloadPatches(const std::string& serial, u32 crc, bool reload_files, bool reload_enabled_list, bool verbose,
 	bool verbose_if_changed)
 {
+#ifdef ENABLE_VR
+	reload_enabled_list |= (s_patches_crc != crc || s_patches_serial != serial);
+	s_patches_serial = serial;
+#endif
 	reload_files |= (s_patches_crc != crc);
 	s_patches_crc = crc;
 
@@ -728,6 +766,17 @@ void Patch::ReloadPatches(const std::string& serial, u32 crc, bool reload_files,
 
 	UpdateActivePatches(reload_enabled_list, verbose, verbose_if_changed, false);
 }
+
+#ifdef ENABLE_VR
+std::vector<std::string> Patch::GetActiveGamePatchNames()
+{
+	std::vector<std::string> out;
+	for (const PatchGroup& g : s_game_patches)
+		if (!g.name.empty() && std::find(s_enabled_patches.begin(), s_enabled_patches.end(), g.name) != s_enabled_patches.end())
+			out.push_back(g.name);
+	return out;
+}
+#endif
 
 void Patch::UpdateActivePatches(bool reload_enabled_list, bool verbose, bool verbose_if_changed, bool apply_new_patches)
 {

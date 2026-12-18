@@ -6,6 +6,9 @@
 #include "SPU2/defs.h"
 #include "SPU2/spu2.h"
 #include "SPU2/interpolate_table.h"
+#ifdef ENABLE_VR
+#include "VR/SeatAudio.h"
+#endif
 
 #include "common/Assertions.h"
 
@@ -374,6 +377,12 @@ static __forceinline void MixCoreVoices(VoiceMixSet& dest, const uint coreidx)
 	{
 		StereoOut32 VVal(MixVoice(coreidx, voiceidx));
 
+#ifdef ENABLE_VR
+		if (VR::SeatAudio::g_bus_voice_live && VR::SeatAudio::VoiceFeedsSeats(VVal.Left, VVal.Right))
+			VR::SeatAudio::BusVoice(coreidx, voiceidx, VVal.Left, VVal.Right, thiscore.VoiceGates[voiceidx].DryL,
+				thiscore.VoiceGates[voiceidx].DryR);
+#endif
+
 		dest.Dry.Left += VVal.Left & thiscore.VoiceGates[voiceidx].DryL;
 		dest.Dry.Right += VVal.Right & thiscore.VoiceGates[voiceidx].DryR;
 		dest.Wet.Left += VVal.Left & thiscore.VoiceGates[voiceidx].WetL;
@@ -425,6 +434,10 @@ static __forceinline StereoOut32 MixCore(const uint coreidx, const VoiceMixSet& 
 #endif
 
 	StereoOut32 RV = thiscore.DoReverb(TW);
+#ifdef ENABLE_VR
+	if (VR::SeatAudio::g_bus_voice_live)
+		VR::SeatAudio::BusReverb(coreidx, RV.Left, RV.Right);
+#endif
 
 #ifdef PCSX2_DEVBUILD
 	WaveDump::WriteCore(thiscore.Index, CoreSrc_PostReverb, RV);
@@ -432,6 +445,32 @@ static __forceinline StereoOut32 MixCore(const uint coreidx, const VoiceMixSet& 
 
 	return TD + ApplyVolume(RV, thiscore.FxVol);
 }
+
+#ifdef ENABLE_VR
+static __forceinline void SeatBusEndTick(const StereoOut32* InputData, const StereoOut32& Out)
+{
+	VR::SeatAudio::BusTickRegs t;
+	for (int c = 0; c < 2; c++)
+	{
+		const V_Core& k = Cores[c];
+		VR::SeatAudio::BusCoreRegs& r = t.core[c];
+		r.input = {InputData[c].Left, InputData[c].Right};
+		r.inp_l = k.DryGate.InpL;
+		r.inp_r = k.DryGate.InpR;
+		r.snd_l = k.DryGate.SndL;
+		r.snd_r = k.DryGate.SndR;
+		r.ext_l = k.DryGate.ExtL;
+		r.ext_r = k.DryGate.ExtR;
+		r.fx = {k.FxVol.Left, k.FxVol.Right};
+		r.master = {k.MasterVol.Left.Value, k.MasterVol.Right.Value};
+		r.extvol = {k.ExtVol.Left, k.ExtVol.Right};
+	}
+	t.core0_silenced = (PlayMode & 4) || (Cores[0].Mute != 0);
+	t.cdda = (PlayMode & 8) != 0;
+	t.main_out = {Out.Left, Out.Right};
+	VR::SeatAudio::BusEndTick(t);
+}
+#endif
 
 void spu2Mix()
 {
@@ -485,6 +524,10 @@ void spu2Mix()
 #endif
 
 	spu2Output(Out);
+#ifdef ENABLE_VR
+	if (VR::SeatAudio::g_bus_on)
+		SeatBusEndTick(InputData, Out);
+#endif
 
 	OutPos++;
 	if (OutPos >= 0x200)

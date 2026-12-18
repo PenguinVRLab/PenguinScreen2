@@ -213,6 +213,13 @@ void SettingsWindow::setupUi(const GameList::Entry* game)
 			   "recentre), selects, goes back, navigates and talks, per controller type and hand. These never reach the "
 			   "game. Changes apply the next time a VR session starts."));
 	}
+	else
+	{
+		addWidget(new PadXRBindingsWidget(this, m_ui.settingsContainer), tr("VR Controller Map"),
+			QStringLiteral("penguin-vr-line"),
+			tr("<strong>VR Controller Map</strong><hr>What each VR controller input presses on the game pad in this game. "
+			   "An input set to the same as the global map (Settings, PadXR Bindings) follows the global map."));
+	}
 #endif
 
 	if (show_advanced_settings)
@@ -672,7 +679,7 @@ void SettingsWindow::saveAndReloadGameSettings()
 
 void SettingsWindow::openGamePropertiesDialog(const GameList::Entry* game, const std::string_view title, std::string serial, u32 disc_crc, bool is_elf, const char* category)
 {
-	std::string filename = VMManager::GetGameSettingsPath(!is_elf ? serial : std::string_view(), disc_crc);
+	std::string filename = VMManager::ResolveGameSettingsPath(!is_elf ? serial : std::string_view(), disc_crc);
 
 	for (SettingsWindow* dialog : s_open_game_properties_dialogs)
 	{

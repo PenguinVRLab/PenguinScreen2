@@ -58,6 +58,9 @@ namespace VR::PadXRActions
 
 	std::vector<std::string> ProfilesToSuggest(bool frame_extension_enabled, bool hand_interaction_enabled = false);
 
+	const std::array<const char*, 7>& ControllerProfiles();
+	VRInputSnapshot::HandProfile ClassifyProfile(std::string_view path);
+
 	struct Binding
 	{
 		std::string action;

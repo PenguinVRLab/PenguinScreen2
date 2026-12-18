@@ -133,6 +133,7 @@ namespace VR::SpatialControls
 	struct GripEdges
 	{
 		std::array<bool, 2> on{};
+		std::array<bool, 2> in_reach{};
 	};
 
 	struct Rail
@@ -189,6 +190,8 @@ namespace VR::SpatialControls
 		float rim_radius = 0.18f;
 		RotaryGrip grip = RotaryGrip::Rim;
 		bool tip_upright = false;
+		bool tip_lateral = false;
+		float tip_roll_deg = 0.0f;
 		bool two_hand = true;
 		bool one_way = false;
 		int detents = 0;
@@ -208,6 +211,14 @@ namespace VR::SpatialControls
 	void StepRotary(const Frame& frame, const RotaryParams& p, const GrabParams& grab, const Hands& hands, float dt,
 		RotaryState& st);
 
+	enum class GripAxis : u8
+	{
+		Arm = 0,
+		Upright = 1,
+		Lateral = 2,
+	};
+	const char* GripAxisName(GripAxis g);
+	bool ParseGripAxis(std::string_view text, GripAxis* out);
 	struct LeverParams
 	{
 		float sweep_deg = 60.0f;
@@ -215,7 +226,12 @@ namespace VR::SpatialControls
 		bool upright = false;
 		bool one_way = false;
 		int detents = 0;
+		GripAxis grip_axis = GripAxis::Arm;
+		float grip_roll_deg = 0.0f;
 	};
+	GripAxis EffectiveGripAxis(const LeverParams& p);
+	LeverParams LeverForSide(const LeverParams& p, int side);
+	float LeverAngle(const LeverParams& p, float value);
 	using LeverState = RotaryState;
 	Frame LeverArmFrame(const Frame& control, const LeverParams& p);
 	Vec3 LeverGripPosition(const Frame& control, const LeverParams& p, float value);
@@ -294,6 +310,22 @@ namespace VR::SpatialControls
 	static constexpr HapticCue kHapticRelease{0.3f, 0.02f, 0x1F};
 	static constexpr HapticCue kHapticRailHit{1.0f, 0.06f, 0xC0};
 	static constexpr HapticCue kHapticBreakAway{0.8f, 0.10f, 0xFF};
+
+	struct EndStopRumble
+	{
+		bool enabled = false;
+		float at = 0.98f;
+		float amp = 0.6f;
+		int period_ms = 60;
+		bool operator==(const EndStopRumble&) const = default;
+	};
+	struct EndStopRumbleState
+	{
+		bool active = false;
+		float since_s = 0.0f;
+	};
+	int StepEndStopRumble(const EndStopRumble& p, float value, int holder, float dt, EndStopRumbleState& st);
+	HapticCue EndStopRumbleCue(const EndStopRumble& p);
 
 	enum class DeviceKind : u8
 	{
@@ -376,6 +408,13 @@ namespace VR::SpatialControls
 	const DeviceDef* FindDevice(DeviceKind kind);
 	const ControlDef* FindControl(const DeviceDef& device, std::string_view name);
 	const ControlDef* FindControl(const DeviceDef& device, ControlId id);
+
+	struct OwnedInputs
+	{
+		std::array<bool, 2> grip{};
+		std::array<bool, 2> trigger{};
+	};
+	OwnedInputs OwnedBy(DeviceKind kind, const std::array<int, 2>& holding, const std::array<bool, 2>& in_reach);
 	const char* ControlName(ControlId id);
 	std::optional<ControlId> ParseControlId(std::string_view name);
 	const char* DeviceName(DeviceKind kind);

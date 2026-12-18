@@ -157,5 +157,9 @@ namespace Patch
 
 	extern bool IsGloballyToggleablePatch(const PatchInfo& patch_info);
 
+#ifdef ENABLE_VR
+	extern std::vector<std::string> GetActiveGamePatchNames();
+#endif
+
 	extern const char* PlaceToString(std::optional<patch_place_type> place);
 }

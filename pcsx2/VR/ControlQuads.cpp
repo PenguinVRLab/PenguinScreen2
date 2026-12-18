@@ -5,10 +5,12 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <mutex>
+#include <string>
 
 namespace VR::ControlQuads
 {
@@ -16,6 +18,8 @@ namespace VR::ControlQuads
 	{
 		std::mutex s_mutex;
 		std::array<Slot, kSlots> s_slots{};
+		std::array<std::string, kSlots> s_model_paths{};
+		std::atomic<u32> s_model_generation{0};
 	}
 
 	void Publish(int slot, const Slot& state)
@@ -31,6 +35,14 @@ namespace VR::ControlQuads
 		std::lock_guard lock(s_mutex);
 		for (Slot& s : s_slots)
 			s = Slot{};
+		bool had_model = false;
+		for (std::string& p : s_model_paths)
+		{
+			had_model = had_model || !p.empty();
+			p.clear();
+		}
+		if (had_model)
+			s_model_generation.fetch_add(1, std::memory_order_release);
 	}
 
 	Slot Get(int slot)
@@ -39,6 +51,30 @@ namespace VR::ControlQuads
 			return Slot{};
 		std::lock_guard lock(s_mutex);
 		return s_slots[slot];
+	}
+
+	void PublishModel(int slot, const std::string& path)
+	{
+		if (slot < 0 || slot >= kSlots)
+			return;
+		std::lock_guard lock(s_mutex);
+		if (s_model_paths[slot] == path)
+			return;
+		s_model_paths[slot] = path;
+		s_model_generation.fetch_add(1, std::memory_order_release);
+	}
+
+	std::string ModelPath(int slot)
+	{
+		if (slot < 0 || slot >= kSlots)
+			return {};
+		std::lock_guard lock(s_mutex);
+		return s_model_paths[slot];
+	}
+
+	u32 ModelGeneration()
+	{
+		return s_model_generation.load(std::memory_order_acquire);
 	}
 
 	u32 RasterKey(float t, bool grabbed, bool broke_away)

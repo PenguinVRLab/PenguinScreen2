@@ -4,12 +4,14 @@
 #pragma once
 
 #include "VR/PadXRActions.h"
+#include "VR/PadXRMotion.h"
 
 #include <functional>
 #include <map>
 #include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace VR::PadXRBindings
@@ -63,4 +65,58 @@ namespace VR::PadXRBindings
 		std::map<std::string, std::vector<std::string>> m_slots;
 		std::map<std::string, std::vector<std::string>> m_defaults;
 	};
+
+	namespace PadMotionMap
+	{
+		namespace M = VR::PadXR::Motion;
+
+		inline constexpr const char* kKeyPrefix = "padMotion.";
+
+		const char* InputValue(M::MapInput in);
+		std::string Key(M::MapInput in);
+		std::string InputName(M::MapInput in);
+
+		const char* TargetValue(s8 target);
+		std::string TargetName(s8 target);
+		std::optional<s8> ParseTarget(std::string_view value);
+		std::vector<s8> Choices(M::MapInput in);
+
+		using KeyValues = std::vector<std::pair<std::string, std::string>>;
+
+		struct Report
+		{
+			int taken = 0;
+			std::vector<std::string> refused;
+		};
+
+		M::PadMap ApplyLayer(const M::PadMap& below, const KeyValues& kv, Report* report);
+
+		struct Resolved
+		{
+			M::PadMap global;
+			M::PadMap map;
+			Report global_report;
+			Report game_report;
+		};
+		Resolved Resolve(const KeyValues& global, const KeyValues* game);
+
+		std::string Check(const M::PadMap& map);
+
+		bool Assign(M::PadMap& map, M::MapInput in, s8 target, std::string* error = nullptr);
+
+		void Save(const M::PadMap& map, const M::PadMap& below, const Model::Setter& set);
+
+		class Cache
+		{
+		public:
+			const M::PadMap& Get(const KeyValues& global, const KeyValues* game, bool* changed = nullptr,
+				Resolved* fresh = nullptr);
+
+		private:
+			bool m_have = false;
+			KeyValues m_global, m_game;
+			bool m_has_game = false;
+			M::PadMap m_map = M::DefaultPadMap();
+		};
+	}
 }

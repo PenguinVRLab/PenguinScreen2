@@ -848,7 +848,7 @@ static std::mutex s_osd_messages_lock;
 
 static void VrMirrorOsdPost(std::string_view key, float duration)
 {
-#if defined(ENABLE_VR) && !defined(VR_UIPANEL_PLANTED_NO_OSD_FEED)
+#if defined(ENABLE_VR)
 	VR::UiPanel::PostOsdMessage(key, duration);
 #else
 	(void)key;
@@ -858,7 +858,7 @@ static void VrMirrorOsdPost(std::string_view key, float duration)
 
 static void VrMirrorOsdClear()
 {
-#if defined(ENABLE_VR) && !defined(VR_UIPANEL_PLANTED_NO_OSD_FEED)
+#if defined(ENABLE_VR)
 	VR::UiPanel::ResetOsd();
 #endif
 }

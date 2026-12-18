@@ -9,6 +9,9 @@
 #include "Settings/SettingsWindow.h"
 
 #include "pcsx2/Patch.h"
+#ifdef ENABLE_VR
+#include "pcsx2/VR/VRMods.h"
+#endif
 
 #include "common/Assertions.h"
 
@@ -123,6 +126,10 @@ void GamePatchSettingsWidget::reloadList()
 	const bool ws_patches_enabled_globally = dialog()->getEffectiveBoolValue("EmuCore", "EnableWideScreenPatches", false);
 	const bool ni_patches_enabled_globally = dialog()->getEffectiveBoolValue("EmuCore", "EnableNoInterlacingPatches", false);
 
+#ifdef ENABLE_VR
+	const std::vector<VR::Mods::PatchSwitch> vr_switches = VR::Mods::PatchSwitches(dialog()->getSerial(), dialog()->getDiscCRC());
+#endif
+
 	setUnlabeledPatchesWarningVisibility(number_of_unlabeled_patches > 0);
 	setGlobalWsPatchNoteVisibility(ws_patches_enabled_globally);
 	setGlobalNiPatchNoteVisibility(ni_patches_enabled_globally);
@@ -153,7 +160,19 @@ void GamePatchSettingsWidget::reloadList()
 
 			const bool is_on_enable_list = std::find(enabled_list.begin(), enabled_list.end(), pi.name) != enabled_list.end();
 			const bool is_on_disable_list = std::find(disabled_list.begin(), disabled_list.end(), pi.name) != disabled_list.end();
-			const bool globally_toggleable_option = Patch::IsGloballyToggleablePatch(pi);
+			bool globally_toggleable_option = Patch::IsGloballyToggleablePatch(pi);
+			Patch::PatchInfo shown = pi;
+#ifdef ENABLE_VR
+			const auto vr_switch = std::find_if(vr_switches.begin(), vr_switches.end(),
+				[&pi](const VR::Mods::PatchSwitch& s) { return s.section == pi.name; });
+			if (vr_switch != vr_switches.end())
+			{
+				globally_toggleable_option = true;
+				shown.description = (shown.description.empty() ? std::string() : shown.description + "<br>") +
+					tr("Switched on by the Mods menu's '%1'. Untick to turn it off for this game (the entry then does not apply either).")
+						.arg(QString::fromStdString(vr_switch->name)).toStdString();
+			}
+#endif
 
 			Qt::CheckState check_state;
 			if (!globally_toggleable_option)
@@ -177,7 +196,7 @@ void GamePatchSettingsWidget::reloadList()
 			}
 
 			GamePatchDetailsWidget* it =
-				new GamePatchDetailsWidget(pi, globally_toggleable_option, check_state, dialog(), container);
+				new GamePatchDetailsWidget(shown, globally_toggleable_option, check_state, dialog(), container);
 			layout->addWidget(it);
 		}
 	}

@@ -14,7 +14,7 @@
       "autodownload": true
     }
   },
-  "command": "pcsx2-qt",
+  "command": "pscreen2-qt",
   "finish-args": [
     "--device=all",
     "--share=network",
@@ -89,6 +89,13 @@
         {
           "type": "dir",
           "path": ".."
+        },
+        "patches-pin.json",
+        {
+          "type": "shell",
+          "commands": [
+            "python3 flatpak/patches_zip.py pack --pin flatpak/patches-pin.json --tree pcsx2_patches --out bin/resources/patches.zip || { echo \"FATAL: bin/resources/patches.zip could not be made from the pinned patches commit\"; exit 1; }"
+          ]
         }
       ],
       "post-install": [
@@ -96,10 +103,12 @@
         "install -Dm644 \"${FLATPAK_BUILDER_BUILDDIR}/COPYING.GPLv3\" \"${FLATPAK_DEST}/share/licenses/${FLATPAK_ID}/COPYING.GPLv3\"",
         "install -Dm644 \"${FLATPAK_BUILDER_BUILDDIR}/pcsx2/Docs/GPL.txt\" \"${FLATPAK_DEST}/bin/resources/docs/GPL.txt\"",
         "install -Dm644 \"${FLATPAK_BUILDER_BUILDDIR}/bin/docs/ThirdPartyLicenses.html\" \"${FLATPAK_DEST}/bin/resources/docs/ThirdPartyLicenses.html\"",
+        "h=$(sha256sum \"${FLATPAK_DEST}/bin/resources/patches.zip\" | cut -c1-64); echo \"PATCHES-PIN installed bin/resources/patches.zip sha256=$h\"; [ ${#h} -eq 64 ] && grep -qF \"$h\" \"${FLATPAK_BUILDER_BUILDDIR}/flatpak/patches-pin.json\" || { echo \"FATAL: bin/resources/patches.zip is missing or is not the one flatpak/patches-pin.json pins\"; exit 1; }",
+        "n=\"${FLATPAK_DEST}/bin/resources/patches.LICENSE.txt\"; h=$(sha256sum \"${FLATPAK_DEST}/bin/resources/patches.zip\" | cut -c1-64); [ -f \"$n\" ] && grep -qF \"$h\" \"$n\" && echo \"PATCHES-PIN notice bin/resources/patches.LICENSE.txt present, names sha256=$h\" || { echo \"FATAL: bin/resources/patches.LICENSE.txt is missing beside patches.zip or does not name its sha256\"; exit 1; }",
         "install -Dm644 \"${FLATPAK_BUILDER_BUILDDIR}/bin/resources/icons/AppIconLarge.png\" \"${FLATPAK_DEST}/share/icons/hicolor/512x512/apps/com.penguinvrlabs.penguinscreen2.png\"",
-        "install -Dm644 \"${FLATPAK_BUILDER_BUILDDIR}/flatpak/helpers/pcsx2-qt.desktop\" \"${FLATPAK_DEST}/share/applications/com.penguinvrlabs.penguinscreen2.desktop\"",
+        "install -Dm644 \"${FLATPAK_BUILDER_BUILDDIR}/flatpak/helpers/pscreen2-qt.desktop\" \"${FLATPAK_DEST}/share/applications/com.penguinvrlabs.penguinscreen2.desktop\"",
         "desktop-file-edit --set-key=Icon --set-value=com.penguinvrlabs.penguinscreen2 \"${FLATPAK_DEST}/share/applications/com.penguinvrlabs.penguinscreen2.desktop\"",
-        "cp ${FLATPAK_BUILDER_BUILDDIR}/flatpak/helpers/pcsx2-qt.metainfo.xml \"${FLATPAK_BUILDER_BUILDDIR}/com.penguinvrlabs.penguinscreen2.metainfo.xml\"",
+        "cp ${FLATPAK_BUILDER_BUILDDIR}/flatpak/helpers/pscreen2-qt.metainfo.xml \"${FLATPAK_BUILDER_BUILDDIR}/com.penguinvrlabs.penguinscreen2.metainfo.xml\"",
         "cat \"${FLATPAK_BUILDER_BUILDDIR}/com.penguinvrlabs.penguinscreen2.metainfo.xml\"",
         "install -Dm644 \"${FLATPAK_BUILDER_BUILDDIR}/com.penguinvrlabs.penguinscreen2.metainfo.xml\" \"${FLATPAK_DEST}/share/metainfo/com.penguinvrlabs.penguinscreen2.metainfo.xml\"",
         "mkdir -p \"${FLATPAK_DEST}/lib/ffmpeg\""

@@ -76,7 +76,9 @@ Play with a **gamepad**. This release does not use the PS VR2 Sense controllers.
 
 - Your user must be allowed to open the headset's USB device. If the headset is not found and the PS VR2 driver's log
   says it cannot open the USB device, add a udev rule, for example `/etc/udev/rules.d/70-psvr2.rules` containing
-  `SUBSYSTEM=="usb", ATTRS{idVendor}=="054c", ATTRS{idProduct}=="0cde", TAG+="uaccess"`, then replug the adapter.
+  `SUBSYSTEM=="usb", ATTRS{idVendor}=="054c", ATTRS{idProduct}=="0cde", TAG+="uaccess"`, then run
+  `sudo udevadm control --reload` and replug the adapter. On SteamOS, check the file is still there after a system
+  update.
 - The headset's display must be handed to the driver by your desktop. This works only in the Plasma X11 session on
   SteamOS; other desktops may refuse it.
 - **NVIDIA:** after every NVIDIA driver update, install the flatpak driver extension that matches it, or VR stops
@@ -147,7 +149,7 @@ Other computers and NVIDIA graphics are experimental too.
 ### How PenguinScreen2 runs under SteamVR
 
 The VR launcher script (`launch-vr-session.sh`) is **not** part of this route: it offers WiVRn, the PS VR2 through the
-flatpak's Monado, and nothing else (display glasses will need the separate PenguinLens install), and for each of them it points OpenXR at that
+flatpak's Monado, the display glasses through the same Monado, and nothing else, and for each of them it points OpenXR at that
 runtime itself. For SteamVR you start the AppImage yourself.
 
 What the AppImage does with the runtime, and so what you have to do:

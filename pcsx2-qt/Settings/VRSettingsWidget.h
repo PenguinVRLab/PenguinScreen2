@@ -29,6 +29,7 @@ private:
 	void updateVRStatusBanner();
 
 	Ui::VRSettingsWidget m_ui;
+	bool m_screen_shape_bound = false;
 	class QLabel* m_status_banner = nullptr;
 	std::vector<VR::ProfileDB::Summary> m_profiles;
 

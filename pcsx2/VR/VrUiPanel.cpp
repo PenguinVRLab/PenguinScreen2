@@ -697,12 +697,7 @@ namespace VR::VrUiPanel
 
 	std::uint32_t LayersFor(const Artifact* loaded)
 	{
-#ifdef VRUI_PLANTED_NOLAYER
-		(void)loaded;
-		return 0;
-#else
 		return loaded ? loaded->layers : 0;
-#endif
 	}
 }
 

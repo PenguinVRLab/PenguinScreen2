@@ -309,6 +309,7 @@ struct R5900cpu
 extern R5900cpu *Cpu;
 extern R5900cpu intCpu;
 extern R5900cpu recCpu;
+extern bool recEEPcIsMapped(u32 pc);
 
 enum EE_intProcessStatus
 {

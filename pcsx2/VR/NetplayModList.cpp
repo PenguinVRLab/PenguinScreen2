@@ -195,14 +195,12 @@ namespace VR::Netplay
 		for (std::string& c : fit.cheats)
 			c = c.substr(0, kMaxField);
 		std::string body = Encode(fit);
-#ifndef VR_NETPLAY_PLANTED_CUT_MODS_FIRST
 		while (body.size() > room && (!fit.cheats.empty() || !fit.patches.empty()))
 		{
 			(fit.cheats.empty() ? fit.patches : fit.cheats).pop_back();
 			fit.extras_cut++;
 			body = Encode(fit);
 		}
-#endif
 		while (body.size() > room && !fit.mods.empty())
 		{
 			fit.mods.pop_back();
@@ -217,9 +215,6 @@ namespace VR::Netplay
 
 	bool IsRecordFrame(const u8* frame, size_t size)
 	{
-#ifdef VR_NETPLAY_PLANTED_NO_STRIP
-		return false;
-#endif
 		if (!frame || size < kHeader + sizeof(kMagic))
 			return false;
 		const u16 type = static_cast<u16>((frame[12] << 8) | frame[13]);
@@ -242,9 +237,6 @@ namespace VR::Netplay
 
 	bool IsUnicast(const MAC& m)
 	{
-#ifdef VR_NETPLAY_PLANTED_BROADCAST
-		return true;
-#endif
 		return (m[0] & 0x01) == 0;
 	}
 
@@ -277,11 +269,7 @@ namespace VR::Netplay
 			for (const ModLine& t : theirs.mods)
 				if (t.id == id)
 					b.push_back(&t);
-#ifndef VR_NETPLAY_PLANTED_BOTH_UNNAMED
 			const auto both = [](const ModLine* l) { return l->runs_in.find("both-must-run") != std::string::npos; };
-#else
-			const auto both = [](const ModLine*) { return false; };
-#endif
 			if (b.empty())
 				d.push_back(fmt::format("{}only ours: {} (runs_in {})",
 					both(a[0]) ? "MUST RUN ON BOTH MACHINES, " : "", id, a[0]->runs_in));
@@ -302,7 +290,6 @@ namespace VR::Netplay
 		if (ours.extras_cut || theirs.extras_cut)
 			d.push_back(fmt::format("patches and cheats were cut to fit one frame: ours {} left out, theirs {}",
 				ours.extras_cut, theirs.extras_cut));
-#ifndef VR_NETPLAY_PLANTED_NO_SETTINGS_COMPARE
 		if (ours.settings.empty() != theirs.settings.empty())
 			d.push_back(fmt::format("no settings from {} side (an older build): timing settings not compared",
 				ours.settings.empty() ? "our" : "their"));
@@ -327,7 +314,6 @@ namespace VR::Netplay
 					d.push_back(fmt::format("setting {} differs: ours {}, theirs {}", k, value(ours, k), value(theirs, k)));
 			}
 		}
-#endif
 		CompareNames("patch", ours.patches, theirs.patches, &d);
 		CompareNames("cheat", ours.cheats, theirs.cheats, &d);
 		return d;
@@ -342,9 +328,6 @@ namespace VR::Netplay
 
 	u64 PeerTable::Clock(u64 now_ms)
 	{
-#ifdef VR_NETPLAY_PLANTED_NO_CLOCK_CLAMP
-		return now_ms;
-#endif
 		m_now = std::max(m_now, now_ms);
 		return m_now;
 	}
@@ -378,13 +361,7 @@ namespace VR::Netplay
 		if (IsUnicast(dst) && dst != self && dst != internal && dst != host)
 		{
 			Peer* p = Find(dst);
-#ifdef VR_NETPLAY_PLANTED_UNHEARD
-			if (!p)
-				p = FindOrAdd(dst);
-			if (p && !p->sent)
-#else
 			if (p && p->heard && !p->sent)
-#endif
 				out.push_back(dst);
 		}
 		for (Peer& p : m_peers)
@@ -435,11 +412,7 @@ namespace VR::Netplay
 		if (!p)
 			return h;
 		p->answered = true;
-#ifdef VR_NETPLAY_PLANTED_NO_SESSION
-		if (p->their_session.empty())
-#else
 		if (p->their_session != their_session)
-#endif
 		{
 			h.log_full = true;
 			p->their_session = std::string(their_session);

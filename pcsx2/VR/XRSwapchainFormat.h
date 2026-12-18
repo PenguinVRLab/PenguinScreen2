@@ -3,6 +3,8 @@
 
 #pragma once
 
+#include "seatkit/sk_xrformat.h"
+
 #include <cstddef>
 #include <cstdint>
 
@@ -39,8 +41,11 @@ namespace VR::XRSwapchainFormat
 
 	const char* RungName(Rung rung);
 
-	constexpr uint32_t SwapRedBlue(uint32_t rgba)
-	{
-		return (rgba & 0xFF00FF00u) | ((rgba & 0x000000FFu) << 16) | ((rgba >> 16) & 0x000000FFu);
-	}
+	inline uint32_t SwapRedBlue(uint32_t rgba) { return sk_xrformat_swap_red_blue(rgba); }
+
+	static_assert(kR8G8B8A8_UNORM == SK_VK_R8G8B8A8_UNORM && kR8G8B8A8_SRGB == SK_VK_R8G8B8A8_SRGB &&
+				  kB8G8R8A8_UNORM == SK_VK_B8G8R8A8_UNORM && kB8G8R8A8_SRGB == SK_VK_B8G8R8A8_SRGB &&
+				  kA8B8G8R8_UNORM_PACK32 == SK_VK_A8B8G8R8_UNORM_PACK32 && kA8B8G8R8_SRGB_PACK32 == SK_VK_A8B8G8R8_SRGB_PACK32);
+	static_assert(static_cast<int>(Rung::RawCopy) == SK_RUNG_RAW_COPY && static_cast<int>(Rung::BlitSwizzle) == SK_RUNG_BLIT_SWIZZLE &&
+				  static_cast<int>(Rung::ShaderEncode) == SK_RUNG_SHADER_ENCODE && static_cast<int>(Rung::Unsupported) == SK_RUNG_UNSUPPORTED);
 }

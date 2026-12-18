@@ -1,0 +1,3 @@
+[
+{"type": "archive", "url": "https://github.com/PCSX2/pcsx2_patches/archive/835dc05900b9d2360eaccda5f7d75e94ed1241a3.tar.gz", "sha256": "d58272a598ae567aa799df1c9ef0ae831ab679af8a9d76e9edba26516fd5fd5c", "dest": "pcsx2_patches", "x-patches-commit": "835dc05900b9d2360eaccda5f7d75e94ed1241a3", "x-patches-zip-sha256": "e5cdb0a876e074b8d8800116e87fd3efdc90b9462953062fb38178b88c794dca"}
+]

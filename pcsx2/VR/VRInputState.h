@@ -49,6 +49,15 @@ struct VRInputSnapshot
   bool actions_active = false;
   std::uint64_t generation = 0;
   bool stale = false;
+  enum class HandProfile : std::uint8_t
+  {
+    None,
+    Controller,
+    Simple,
+    Hands,
+    Other,
+  };
+  std::array<HandProfile, 2> hand_profile{HandProfile::None, HandProfile::None};
 };
 
 constexpr int kStaleSnapshotMs = 500;

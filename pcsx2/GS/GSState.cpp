@@ -2388,13 +2388,8 @@ void GSState::FlushPrim()
 			vr_draw.tex0 = m_context->TEX0.U64;
 			vr_draw.texa = m_env.TEXA.U64;
 			vr_draw.clamp = m_context->CLAMP.U64;
-#ifdef VR_HANDCAP_PLANTED_OFXY_SWAP
-			vr_draw.ofx = m_context->XYOFFSET.OFY;
-			vr_draw.ofy = m_context->XYOFFSET.OFX;
-#else
 			vr_draw.ofx = m_context->XYOFFSET.OFX;
 			vr_draw.ofy = m_context->XYOFFSET.OFY;
-#endif
 			vr_draw.has_scissor = true;
 			vr_draw.sc_x0 = static_cast<s32>(m_context->SCISSOR.SCAX0);
 			vr_draw.sc_x1 = static_cast<s32>(m_context->SCISSOR.SCAX1);
@@ -2404,9 +2399,6 @@ void GSState::FlushPrim()
 			vr_draw.frame = g_perfmon.GetFrame();
 			vr_hide_hands = VR::HandCapture::Global().OnGsDraw(vr_draw);
 		}
-#ifdef VR_HANDCAP_PLANTED_SWAP_IN_FLUSH
-		VRSyncHandCaptureTap();
-#endif
 #endif
 
 		{
@@ -5630,11 +5622,7 @@ __forceinline void GSState::VertexKick(u32 skip)
 	{
 		if (!m_scissor_invalid)
 		{
-#ifdef VR_HANDCAP_PLANTED_STRIP_V0
-			const u32 v0 = (prim == GS_TRIANGLEFAN) ? head : (prim == GS_TRIANGLESTRIP ? tail - 2 : tail - 3);
-#else
 			const u32 v0 = (prim == GS_TRIANGLEFAN) ? head : tail - 3;
-#endif
 			if (m_vr_handcap_tap_trace_only)
 				VR::HandCapture::Global().OnTraceTapOnly();
 			else

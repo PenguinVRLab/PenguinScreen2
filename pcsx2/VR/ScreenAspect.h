@@ -14,10 +14,8 @@ namespace VR::ScreenAspect
 		switch (configured)
 		{
 			case AspectRatioType::RAuto4_3_3_2:
-#ifndef VR_SCREENASPECT_PLANTED_IGNORE_PATCH
 				if (follow_patch && std::isfinite(patch_aspect) && patch_aspect > 0.0f)
 					return patch_aspect;
-#endif
 				return 4.0f / 3.0f;
 			case AspectRatioType::R4_3:
 				return 4.0f / 3.0f;

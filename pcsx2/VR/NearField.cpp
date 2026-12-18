@@ -5,6 +5,8 @@
 #include "VR/HandCapture.h"
 #include "VR/SpatialControls.h"
 
+#include "fmt/format.h"
+
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -116,29 +118,28 @@ namespace VR::NearField
 		for (int i = 0; i < 2; i++)
 		{
 			const LeverSlot& lv = levers[i];
-#ifdef VR_NEARFIELD_PLANTED_GRAB_IGNORED
-			const bool on_lever = false;
-			(void)lv;
-#else
 			const bool on_lever = lv.active && lv.grabbed;
-#endif
 			if (on_lever)
 			{
-				SpatialControls::Anchor a;
-				a.position = {anchor.x, anchor.y, anchor.z};
-				a.yaw = anchor.yaw;
-				SpatialControls::Placement pl;
-				pl.side = lv.side;
-				pl.height = lv.height;
-				pl.forward = lv.forward;
-				pl.yaw_deg = lv.yaw_deg;
-				const SpatialControls::Frame f = SpatialControls::PlaceControl(a, pl);
-				const SpatialControls::LeverParams lp;
+				const SpatialControls::Frame f = LeverSlotFrame(lv, anchor);
+				const SpatialControls::LeverParams lp = SpatialControls::LeverForSide(LeverSlotParams(lv), i);
 				const Vec3 grip = FromSC(SpatialControls::LeverGripPosition(f, lp, lv.t));
 				const Vec3 axis = Normalize(FromSC(SpatialControls::LeverGripAxis(f, lp, lv.t)));
-				const Vec3 z = Mul(axis, -1.0f);
-				Vec3 x = FromSC(f.Right());
-				x = Normalize(Sub(x, Mul(z, Dot(x, z))));
+				Vec3 z, x;
+				if (SpatialControls::EffectiveGripAxis(lp) == SpatialControls::GripAxis::Lateral)
+				{
+					const float th = SpatialControls::LeverAngle(lp, lv.t);
+					const Vec3 back = Normalize(
+						Sub(Mul(FromSC(f.Up()), std::sin(th)), Mul(FromSC(f.Forward()), std::cos(th))));
+					Vec3 y;
+					GripFrameBasis(Mul(axis, i == 0 ? 1.0f : -1.0f), back, &x, &y, &z);
+				}
+				else
+				{
+					z = Mul(axis, -1.0f);
+					x = FromSC(f.Right());
+					x = Normalize(Sub(x, Mul(z, Dot(x, z))));
+				}
 				const Vec3 y = Cross(z, x);
 				out[i].draw = true;
 				out[i].on_lever = true;
@@ -149,12 +150,7 @@ namespace VR::NearField
 			const VRHandState& h = hands[i];
 			if (!actions_active)
 				continue;
-#ifdef VR_NEARFIELD_PLANTED_GRIP_MEANS_CONTROLLER
-			const bool controller = h.grip_pose.valid;
-			(void)controller_in_hand;
-#else
 			const bool controller = controller_in_hand[i];
-#endif
 			if (controller)
 			{
 				if (!h.grip_pose.valid)
@@ -170,12 +166,8 @@ namespace VR::NearField
 			bool drawable = js.active;
 			for (int j = 0; j < HandsGltf::kJointCount && drawable; j++)
 			{
-#ifdef VR_NEARFIELD_PLANTED_JOINT_DRAW_INVALID
-				(void)weighted;
-#else
 				if ((weighted[i] >> j) & 1u)
 					drawable = js.pose[j].valid;
-#endif
 			}
 			if (!drawable)
 				continue;
@@ -187,9 +179,126 @@ namespace VR::NearField
 		return out;
 	}
 
+	void GripFrameBasis(const HandsGltf::Vec3& axis, const HandsGltf::Vec3& arm_back, HandsGltf::Vec3* x, HandsGltf::Vec3* y,
+		HandsGltf::Vec3* z)
+	{
+		*z = Normalize(Mul(axis, -1.0f));
+		*y = Normalize(Sub(arm_back, Mul(*z, Dot(arm_back, *z))));
+		*x = Cross(*y, *z);
+	}
+
+	SpatialControls::LeverParams LeverSlotParams(const LeverSlot& slot)
+	{
+		SpatialControls::LeverParams p;
+		p.sweep_deg = slot.sweep_deg;
+		p.arm_length = slot.arm_length;
+		p.upright = slot.upright;
+		p.grip_axis = slot.grip_axis <= static_cast<u8>(SpatialControls::GripAxis::Lateral) ?
+						   static_cast<SpatialControls::GripAxis>(slot.grip_axis) :
+						   SpatialControls::GripAxis::Arm;
+		p.grip_roll_deg = slot.grip_roll_deg;
+		return p;
+	}
+
+	SpatialControls::Frame LeverSlotFrame(const LeverSlot& slot, const Anchor& anchor)
+	{
+		SpatialControls::Anchor a;
+		a.position = {anchor.x, anchor.y, anchor.z};
+		a.yaw = anchor.yaw;
+		SpatialControls::Placement pl;
+		pl.side = slot.side;
+		pl.height = slot.height;
+		pl.forward = slot.forward;
+		pl.yaw_deg = slot.yaw_deg;
+		return SpatialControls::PlaceControl(a, pl);
+	}
+
+	ControlDraw DecideControlDraw(bool slot_active, ControlModel model)
+	{
+		ControlDraw d;
+		if (!slot_active)
+			return d;
+		d.cards = true;
+		d.model = model == ControlModel::Loaded;
+		return d;
+	}
+
+	bool SlotModelMirrored(int slot, const std::string& left_path, const std::string& right_path)
+	{
+		return slot == 1 && !right_path.empty() && right_path == left_path;
+	}
+
+	bool LayerWanted(Hands hands, const std::array<ControlModel, 2>& models)
+	{
+		return hands != Hands::Off || models[0] == ControlModel::Loaded || models[1] == ControlModel::Loaded;
+	}
+
+	ControlPoseKey MakeControlPoseKey(const LeverSlot& slot, const Anchor& anchor)
+	{
+		ControlPoseKey k;
+		k.valid = true;
+		k.t_q = static_cast<int>(std::lround(std::clamp(slot.t, -1.0f, 1.0f) * 200.0f));
+		k.grabbed = slot.grabbed;
+		k.where = {slot.side, slot.height, slot.forward, slot.yaw_deg, anchor.x, anchor.y, anchor.z, anchor.yaw};
+		k.lever = {slot.sweep_deg, slot.arm_length};
+		k.grip_axis = slot.grip_axis;
+		k.upright = slot.upright;
+		return k;
+	}
+
+	GpuLayout MakeGpuLayout(const std::array<u32, 2>& hand_vertices, const std::array<u32, 2>& hand_indices,
+		const std::array<u32, kControlParts>& part_vertices, const std::array<u32, kControlParts>& part_indices)
+	{
+		GpuLayout l;
+		u32 v = 0, ix = 0;
+		const auto take = [&](GpuRange* r, u32 nv, u32 ni) {
+			r->first_vertex = v;
+			r->vertex_count = nv;
+			r->first_index = ix;
+			r->index_count = ni;
+			v += nv;
+			ix += ni;
+		};
+		for (int i = 0; i < 2; i++)
+			take(&l.hands[i], hand_vertices[i], hand_indices[i]);
+		for (size_t k = 0; k < kControlParts; k++)
+			take(&l.controls[k], part_vertices[k], part_indices[k]);
+		l.total_vertices = v;
+		l.total_indices = ix;
+		return l;
+	}
+
 	const std::array<JointSet, 2>* JointsForModel(Hands model, const std::array<JointSet, 2>& joints)
 	{
 		return model == Hands::GloveV1_1 ? &joints : nullptr;
+	}
+
+	const char* NoDrawReason(const VRHandState& hand, bool actions_active, bool controller_in_hand, const JointSet* joints,
+		u32 weighted, bool on_lever)
+	{
+		if (on_lever)
+			return "placed";
+		if (!actions_active)
+			return "actions inactive or stale";
+		if (controller_in_hand)
+			return hand.grip_pose.valid ? "placed" : "controller, grip pose invalid";
+		if (!joints)
+			return "bare hand, this model takes no joints";
+		if (!joints->active)
+			return "bare hand, joints inactive";
+		for (int j = 0; j < HandsGltf::kJointCount; j++)
+		{
+			if (((weighted >> j) & 1u) && !joints->pose[j].valid)
+				return "bare hand, a weighted joint invalid";
+		}
+		return "placed";
+	}
+
+	std::string NoHandLine(Hands model, const std::array<std::string, 2>& profiles, const std::array<const char*, 2>& why)
+	{
+		const auto prof = [&](int i) { return profiles[i].empty() ? std::string("none") : profiles[i]; };
+		return fmt::format("(VR) NearField: no hand placed for 10 s (model {}): left {}: {}; right {}: {}.", HandsName(model),
+			prof(0), why[0] ? why[0] : "?", prof(1), why[1] ? why[1] : "?");
 	}
 
 	RasterStats Raster(const EyeView& eye, u32 w, u32 h, const Mesh* meshes, size_t mesh_count, std::vector<u32>* rgba,
@@ -299,10 +408,8 @@ namespace VR::NearField
 							continue;
 						const float iz = w0 * a.iz + w1 * b.iz + w2 * c.iz;
 						const size_t at = static_cast<size_t>(y) * w + static_cast<size_t>(x);
-#ifndef VR_NEARFIELD_PLANTED_NO_DEPTH
 						if (iz <= (*depth)[at])
 							continue;
-#endif
 						(*depth)[at] = iz;
 						const float pa = w0 * a.iz / iz, pb = w1 * b.iz / iz, pc = w2 * c.iz / iz;
 						float r = pa * a.r + pb * b.r + pc * c.r;
@@ -365,11 +472,7 @@ namespace VR::NearField
 		if (!(tr > tl) || !(tu > td))
 			return false;
 		out->view = Mat4::FromPose(eye.orientation, eye.position).RigidInverse().m;
-#ifdef VR_NEARFIELD_PLANTED_GPU_FLIP_Y
-		out->proj = {tl, -tu, 2.0f / (tr - tl), -2.0f / (tu - td)};
-#else
 		out->proj = {tl, tu, 2.0f / (tr - tl), 2.0f / (tu - td)};
-#endif
 		return true;
 	}
 
@@ -390,11 +493,7 @@ namespace VR::NearField
 		const float* P = mesh.positions->data();
 		const float* N = mesh.normals->data();
 		const float* C = mesh.colors->data();
-#ifdef VR_NEARFIELD_PLANTED_GPU_NO_TINT
-		const std::array<float, 3> tint{1.0f, 1.0f, 1.0f};
-#else
 		const std::array<float, 3> tint = mesh.tint;
-#endif
 		for (size_t v = 0; v < n; v++)
 		{
 			float* o = out + v * kGpuVertexFloats;
@@ -510,12 +609,7 @@ namespace VR::NearField
 		bool changed = false;
 		for (int i = 0; i < 2; i++)
 		{
-#ifdef VR_HANDCAP_PLANTED_MODEL_KEEPS_GLOVE
-			std::shared_ptr<const HandsGltf::HandAsset> want;
-			(void)on;
-#else
 			std::shared_ptr<const HandsGltf::HandAsset> want = on ? cap.Published(i) : nullptr;
-#endif
 			if (want && want->right != (i == 1))
 				want.reset();
 			if (want == m_game[i])
@@ -539,15 +633,8 @@ namespace VR::NearField
 			const HandsGltf::HandAsset& a = Asset(i);
 			if (draw[i].from_joints)
 			{
-#if defined(VR_NEARFIELD_PLANTED_JOINT_NOIBM)
-				HandsGltf::Skin(a, draw[i].joint_poses, Mat4::Identity(), &m_pos[i], &m_nrm[i]);
-#elif defined(VR_NEARFIELD_PLANTED_JOINT_PLACED_TWICE)
-				HandsGltf::Skin(a, HandsGltf::SkinMatricesFromJointPoses(a, draw[i].joint_poses), m_asset_from_grip[i],
-					&m_pos[i], &m_nrm[i]);
-#else
 				HandsGltf::Skin(a, HandsGltf::SkinMatricesFromJointPoses(a, draw[i].joint_poses), Mat4::Identity(),
 					&m_pos[i], &m_nrm[i]);
-#endif
 			}
 			else
 			{

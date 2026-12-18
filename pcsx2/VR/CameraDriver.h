@@ -7,6 +7,7 @@
 
 #include "common/Pcsx2Types.h"
 
+#include <optional>
 #include <utility>
 #include <vector>
 
@@ -16,6 +17,7 @@ namespace VR::ProfileDB
 	struct CameraDirectLever;
 	struct CameraDirectLook;
 	struct CameraMatrixOp;
+	struct CameraWriteOp;
 }
 
 namespace VR::CameraDriver
@@ -71,12 +73,42 @@ namespace VR::CameraDriver
 		float value = 0.0f;
 		float applied = 0.0f;
 	};
-	DeltaStep ComposeDelta(float game, const float* hold, float d, bool wrap360, float clamp_min, float clamp_max);
+	DeltaStep ComposeDelta(float game, const float* hold, float d, bool wrap360, float clamp_min, float clamp_max,
+		float snap = 0.0f);
+
+	inline constexpr bool kPictureFollowsHeadWhileHeld = false;
+	struct HeadHold
+	{
+		float held = 0.0f;
+		bool active = false;
+	};
+	struct HeadPlan
+	{
+		bool write = true;
+		float d = 0.0f;
+		float book = 0.0f;
+		bool restart_from_game = false;
+	};
+	HeadPlan PlanHeadDelta(bool moved, float d, HeadHold& h);
+
+	std::optional<float> LevelOnRebase(const ProfileDB::CameraWriteOp& op, bool recentred);
+
+	void EndLevelVsync(std::vector<bool>& due);
 
 	void HeadEulerYXZ(const float q[4], float out[3]);
 
 	void Apply();
 
+
+	struct Driving
+	{
+		bool head_look = false;
+		bool lever = false;
+		bool configured = false;
+	};
+	Driving DrivingNow();
+
+	bool LeverDrives(bool has_direct_look, bool direct_look_drove, bool has_pad_look);
 
 	void RequestRecenter();
 
@@ -91,6 +123,9 @@ namespace VR::CameraDriver
 	bool Reference(float orientation[4], float position[3]);
 
 	bool HeadRelative(float orientation[4], u64* sample);
+
+	float HeadGain();
+	void ForgetHeadGain();
 
 	void OnStateLoaded();
 

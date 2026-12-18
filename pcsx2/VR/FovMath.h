@@ -18,6 +18,16 @@ namespace VR::FovMath
 
 	float ConstantFromDeg(const ProfileDB::FovCalibration& cal, float deg);
 
+	struct MeasuredHold
+	{
+		bool wide = true;
+		bool narrow = true;
+	};
+	inline constexpr MeasuredHold kMeasuredHold{true, true};
+	inline constexpr float kHoldNarrowestDeg = 50.0f;
+	float ClampToMeasuredDeg(const ProfileDB::FovCalibration& cal, float deg, MeasuredHold hold = kMeasuredHold);
+	float ClampToMeasuredConstant(const ProfileDB::FovCalibration& cal, float constant, MeasuredHold hold = kMeasuredHold);
+
 	float WidenDeg(float game_deg, float factor);
 
 	float LerpDeg(float from_deg, float to_deg, float t);

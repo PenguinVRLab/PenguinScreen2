@@ -63,19 +63,6 @@ namespace VR::VoiceGlue
 
 		if (plan.walk)
 		{
-#ifdef VR_VOICE_PLANTED_WALK_PRESSES
-			if (plan.walk->verb == VoiceCommand::Verb::HotRoute && plan.walk->receiver != 0)
-			{
-				m_buttons[0] = plan.walk->receiver;
-				m_counts[0] = VoiceCommand::kPressTransactions;
-				m_step_count = 1;
-				m_steps_done = 0;
-				if (!ArmStep(0))
-					return Result::ArmRefused;
-				m_phase = Phase::Running;
-				return Result::Started;
-			}
-#endif
 			return Result::WalkNotPressed;
 		}
 		if (plan.steps.empty())
@@ -120,10 +107,6 @@ namespace VR::VoiceGlue
 		if (r.state != SinkState::Done)
 			return;
 		m_steps_done++;
-#ifdef VR_VOICE_PLANTED_NO_CHAIN
-		m_phase = Phase::Finished;
-		return;
-#else
 		if (m_step + 1 >= m_step_count)
 		{
 			m_phase = Phase::Finished;
@@ -131,7 +114,6 @@ namespace VR::VoiceGlue
 		}
 		if (!ArmStep(m_step + 1))
 			m_phase = Phase::Aborted;
-#endif
 	}
 
 	void Player::Cancel()

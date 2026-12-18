@@ -28,90 +28,150 @@
        </widget>
       </item>
       <item row="1" column="0">
-       <widget class="QLabel" name="screenDistanceLabel">
+       <widget class="QLabel" name="screenShapeLabel">
         <property name="text">
-         <string>Screen Distance:</string>
+         <string>Screen Shape:</string>
         </property>
         <property name="buddy">
-         <cstring>screenDistance</cstring>
+         <cstring>screenShape</cstring>
         </property>
        </widget>
       </item>
       <item row="1" column="1">
-       <widget class="QDoubleSpinBox" name="screenDistance">
-        <property name="suffix">
-         <string> m</string>
+       <widget class="QComboBox" name="screenShape"/>
+      </item>
+      <item row="2" column="0" colspan="2">
+       <widget class="QGroupBox" name="flatScreenGroup">
+        <property name="title">
+         <string>Flat Screen</string>
         </property>
-        <property name="decimals">
-         <number>1</number>
-        </property>
-        <property name="minimum">
-         <double>0.500000000000000</double>
-        </property>
-        <property name="maximum">
-         <double>10.000000000000000</double>
-        </property>
-        <property name="singleStep">
-         <double>0.100000000000000</double>
-        </property>
+        <layout class="QGridLayout" name="flatScreenLayout">
+        <item row="0" column="0">
+         <widget class="QLabel" name="flatScreenDistanceLabel">
+          <property name="text">
+           <string>Distance:</string>
+          </property>
+          <property name="buddy">
+           <cstring>flatScreenDistance</cstring>
+          </property>
+         </widget>
+        </item>
+        <item row="0" column="1">
+         <widget class="QDoubleSpinBox" name="flatScreenDistance">
+          <property name="suffix">
+           <string> m</string>
+          </property>
+          <property name="decimals">
+           <number>1</number>
+          </property>
+          <property name="minimum">
+           <double>0.500000000000000</double>
+          </property>
+          <property name="maximum">
+           <double>10.000000000000000</double>
+          </property>
+          <property name="singleStep">
+           <double>0.100000000000000</double>
+          </property>
+         </widget>
+        </item>
+        <item row="1" column="0">
+         <widget class="QLabel" name="screenHeightLabel">
+          <property name="text">
+           <string>Height:</string>
+          </property>
+          <property name="buddy">
+           <cstring>screenHeight</cstring>
+          </property>
+         </widget>
+        </item>
+        <item row="1" column="1">
+         <widget class="QDoubleSpinBox" name="screenHeight">
+          <property name="suffix">
+           <string> m</string>
+          </property>
+          <property name="decimals">
+           <number>1</number>
+          </property>
+          <property name="minimum">
+           <double>0.300000000000000</double>
+          </property>
+          <property name="maximum">
+           <double>6.000000000000000</double>
+          </property>
+          <property name="singleStep">
+           <double>0.100000000000000</double>
+          </property>
+         </widget>
+        </item>
+        </layout>
        </widget>
       </item>
-      <item row="2" column="0">
-       <widget class="QLabel" name="screenHeightLabel">
-        <property name="text">
-         <string>Screen Height:</string>
+      <item row="3" column="0" colspan="2">
+       <widget class="QGroupBox" name="curvedScreenGroup">
+        <property name="title">
+         <string>Curved Screen</string>
         </property>
-        <property name="buddy">
-         <cstring>screenHeight</cstring>
-        </property>
-       </widget>
-      </item>
-      <item row="2" column="1">
-       <widget class="QDoubleSpinBox" name="screenHeight">
-        <property name="suffix">
-         <string> m</string>
-        </property>
-        <property name="decimals">
-         <number>1</number>
-        </property>
-        <property name="minimum">
-         <double>0.300000000000000</double>
-        </property>
-        <property name="maximum">
-         <double>6.000000000000000</double>
-        </property>
-        <property name="singleStep">
-         <double>0.100000000000000</double>
-        </property>
-       </widget>
-      </item>
-      <item row="3" column="0">
-       <widget class="QLabel" name="screenArcLabel">
-        <property name="text">
-         <string>Screen Curve:</string>
-        </property>
-        <property name="buddy">
-         <cstring>screenArc</cstring>
-        </property>
-       </widget>
-      </item>
-      <item row="3" column="1">
-       <widget class="QDoubleSpinBox" name="screenArc">
-        <property name="suffix">
-         <string>°</string>
-        </property>
-        <property name="decimals">
-         <number>0</number>
-        </property>
-        <property name="minimum">
-         <double>0.000000000000000</double>
-        </property>
-        <property name="maximum">
-         <double>270.000000000000000</double>
-        </property>
-        <property name="singleStep">
-         <double>10.000000000000000</double>
-        </property>
+        <layout class="QGridLayout" name="curvedScreenLayout">
+        <item row="0" column="0">
+         <widget class="QLabel" name="screenDistanceLabel">
+          <property name="text">
+           <string>Distance:</string>
+          </property>
+          <property name="buddy">
+           <cstring>screenDistance</cstring>
+          </property>
+         </widget>
+        </item>
+        <item row="0" column="1">
+         <widget class="QDoubleSpinBox" name="screenDistance">
+          <property name="suffix">
+           <string> m</string>
+          </property>
+          <property name="decimals">
+           <number>1</number>
+          </property>
+          <property name="minimum">
+           <double>0.500000000000000</double>
+          </property>
+          <property name="maximum">
+           <double>10.000000000000000</double>
+          </property>
+          <property name="singleStep">
+           <double>0.100000000000000</double>
+          </property>
+         </widget>
+        </item>
+        <item row="1" column="0">
+         <widget class="QLabel" name="screenArcLabel">
+          <property name="text">
+           <string>Width:</string>
+          </property>
+          <property name="buddy">
+           <cstring>screenArc</cstring>
+          </property>
+         </widget>
+        </item>
+        <item row="1" column="1">
+         <widget class="QDoubleSpinBox" name="screenArc">
+          <property name="suffix">
+           <string>°</string>
+          </property>
+          <property name="decimals">
+           <number>0</number>
+          </property>
+          <property name="minimum">
+           <double>0.000000000000000</double>
+          </property>
+          <property name="maximum">
+           <double>270.000000000000000</double>
+          </property>
+          <property name="singleStep">
+           <double>10.000000000000000</double>
+          </property>
+         </widget>
+        </item>
+        </layout>
        </widget>
       </item>
      </layout>
@@ -251,6 +311,35 @@
     </widget>
    </item>
    <item>
+    <widget class="QGroupBox" name="audioGroup">
+     <property name="title">
+      <string>Audio</string>
+     </property>
+     <layout class="QFormLayout" name="audioLayout">
+      <item row="0" column="0">
+       <widget class="QLabel" name="headsetAudioLabel">
+        <property name="text">
+         <string>Game Sound:</string>
+        </property>
+        <property name="buddy">
+         <cstring>headsetAudio</cstring>
+        </property>
+       </widget>
+      </item>
+      <item row="0" column="1">
+       <widget class="QComboBox" name="headsetAudio"/>
+      </item>
+      <item row="1" column="0" colspan="2">
+       <widget class="QCheckBox" name="perPlayerSound">
+        <property name="text">
+         <string>Per-Player Sound (several players in one game)</string>
+        </property>
+       </widget>
+      </item>
+     </layout>
+    </widget>
+   </item>
+   <item>
     <widget class="QLabel" name="noteLabel">
      <property name="text">
       <string>VR requires the Vulkan renderer and an OpenXR runtime (WiVRn is the validated runtime for this Linux/SteamOS release). Changes to Enable VR take effect when the emulator restarts.</string>
@@ -277,8 +366,11 @@
  </widget>
  <tabstops>
   <tabstop>enable</tabstop>
-  <tabstop>screenDistance</tabstop>
+  <tabstop>screenShape</tabstop>
+  <tabstop>flatScreenDistance</tabstop>
   <tabstop>screenHeight</tabstop>
+  <tabstop>screenDistance</tabstop>
+  <tabstop>screenArc</tabstop>
   <tabstop>stereoMode</tabstop>
   <tabstop>stereoUseProfile</tabstop>
   <tabstop>stereoSeparation</tabstop>
@@ -286,6 +378,8 @@
   <tabstop>profileBrowser</tabstop>
   <tabstop>headCamera</tabstop>
   <tabstop>gameFov</tabstop>
+  <tabstop>headsetAudio</tabstop>
+  <tabstop>perPlayerSound</tabstop>
  </tabstops>
  <resources/>
  <connections/>

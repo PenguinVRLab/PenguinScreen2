@@ -12,7 +12,11 @@
 #include "Recording/InputRecording.h"
 #ifdef ENABLE_VR
 #include "VR/CameraDriver.h"
+#include "VR/SeatRecenter.h"
+#include "VR/SeatSession.h"
 #include "VR/XRCompositor.h"
+#include "VR/QuickMenuPad.h"
+#include "VR/XRSession.h"
 #endif
 #include "SPU2/spu2.h"
 #include "VMManager.h"
@@ -23,6 +27,8 @@
 #include "common/FileSystem.h"
 #include "common/Path.h"
 #include "common/Timer.h"
+
+#include <atomic>
 
 static std::optional<LimiterModeType> s_limiter_mode_prior_to_hold_interaction;
 
@@ -145,7 +151,7 @@ static void HotkeySaveStateSlot(s32 slot)
 static bool CanPause()
 {
 	static constexpr const float PAUSE_INTERVAL = 3.0f;
-	static Common::Timer::Value s_last_pause_time = 0;
+	static std::atomic<Common::Timer::Value> s_last_pause_time{0};
 
 	if (VMManager::GetState() != VMState::Paused && OnlineLockRefuses(TRANSLATE_STR("Hotkeys", "pausing")))
 		return false;
@@ -153,8 +159,11 @@ static bool CanPause()
 	if (!Achievements::IsHardcoreModeActive() || VMManager::GetState() == VMState::Paused)
 		return true;
 
+	Common::Timer::Value last = s_last_pause_time.load(std::memory_order_acquire);
 	const Common::Timer::Value time = Common::Timer::GetCurrentValue();
-	const float delta = static_cast<float>(Common::Timer::ConvertValueToSeconds(time - s_last_pause_time));
+	float delta = static_cast<float>(Common::Timer::ConvertValueToSeconds(time - last));
+	if (delta >= PAUSE_INTERVAL && !s_last_pause_time.compare_exchange_strong(last, time, std::memory_order_acq_rel))
+		delta = 0.0f;
 	if (delta < PAUSE_INTERVAL)
 	{
 		Host::AddIconOSDMessage("PauseCooldown", ICON_FA_CLOCK,
@@ -165,7 +174,6 @@ static bool CanPause()
 	}
 
 	Host::RemoveKeyedOSDMessage("PauseCooldown");
-	s_last_pause_time = time;
 
 	return true;
 }
@@ -183,22 +191,44 @@ DEFINE_HOTKEY("ToggleFullscreen", TRANSLATE_NOOP("Hotkeys", "Navigation"), TRANS
 	})
 DEFINE_HOTKEY("OpenPauseMenu", TRANSLATE_NOOP("Hotkeys", "Navigation"), TRANSLATE_NOOP("Hotkeys", "Open Pause Menu"),
 	[](s32 pressed) {
-		if (!pressed && VMManager::HasValidVM() && CanPause())
-			FullscreenUI::OpenPauseMenu();
+		if (!pressed && VMManager::HasValidVM())
+		{
+#ifdef ENABLE_VR
+			FullscreenUI::OpenOrClosePauseMenu([]() { return CanPause(); });
+#else
+			if (CanPause())
+				FullscreenUI::OpenPauseMenu();
+#endif
+		}
 	})
 #ifdef ENABLE_VR
 DEFINE_HOTKEY("OpenVRQuickMenu", TRANSLATE_NOOP("Hotkeys", "VR"), TRANSLATE_NOOP("Hotkeys", "VR: Open VR Quick Menu"),
 	[](s32 pressed) {
-		if (!pressed && VMManager::HasValidVM())
-			MTGS::RunOnGSThread([]() { FullscreenUI::ToggleVRQuickMenu(); });
+		if (pressed)
+			return;
+		if (!VR::QuickMenuPad::PressActs(VR::XRSession::IsSessionRunning(), VMManager::HasValidVM()))
+		{
+			Console.WriteLn("(VR) Quick menu hotkey: ignored (no game running).");
+			return;
+		}
+		Console.WriteLn("(VR) Quick menu hotkey: toggling the quick menu.");
+		MTGS::RunOnGSThread([]() { FullscreenUI::ToggleVRQuickMenu(); });
 	})
 DEFINE_HOTKEY("VRRecenterHead", TRANSLATE_NOOP("Hotkeys", "VR"), TRANSLATE_NOOP("Hotkeys", "VR: Recenter Head Camera"),
 	[](s32 pressed) {
 		if (!pressed)
 		{
 			VR::CameraDriver::RequestRecenter();
-			VR::XRCompositor::RequestScreenReanchor();
+			VR::XRCompositor::RequestScreenReanchorBy(static_cast<int>(VR::SeatRecenter::Asker::Hotkey));
 			Host::AddKeyedOSDMessage("VRRecenter", TRANSLATE_STR("Hotkeys", "VR recentered (head + screen)."), 2.0f);
+			VR::SeatRecenter::Seats seats;
+			seats.live[1] = true;
+			const unsigned extra = VR::SeatSession::LiveSeatMask();
+			for (int seat = 2; seat <= VR::SeatRecenter::kMaxSeats; seat++)
+				seats.live[seat] = (extra & VR::SeatRecenter::SeatBit(seat)) != 0;
+			const unsigned reach = VR::SeatRecenter::HotkeyRecenters(seats) & extra;
+			if (reach)
+				VR::SeatSession::RequestRecenterSeats(reach, static_cast<int>(VR::SeatRecenter::Asker::Hotkey));
 		}
 	})
 #endif

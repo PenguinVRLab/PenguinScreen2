@@ -8,6 +8,7 @@
 
 #include "Common.h"
 #include "Input/InputManager.h"
+#include "Input/PortClaims.h"
 #include "Host.h"
 
 #include "IconsPromptFont.h"
@@ -35,7 +36,11 @@ static const InputBindingInfo s_bindings[] = {
 	{"R2", TRANSLATE_NOOP("Pad", "R2 (Right Trigger)"), ICON_PF_RIGHT_TRIGGER_R2, InputBindingInfo::Type::HalfAxis, PadDualshock2::Inputs::PAD_R2, GenericInputBinding::R2},
 	{"L3", TRANSLATE_NOOP("Pad", "L3 (Left Stick Button)"), ICON_PF_LEFT_ANALOG_CLICK, InputBindingInfo::Type::Button, PadDualshock2::Inputs::PAD_L3, GenericInputBinding::L3},
 	{"R3", TRANSLATE_NOOP("Pad", "R3 (Right Stick Button)"), ICON_PF_RIGHT_ANALOG_CLICK, InputBindingInfo::Type::Button, PadDualshock2::Inputs::PAD_R3, GenericInputBinding::R3},
+#ifdef ENABLE_VR
+	{"Analog", TRANSLATE_NOOP("Pad", "Analog Toggle"), ICON_PF_ANALOG_LEFT_RIGHT, InputBindingInfo::Type::Button, PadDualshock2::Inputs::PAD_ANALOG, GenericInputBinding::Unknown},
+#else
 	{"Analog", TRANSLATE_NOOP("Pad", "Analog Toggle"), ICON_PF_ANALOG_LEFT_RIGHT, InputBindingInfo::Type::Button, PadDualshock2::Inputs::PAD_ANALOG, GenericInputBinding::System},
+#endif
 	{"Pressure", TRANSLATE_NOOP("Pad", "Apply Pressure"), ICON_PF_ANALOG_ANY, InputBindingInfo::Type::Button, PadDualshock2::Inputs::PAD_PRESSURE, GenericInputBinding::Unknown},
 	{"LUp", TRANSLATE_NOOP("Pad", "Left Stick Up"), ICON_PF_LEFT_ANALOG_UP, InputBindingInfo::Type::HalfAxis, PadDualshock2::Inputs::PAD_L_UP, GenericInputBinding::LeftStickUp},
 	{"LRight", TRANSLATE_NOOP("Pad", "Left Stick Right"), ICON_PF_LEFT_ANALOG_RIGHT, InputBindingInfo::Type::HalfAxis, PadDualshock2::Inputs::PAD_L_RIGHT, GenericInputBinding::LeftStickRight},
@@ -200,21 +205,36 @@ u8 PadDualshock2::ButtonQuery(u8 commandByte)
 	}
 }
 
+#ifdef ENABLE_VR
+static u32 ClaimedWord(u32 slot, u32 raw)
+{
+	return VR::PadXR::UiOwnsPort(slot) ? (raw | 0xFFFFu) : raw;
+}
+
+static u8 StickForTheGame(u32 slot, VR::PadXR::Axis axis, u8 real)
+{
+	if (PortClaims::IsPadClaimed(slot))
+		return VR::PadXR::UiOwnsPort(slot) ? VR::PadXR::kUiRestStick : real;
+
+	return VR::PadXR::PollStick(slot, axis, real);
+}
+#endif
+
 u8 PadDualshock2::Poll(u8 commandByte)
 {
 #ifdef ENABLE_VR
 	VR::PadXR::OnPollByte(this->unifiedSlot, this->commandBytesReceived);
-	const u32 pad_buttons = VR::PadXR::Word(this->unifiedSlot, GetButtons());
+	const u32 pad_buttons = PortClaims::IsPadClaimed(this->unifiedSlot) ? ClaimedWord(this->unifiedSlot, GetButtons()) :
+																		  VR::PadXR::Word(this->unifiedSlot, GetButtons());
 #else
 	const u32 pad_buttons = GetButtons();
 #endif
 	const u32 buttons = pad_buttons;
 #ifdef ENABLE_VR
-	if (this->unifiedSlot == 0)
-		VR::PadLook::UpdateRecenterChord(IsButtonBitSet(buttons, 2), IsButtonBitSet(buttons, 3),
-			IsButtonBitSet(buttons, 9), IsButtonBitSet(buttons, 10));
+	VR::PadXR::Chord(this->unifiedSlot, buttons);
 
-	if (this->commandBytesReceived >= 9 && this->commandBytesReceived <= 20 && VR::PadXR::PressureActive(this->unifiedSlot))
+	if (this->commandBytesReceived >= 9 && this->commandBytesReceived <= 20 && !PortClaims::IsPadClaimed(this->unifiedSlot) &&
+		VR::PadXR::PressureActive(this->unifiedSlot))
 	{
 		static constexpr Inputs kPressureInput[12] = {Inputs::PAD_RIGHT, Inputs::PAD_LEFT, Inputs::PAD_UP, Inputs::PAD_DOWN,
 			Inputs::PAD_TRIANGLE, Inputs::PAD_CIRCLE, Inputs::PAD_CROSS, Inputs::PAD_SQUARE, Inputs::PAD_L1, Inputs::PAD_R1,
@@ -273,26 +293,26 @@ u8 PadDualshock2::Poll(u8 commandByte)
 			return buttons & 0xff;
 		case 5:
 #ifdef ENABLE_VR
-			return VR::PadXR::PollStick(this->unifiedSlot, VR::PadXR::Axis::RX, GetPressure(Inputs::PAD_R_RIGHT));
+			return StickForTheGame(this->unifiedSlot, VR::PadXR::Axis::RX, GetPressure(Inputs::PAD_R_RIGHT));
 #else
 			return GetPressure(Inputs::PAD_R_RIGHT);
 #endif
 		case 6:
 #ifdef ENABLE_VR
-			return VR::PadXR::PollStick(this->unifiedSlot, VR::PadXR::Axis::RY, GetPressure(Inputs::PAD_R_UP));
+			return StickForTheGame(this->unifiedSlot, VR::PadXR::Axis::RY, GetPressure(Inputs::PAD_R_UP));
 #else
 			return GetPressure(Inputs::PAD_R_UP);
 #endif
 		case 7:
 #ifdef ENABLE_VR
-			return VR::PadXR::PollStick(this->unifiedSlot, VR::PadXR::Axis::LX, GetPressure(Inputs::PAD_L_RIGHT));
+			return StickForTheGame(this->unifiedSlot, VR::PadXR::Axis::LX, GetPressure(Inputs::PAD_L_RIGHT));
 #else
 			return GetPressure(Inputs::PAD_L_RIGHT);
 #endif
 		case 8:
 			g_Sio0.SetAcknowledge(false);
 #ifdef ENABLE_VR
-			return VR::PadXR::PollStick(this->unifiedSlot, VR::PadXR::Axis::LY, GetPressure(Inputs::PAD_L_UP));
+			return StickForTheGame(this->unifiedSlot, VR::PadXR::Axis::LY, GetPressure(Inputs::PAD_L_UP));
 #else
 			return GetPressure(Inputs::PAD_L_UP);
 #endif
@@ -572,7 +592,7 @@ const Pad::ControllerInfo& PadDualshock2::GetInfo() const
 
 void PadDualshock2::Set(u32 index, float value)
 {
-	if (index > Inputs::LENGTH)
+	if (index >= Inputs::LENGTH)
 	{
 		return;
 	}

@@ -1,17 +1,18 @@
 # SPDX-FileCopyrightText: 2026 Patrick Carey
 # SPDX-License-Identifier: CC-BY-NC-4.0
-# PenguinScreen2 shipped profile — generated, data only.
+# PenguinScreen2 shipped profile: generated, data only.
 # Copyright (c) 2026 Patrick Carey. Licensed CC BY-NC 4.0 (non-commercial
 # use/share/adapt with attribution); COMMERCIAL RIGHTS RESERVED. This is
-# DATA, not part of the GPL emulator — see LICENSE.md in this folder.
+# DATA, not part of the GPL emulator; see LICENSE.md in this folder.
 # To customize: COPY this file into your user profiles folder and edit
-# the copy — a user file for the same serial overrides this one at
+# the copy. A user file for the same serial overrides this one at
 # launch. Do not edit here (read-only in flatpak installs).
 
 SLUS-20919:
   name: "ESPN NFL 2K5"
   crcs: [0x42F9D5AF, 0xC0272027]
   tier: stereo
+  tiers: [projection, immersive, stereo]
   stereo:
     separation: 0.007
     convergence: 0.005
@@ -20,6 +21,7 @@ SLUS-20919:
     zDrivenDepth: true
     scenes:
       - { when: { address: 0x00CB8534, equals: 1, width: 1 }, convergence: 16.0, label: menu }
+  screen: { sceneShapes: { menu: flat } }
   camera:
     padLook: { maxLookDeg: 18, engageDeg: 6, releaseDeg: 4, curve: 1.6, stickFloor: 0.4016 }
     directLook:
@@ -42,3 +44,14 @@ SLUS-20919:
         target: screen
         ramp: 0.0
         when: [ { address: 0x00B2EE30, equals: 4, width: 4 } ]
+  projection:
+    fallback: flat
+    axes:
+      yaw:
+        drawn: { hook: { lever: aim, maxAge: 2 } }
+        body: { hookPre: aim }
+        sign: 1
+    frustum: { model: invtan, readback: 0x00B2ECB0, tanX: 1.000, tanY: 0.7624 }
+    timing: { close: shown, latch: firstDraw, readToDraw: 2, frameAge: 4 }
+    when:
+      - { address: 0x00B2EE30, equals: 4, width: 4 }

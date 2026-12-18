@@ -1310,6 +1310,9 @@
     <ClCompile Include="Input\SDLInputSource.cpp">
       <Filter>Misc\Input</Filter>
     </ClCompile>
+    <ClCompile Include="Input\PortClaims.cpp">
+      <Filter>Misc\Input</Filter>
+    </ClCompile>
     <ClCompile Include="Input\InputManager.cpp">
       <Filter>Misc\Input</Filter>
     </ClCompile>
@@ -2264,6 +2267,9 @@
     </ClInclude>
     <ClInclude Include="Achievements.h">
       <Filter>Misc</Filter>
+    </ClInclude>
+    <ClInclude Include="Input\PortClaims.h">
+      <Filter>Misc\Input</Filter>
     </ClInclude>
     <ClInclude Include="Input\InputManager.h">
       <Filter>Misc\Input</Filter>

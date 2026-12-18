@@ -13,6 +13,7 @@
 #include <bit>
 #ifdef ENABLE_VR
 #include "VR/StereoState.h"
+#include "VR/ZQDepthFit.h"
 #include <algorithm>
 #include <cmath>
 #endif
@@ -23,56 +24,8 @@ using PS_AFAIL = GSShader::PS_AFAIL;
 #ifdef ENABLE_VR
 namespace
 {
-	struct VRZQDepthFit
-	{
-		static constexpr u32 CAPACITY = 4096;
-		u32 n = 0;
-		u32 dropped = 0;
-		float m[CAPACITY];
-		float a[CAPACITY];
-		float zr[CAPACITY];
-		float qr[CAPACITY];
-		float scratch[CAPACITY];
-
-		bool valid = false;
-		float a0 = 0.0f;
-		float beta = 0.0f;
-		float r2 = 0.0f;
-		float agree = 0.0f;
-		u32 fit_draws = 0;
-
-		u64 frames_fitted = 0;
-		u64 frames_rejected = 0;
-		bool warned = false;
-		bool warned_dropped = false;
-
-		__fi void AddDraw(float slope, float intercept, float z_rep, float q_rep)
-		{
-			if (n >= CAPACITY)
-			{
-				dropped++;
-				return;
-			}
-			m[n] = slope;
-			a[n] = intercept;
-			zr[n] = z_rep;
-			qr[n] = q_rep;
-			n++;
-		}
-
-		__fi void ResetFrame()
-		{
-			n = 0;
-			dropped = 0;
-		}
-	};
-
-	VRZQDepthFit s_vr_zqfit;
-
-	constexpr u32 VR_ZQFIT_MIN_DRAWS = 16;
-
-	constexpr double VR_ZQFIT_GAUGE_LO = 0.98630;
-	constexpr double VR_ZQFIT_GAUGE_HI = 1.01390;
+	VR::ZQDepthFit::Accumulator s_vr_zqacc;
+	VR::ZQDepthFit::State s_vr_zqfit;
 
 
 	float VRZQFitMinAgree()
@@ -91,83 +44,95 @@ namespace
 	}
 
 
+	VR::ZQDepthFit::Slope VRZQFitSlope()
+	{
+		static const VR::ZQDepthFit::Slope v = []() {
+			return VR::ZQDepthFit::DEFAULT_SLOPE;
+		}();
+		return v;
+	}
+
+
+	void VRZQDepthFitReset(const char* why)
+	{
+		if (VR::ZQDepthFit::Reset(s_vr_zqfit))
+			Console.WriteLn("(VR) Z-driven depth: fit reset — %s; the RGBAQ.Q domain is used until a frame fits again.", why);
+	}
+
+	void VRZQDepthFitObserveContext()
+	{
+		const VR::StereoState::Params st = VR::StereoState::Get();
+		const VR::ZQDepthFit::ContextOutcome c = VR::ZQDepthFit::ObserveContext(s_vr_zqfit, st.z_driven_depth,
+			VR::ZQDepthFit::SettingsOf(st));
+		if (!c.fit_lost)
+			return;
+		if (c.what == VR::ZQDepthFit::Context::FeatureOff)
+			Console.WriteLn("(VR) Z-driven depth: fit reset — zDrivenDepth is off in the published settings; the "
+							"RGBAQ.Q domain is used until a frame fits again.");
+		else
+			Console.WarningFmt("(VR) Z-driven depth: the held fit is dropped after {} bridged frame(s) — {}. The next "
+							   "frame falls back to the RGBAQ.Q domain.",
+				c.bridged, VR::ZQDepthFit::DropText(VR::ZQDepthFit::Drop::Settings));
+	}
+
 	void VRZQDepthFitEndOfFrame()
 	{
-		VRZQDepthFit& f = s_vr_zqfit;
-		const u32 n = f.n;
+		using VR::ZQDepthFit::Accumulator;
+		using VR::ZQDepthFit::Decide;
+		using VR::ZQDepthFit::DropText;
+		using VR::ZQDepthFit::Event;
+		using VR::ZQDepthFit::MIN_DRAWS;
+		using VR::ZQDepthFit::Outcome;
+		using VR::ZQDepthFit::Refusal;
+		using VR::ZQDepthFit::RefusalText;
+		using VR::ZQDepthFit::Solve;
+		using VR::ZQDepthFit::SolveFrame;
+		using VR::ZQDepthFit::State;
+		Accumulator& acc = s_vr_zqacc;
+		State& f = s_vr_zqfit;
+		const u32 n = acc.n;
 
-		if (n < VR_ZQFIT_MIN_DRAWS)
+		if (n < MIN_DRAWS)
 		{
-			f.ResetFrame();
+			acc.ResetFrame();
 			return;
 		}
 
-		if (f.dropped > 0 && !f.warned_dropped)
+		if (acc.dropped > 0 && !f.warned_dropped)
 		{
 			f.warned_dropped = true;
 			Console.WarningFmt("(VR) Z-driven depth: {} eligible draw(s) over the {}-line fit buffer were "
 							   "DROPPED this frame. The fit is still a median of {} draws and remains "
 							   "usable, but it no longer sees the whole frame — raise VRZQDepthFit::CAPACITY "
 							   "if this persists. Reported once per run.",
-				f.dropped, VRZQDepthFit::CAPACITY, VRZQDepthFit::CAPACITY);
+				acc.dropped, Accumulator::CAPACITY, Accumulator::CAPACITY);
 		}
 
-		std::copy(f.m, f.m + n, f.scratch);
-		std::nth_element(f.scratch, f.scratch + (n / 2), f.scratch + n);
-		const double m_ref = static_cast<double>(f.scratch[n / 2]);
-		std::copy(f.a, f.a + n, f.scratch);
-		std::nth_element(f.scratch, f.scratch + (n / 2), f.scratch + n);
-		const double a_ref = static_cast<double>(f.scratch[n / 2]);
 
-		double zlo = f.zr[0], zhi = f.zr[0];
-		for (u32 i = 1; i < n; i++)
-		{
-			zlo = std::min(zlo, static_cast<double>(f.zr[i]));
-			zhi = std::max(zhi, static_cast<double>(f.zr[i]));
-		}
-		const double tol = 0.05 * std::max(std::abs(a_ref), std::max(zhi - zlo, 1.0));
-		u32 agreeing = 0;
-		for (u32 i = 0; i < n; i++)
-			agreeing += (std::abs(static_cast<double>(f.a[i]) - a_ref) <= tol) ? 1u : 0u;
-		const double agree = static_cast<double>(agreeing) / static_cast<double>(n);
+		Solve s = SolveFrame(acc, static_cast<double>(VRZQFitMinAgree()), static_cast<double>(VRZQFitMinR2()),
+			VRZQFitSlope());
+		const double m_ref = s.m_ref, a_ref = s.a_ref, agree = s.agree, r2 = s.r2;
+		[[maybe_unused]] const double zlo = s.zlo, zhi = s.zhi;
+		const u32 gauge_n = s.gauge_n;
 
-		double ssr = 0.0, sq = 0.0, sqq = 0.0;
-		u32 gauge_n = 0;
-		const double lo_m = m_ref * VR_ZQFIT_GAUGE_LO, hi_m = m_ref * VR_ZQFIT_GAUGE_HI;
-		for (u32 i = 0; i < n; i++)
+		const Outcome o = Decide(f, s, acc, static_cast<double>(VRZQFitMinAgree()));
+
+		if (o.hold_dropped)
 		{
-			const double mi = static_cast<double>(f.m[i]);
-			if (m_ref <= 0.0 || mi < lo_m || mi > hi_m)
-				continue;
-			const double q = static_cast<double>(f.qr[i]);
-			const double qh = m_ref * (static_cast<double>(f.zr[i]) - a_ref);
-			ssr += (q - qh) * (q - qh);
-			sq += q;
-			sqq += q * q;
-			gauge_n++;
-		}
-		double r2 = 0.0;
-		if (gauge_n >= 2)
-		{
-			const double sst = sqq - (sq * sq) / static_cast<double>(gauge_n);
-			r2 = (sst > 0.0) ? (1.0 - ssr / sst) : 0.0;
+			Console.WarningFmt("(VR) Z-driven depth: the held fit is dropped after {} bridged frame(s) — {} "
+							   "(this frame: {}, {:.3f} of its draws on the held intercept A={:.1f}).",
+				o.bridged, DropText(o.drop), RefusalText(s.refusal), o.held_agree, f.a_raw);
+			if (o.drop == VR::ZQDepthFit::Drop::Slope)
+				Console.WarningFmt("(VR) Z-driven depth: slope test — the held slope {:.6e} agrees with {} of the last {} "
+								   "accepted fits' slopes (more than half needed; this frame's own slope {:.6e}).",
+					f.m_raw, o.slope_agreeing, o.slope_recorded, m_ref);
 		}
 
-		const char* reason =
-			(m_ref <= 0.0)                            ? "slope <= 0 (z and q disagree in sign)" :
-			(agree < static_cast<double>(VRZQFitMinAgree())) ? "z-intercepts do not agree — this game's Z is not affine in 1/w" :
-			(gauge_n < 2)                             ? "no reference gauge (fewer than 2 draws at the median slope)" :
-			(r2 < static_cast<double>(VRZQFitMinR2())) ? "R2 below threshold" :
-			                                            nullptr;
-
-		if (reason)
+		if (o.event == Event::Refused)
 		{
-			const bool was_valid = f.valid;
-			f.valid = false;
-			f.frames_rejected++;
-			if (!f.warned || was_valid)
+			const char* reason = RefusalText(s.refusal);
+			if (o.print_refused)
 			{
-				f.warned = true;
 				Console.WarningFmt("(VR) Z-driven depth: fit REFUSED — {} (draws={}, intercept agreement={:.3f}, "
 								   "gauge draws={}, R2={:.6f}, slope={:.6e}, A={:.1f}). Falling back to the "
 								   "RGBAQ.Q domain for the next frame; co-located layers may separate again "
@@ -175,24 +140,39 @@ namespace
 					reason, n, agree, gauge_n, r2, m_ref, a_ref);
 			}
 		}
+		else if (o.event == Event::Held)
+		{
+			if (o.hold_began)
+			{
+				Console.WarningFmt("(VR) Z-driven depth: HOLDING the last accepted fit (slope {:.6e}, A {:.1f}) "
+								   "through a refused frame — {} (draws={}, intercept agreement={:.3f}, gauge "
+								   "draws={}, R2={:.6f}, slope={:.6e}, A={:.1f}; {:.3f} of its draws on the held "
+								   "intercept). Said once per episode.",
+					f.m_raw, f.a_raw, RefusalText(s.refusal), n, agree, gauge_n, r2, m_ref, a_ref, o.held_agree);
+			}
+		}
 		else
 		{
-			const bool first = (f.frames_fitted == 0);
-			f.valid = true;
-			f.a0 = static_cast<float>(a_ref * 0x1p-32);
-			f.beta = static_cast<float>(m_ref * 0x1p32);
-			f.r2 = static_cast<float>(r2);
-			f.agree = static_cast<float>(agree);
-			f.fit_draws = n;
-			f.frames_fitted++;
-			f.warned = false;
+			const bool first = o.first_accept;
+			if (o.hold_returned)
+			{
+				Console.WriteLn("(VR) Z-driven depth: fit accepted again after %u refused frame(s) bridged by the "
+								"held fit (draws=%u, R2=%.6f, slope %.6e, A %.1f).",
+					o.bridged, n, r2, m_ref, a_ref);
+			}
+			if (o.after_reset && !first)
+			{
+				Console.WriteLn("(VR) Z-driven depth: fit accepted after a reset — draws=%u intercept agreement=%.3f "
+								"R2=%.6f (slope %.6e, A %.1f).",
+					n, agree, r2, m_ref, a_ref);
+			}
 			if (first)
 				Console.WriteLn("(VR) Z-driven depth: first accepted fit — draws=%u intercept agreement=%.3f "
 								"R2=%.6f (slope %.6e, A %.1f). Displacement now evaluates over screen Z.",
 					n, agree, r2, m_ref, a_ref);
 		}
 
-		f.ResetFrame();
+		acc.ResetFrame();
 	}
 }
 #endif
@@ -213,6 +193,10 @@ GSRendererHW::GSRendererHW()
 	memset(static_cast<void*>(&m_conf), 0, sizeof(m_conf));
 
 	ResetStates();
+
+#ifdef ENABLE_VR
+	VRZQDepthFitReset("a new renderer");
+#endif
 }
 
 void GSRendererHW::SetTCOffset()
@@ -266,6 +250,10 @@ void GSRendererHW::Reset(bool hardware_reset)
 	g_texture_cache->RemoveAll(true, true, true);
 
 	GSRenderer::Reset(hardware_reset);
+
+#ifdef ENABLE_VR
+	VRZQDepthFitReset(hardware_reset ? "a GS hardware reset or a state load" : "a GS soft reset");
+#endif
 }
 
 void GSRendererHW::UpdateSettings(const Pcsx2Config::GSOptions& old_config)
@@ -278,6 +266,7 @@ void GSRendererHW::UpdateSettings(const Pcsx2Config::GSOptions& old_config)
 void GSRendererHW::VSync(u32 field, bool registers_written, bool idle_frame)
 {
 #ifdef ENABLE_VR
+	VRZQDepthFitObserveContext();
 	VRZQDepthFitEndOfFrame();
 #endif
 
@@ -5839,10 +5828,8 @@ void GSRendererHW::DetermineVSConfig(GSTextureCache::Target* rt, float rtscale, 
 				m_conf.cb_vs.vr_band[i] = GSVector4(st.conv[i], st.sep[i], st.bias[i], 0.0f);
 			if (st.map == VR::StereoState::Params::Map::Bands && st.crossed_limit > 0.0f && st.crossed_gain > 0.0f)
 			{
-#ifndef VR_CROSSED_PLANTED_MODE1
 				m_conf.cb_vs.vr_map_mode = 3u;
 				m_conf.cb_vs.vr_stereo = GSVector2(st.crossed_gain, st.crossed_limit);
-#endif
 			}
 		}
 	}
@@ -5945,18 +5932,7 @@ void GSRendererHW::DetermineVSConfig(GSTextureCache::Target* rt, float rtscale, 
 			const double zhi = static_cast<double>(m_vt.m_max.p.z);
 			const double qlo = static_cast<double>(m_vt.m_min.t.z);
 			const double qhi = static_cast<double>(m_vt.m_max.t.z);
-			const double dz = zhi - zlo;
-			const double dq = qhi - qlo;
-			if (dz > 0.0 && dq > 0.0 && qlo > 0.0 && (dq / qhi) > 1e-3)
-			{
-				const double slope = dq / dz;
-				const double intercept = zlo - qlo / slope;
-				if (std::isfinite(slope) && std::isfinite(intercept))
-				{
-					s_vr_zqfit.AddDraw(static_cast<float>(slope), static_cast<float>(intercept),
-						static_cast<float>(zhi), static_cast<float>(qhi));
-				}
-			}
+			VR::ZQDepthFit::SampleDraw(s_vr_zqacc, zlo, zhi, qlo, qhi);
 		}
 	}
 

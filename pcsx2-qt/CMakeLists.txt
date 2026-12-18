@@ -5,6 +5,7 @@ set(CMAKE_AUTORCC ON)
 set(CMAKE_AUTOUIC ON)
 
 add_executable(pcsx2-qt)
+set_target_properties(pcsx2-qt PROPERTIES OUTPUT_NAME pscreen2-qt)  # PenguinScreen2: the file is pscreen2-qt(.exe); the target keeps upstream's name
 
 target_sources(pcsx2-qt PRIVATE
 	AboutDialog.cpp

@@ -14,6 +14,7 @@
 #include "common/Pcsx2Defs.h"
 
 #include "Config.h"
+#include "Input/PortClaims.h"
 
 enum class CDVD_SourceType : uint8_t;
 
@@ -40,6 +41,10 @@ struct VMBootParameters
 	std::optional<bool> start_turbo;
 	std::optional<bool> start_unlimited;
 	bool disable_achievements_hardcore_mode = false;
+
+	std::string texture_pack;
+
+	PortClaims::Claims port_claims;
 };
 
 enum class VMBootResult
@@ -67,9 +72,11 @@ namespace VMManager
 
 	VMState GetState();
 
-	void SetState(VMState state);
+	bool SetState(VMState state);
 
 	bool HasValidVM();
+
+	bool IsTexturePackName(std::string_view name);
 
 	std::string GetDiscPath();
 
@@ -106,11 +113,27 @@ namespace VMManager
 
 	void SetPaused(bool paused);
 
+	bool IsNetworkAdapterOnForGame();
+
 	bool IsOnlineLocked();
 
 	u32 GetOnlineLockRefusalCount();
 
-	void SetOnlineLockForcedForTest(bool forced);
+	void NoteCpuFault(const char* what);
+	bool HasCpuFaulted();
+	bool CanResume();
+	enum class ResumeRow : u8
+	{
+		Pause,
+		Unpause,
+		Crashed,
+	};
+	ResumeRow GetResumeRow(bool paused);
+	std::string CpuFaultInLoadedPcs(u32 ee_pc, u32 iop_pc, bool ee_pc_mapped = true, bool iop_pc_mapped = true);
+	bool SaveResumeStateOnShutdown(bool requested, bool crashed);
+	std::string GetCpuFaultDescription();
+	void ClearCpuFault();
+	u32 GetCpuFaultResumeRefusalCount();
 
 	bool IsVRSpeedLocked();
 
@@ -121,6 +144,8 @@ namespace VMManager
 	float VRHeldTargetSpeed(float target_speed);
 
 	void ApplySettings();
+
+	void SetPortClaims(const PortClaims::Claims& claims);
 
 	bool ReloadGameSettings();
 
@@ -188,6 +213,10 @@ namespace VMManager
 	std::string GetSerialForGameSettings();
 
 	std::string GetGameSettingsPath(const std::string_view game_serial, u32 game_crc);
+
+	std::string ResolveGameSettingsPath(const std::string_view serial_for_settings, u32 game_crc);
+
+	std::string GetCurrentGameSettingsPath();
 
 	std::string GetDiscOverrideFromGameSettings(const std::string& elf_path);
 

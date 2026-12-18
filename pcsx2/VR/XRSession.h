@@ -24,6 +24,8 @@ namespace VR::XRSession
 
 	bool HasInstance();
 	XrInstance GetInstance();
+	bool HasRuntimeClock();
+	XrTime RuntimeClockNow();
 	XrSystemId GetSystemId();
 
 #ifdef ENABLE_VULKAN

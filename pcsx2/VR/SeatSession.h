@@ -15,6 +15,7 @@
 namespace VR::SeatSession
 {
 #ifdef ENABLE_VR_SEATS
+	void StartSeats(unsigned seat_mask);
 	void Start(int seat);
 
 	void Stop();
@@ -24,6 +25,13 @@ namespace VR::SeatSession
 	bool JoinOrDetach(std::thread& t, const std::atomic<bool>& exited, std::chrono::milliseconds timeout);
 
 	bool Running();
+	unsigned CheckHung();
+	unsigned LiveSeatMask();
+	int LiveSeat();
+	void RequestRecenter(int asker);
+	void RequestRecenterSeats(unsigned seat_mask, int asker);
+
+	uint32_t MaxImageWidth();
 
 	std::string RuntimeLibFromManifest(const std::string& json_path);
 
@@ -39,6 +47,7 @@ namespace VR::SeatSession
 		Running,
 		Failed,
 	};
+	State GetState(int seat);
 	State GetState();
 	const char* StateName(State s);
 
@@ -53,8 +62,15 @@ namespace VR::SeatSession
 	};
 	const char* RuntimeFailure(const Observation& o);
 #else
+	inline void StartSeats(unsigned) {}
 	inline void Start(int) {}
 	inline void Stop() {}
 	inline bool Running() { return false; }
+	inline unsigned CheckHung() { return 0; }
+	inline unsigned LiveSeatMask() { return 0; }
+	inline int LiveSeat() { return 0; }
+	inline void RequestRecenter(int) {}
+	inline void RequestRecenterSeats(unsigned, int) {}
+	inline uint32_t MaxImageWidth() { return 0; }
 #endif
 }

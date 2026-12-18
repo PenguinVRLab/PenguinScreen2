@@ -22,10 +22,8 @@ namespace VR
 		{
 			if (!armed)
 				return false;
-#ifndef VR_FORKBUGS_PLANTED_RECENTER_EARLY
 			if (change_time != 0 && display_time < change_time)
 				return false;
-#endif
 			armed = false;
 			return true;
 		}

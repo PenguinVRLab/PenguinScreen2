@@ -8,6 +8,11 @@
 #include "Host.h"
 #include "IconsFontAwesome.h"
 #include "VMManager.h"
+#include "GS/Renderers/Common/GSDevice.h"
+#ifdef ENABLE_VR
+#include "VR/VRBigPicture.h"
+#include "VR/VRManager.h"
+#endif
 
 #include "common/FPControl.h"
 #include "common/ScopedGuard.h"
@@ -271,12 +276,27 @@ void MTGS::MainLoop()
 
 	while (true)
 	{
-		if (s_run_idle_flag.load(std::memory_order_acquire) && VMManager::GetState() != VMState::Running && GSHasDisplayWindow())
+		bool idle_present = s_run_idle_flag.load(std::memory_order_acquire) && VMManager::GetState() != VMState::Running;
+		bool idle_throttle_by_hand = false;
+		if (idle_present)
+		{
+#ifdef ENABLE_VR
+			const VR::BigPicture::IdlePresent d = VR::BigPicture::DecideIdlePresent(GSHasDisplayWindow(), VR::IsSessionActive());
+			idle_present = d.present;
+			idle_throttle_by_hand = d.throttle_by_hand;
+#else
+			idle_present = GSHasDisplayWindow();
+#endif
+		}
+		if (idle_present)
 		{
 			if (!s_sem_event.CheckForWork())
 			{
 				GSPresentCurrentFrame();
-				GSThrottlePresentation();
+				if (idle_throttle_by_hand)
+					g_gs_device->ThrottlePresentation();
+				else
+					GSThrottlePresentation();
 			}
 		}
 		else

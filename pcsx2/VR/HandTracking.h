@@ -114,9 +114,4 @@ namespace VR::HandTracking
 
 	NearField::JointSet JointSetFromLocations(bool is_active, const XrHandJointLocationEXT* joints, std::uint32_t count);
 	const std::array<NearField::JointSet, 2>& JointsForDraw();
-	void SetJointsForTest(const std::array<NearField::JointSet, 2>& sets);
-
-	bool StepForTest(const std::array<WristPinch::HandJoints, 2>& hands, const VRPose& head,
-		const std::array<bool, 2>& controller_in_hand);
-	void ResetForTest();
 }

@@ -8,6 +8,7 @@
 #include <string_view>
 
 #include "GS/Renderers/HW/GSTextureCache.h"
+#include "common/FileSystem.h"
 
 #include <utility>
 
@@ -34,12 +35,37 @@ namespace GSTextureReplacements
 	};
 
 	void Initialize();
-	void GameChanged();
+	bool GameChanged();
 	void ReloadReplacementMap();
 
-	std::optional<std::string> SelectPackDirectory(const std::string& replacement_dir, std::string_view wanted, std::string* note);
-	void SetWantedPack(std::string pack);
-	std::string GetWantedPack();
+	std::optional<std::string> SelectPackDirectory(const std::string& replacement_dir, std::string_view wanted, std::string* note,
+		bool allow_only_pack = true, bool named_by_launch = false);
+	bool IsPackFolderName(std::string_view name);
+	bool IsPackBaseName(std::string_view name);
+	bool PackPathLess(std::string_view a, std::string_view b);
+	void SortPackFiles(std::vector<FILESYSTEM_FIND_DATA>& files);
+	inline constexpr const char* kLaunchPackSource = "the -texturepack launch option";
+
+	struct PackChoice
+	{
+		std::string wanted;
+		bool allow_only_pack = true;
+		std::string source;
+	};
+	bool SamePack(const PackChoice& a, const PackChoice& b);
+	struct LaunchPack
+	{
+		std::string pack;
+		bool bound = false;
+		std::string serial;
+		u32 crc = 0;
+	};
+	PackChoice ChoosePack(std::string_view serial, u32 crc, const LaunchPack& launch, std::string_view profile_pack,
+		std::string_view profile_source, bool allow_only_pack);
+	bool MapIsCurrent(std::string_view map_serial, const PackChoice& map_choice, std::string_view serial, const PackChoice& choice);
+	bool SetPackChoice(PackChoice choice);
+	PackChoice GetPackChoice();
+	bool ReloadIfChoiceChanged();
 	void UpdateConfig(Pcsx2Config::GSOptions& old_config);
 	void Shutdown();
 

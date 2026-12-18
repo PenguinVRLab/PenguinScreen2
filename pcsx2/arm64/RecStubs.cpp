@@ -13,6 +13,16 @@ void vtlb_DynBackpatchLoadStore(uptr code_address, u32 code_size, u32 guest_pc, 
   pxFailRel("Not implemented.");
 }
 
+bool recEEPcIsMapped(u32 pc)
+{
+	return true;
+}
+
+bool recIOPPcIsMapped(u32 pc)
+{
+	return true;
+}
+
 bool SaveStateBase::vuJITFreeze()
 {
 	if(IsSaving())

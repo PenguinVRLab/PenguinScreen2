@@ -218,9 +218,6 @@ static vrsp_hit vrsp_cast_pixel(const vrsp_eye_uniforms *e, int i, int j) {
         s = (-B + sqrtf(h)) / A;
         if (s <= 0.0f) continue;
         px = ox + s * dx; py = oy + s * dy; pz = oz + s * dz;
-#ifdef VRSP_PLANTED_FAULT_XFLIP
-        px = -px;
-#endif
         phi = atan2f(px, -pz);
         u = 0.5f + phi * c->params[2];
         v = 0.5f - py * c->params[3];
@@ -363,7 +360,6 @@ static int vrsp_tight_fov(const vrsp_cylinder_list *list, int eye_index, const v
         }
     }
     lo_x = acc.lo_x; hi_x = acc.hi_x; lo_y = acc.lo_y; hi_y = acc.hi_y;
-#ifndef VRSP_PLANTED_FAULT_NOCORNERS
     for (n = 0; n < 4; ++n) {
         vrsp_dvec3 d;
         d.x = (n & 1) ? tr : tl; d.y = (n & 2) ? td : tu; d.z = -1.0;
@@ -374,9 +370,6 @@ static int vrsp_tight_fov(const vrsp_cylinder_list *list, int eye_index, const v
             if (d.y > hi_y) hi_y = d.y;
         }
     }
-#else
-    (void)vrsp_direction_hits;
-#endif
     if (lo_x == INFINITY) return 0;
     if (crosses) *crosses = acc.cross;
     lo_x -= margin + eps; hi_x += margin + eps; lo_y -= margin + eps; hi_y += margin + eps;

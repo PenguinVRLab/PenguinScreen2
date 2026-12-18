@@ -5,6 +5,7 @@
 
 #include "common/Pcsx2Defs.h"
 
+#include <string>
 #include <vector>
 
 namespace VR::ControlQuads
@@ -28,6 +29,11 @@ namespace VR::ControlQuads
 		float height = 0.0f;
 		float forward = 0.0f;
 		float yaw_deg = 0.0f;
+		float sweep_deg = 60.0f;
+		float arm_length = 0.20f;
+		bool upright = false;
+		u8 grip_axis = 0;
+		float grip_roll_deg = 0.0f;
 	};
 
 	static constexpr float kBreakAwayFlashSeconds = 0.6f;
@@ -35,6 +41,10 @@ namespace VR::ControlQuads
 	void Publish(int slot, const Slot& state);
 	void ClearAll();
 	Slot Get(int slot);
+
+	void PublishModel(int slot, const std::string& path);
+	std::string ModelPath(int slot);
+	u32 ModelGeneration();
 
 	u32 RasterKey(float t, bool grabbed, bool broke_away = false);
 

@@ -835,7 +835,7 @@ namespace QtUtils
 			"Version=1.0\n"
 			"Type=Application\n"
 			"Terminal=false\n"
-			"StartupWMClass=pcsx2-qt\n"
+			"StartupWMClass=pscreen2-qt\n"
 			"Exec=" +
 			final_args + "\n" +
 			"Name=" +

@@ -1,17 +1,18 @@
 # SPDX-FileCopyrightText: 2026 Patrick Carey
 # SPDX-License-Identifier: CC-BY-NC-4.0
-# PenguinScreen2 shipped profile — generated, data only.
+# PenguinScreen2 shipped profile: generated, data only.
 # Copyright (c) 2026 Patrick Carey. Licensed CC BY-NC 4.0 (non-commercial
 # use/share/adapt with attribution); COMMERCIAL RIGHTS RESERVED. This is
-# DATA, not part of the GPL emulator — see LICENSE.md in this folder.
+# DATA, not part of the GPL emulator; see LICENSE.md in this folder.
 # To customize: COPY this file into your user profiles folder and edit
-# the copy — a user file for the same serial overrides this one at
+# the copy. A user file for the same serial overrides this one at
 # launch. Do not edit here (read-only in flatpak installs).
 
 SLUS-20824:
   name: "NASCAR Thunder 2004"
   crcs: [0x612542D0]
   tier: stereo
+  tiers: [projection, immersive, stereo]
   stereo:
     separation: 0.015
     convergence: 0.05
@@ -141,13 +142,32 @@ SLUS-20824:
       - { address: 0x000F1238, on: 0x00000000, off: 0x00000000 }
       - { address: 0x000F123C, on: 0x3F800000, off: 0x00000000 }
       - { address: 0x001A1658, on: 0x0C03C4C0, off: 0x0C0B5A52 }
+  fov:
+    default: game
+    levers:
+      - name: cockpit-vfov
+        address: 0x0037F530
+        encoding: f32
+        calibration:
+          model: angle
+          pairs: [[40.0, 65.81], [55.0, 85.57], [75.0, 107.51]]
+    scenes:
+      - label: cockpit
+        lever: cockpit-vfov
+        target: screen
+        ramp: 0.0
+        when:
+          - { address: 0x000F123C, equals: 0x3F800000, width: 4 }
+          - { address: 0x0037F510, equals: 0x3, width: 4 }
   projection:
+    fallback: flat
     axes:
       rotation:
         drawn: { hook: { at: 0x000F1300, expect: 0x3C09000F, base: a0, offset: 0xF0, basis: [1, 3, -2], maxAge: 4 } }
         body: { hook: rest, lever: 0 }
-    frustum: { model: constant, tanX: 0.9255, tanY: 0.5206 }
+    frustum: { model: degrees, readback: 0x0037F530, tanX: 1.7779, tanY: 1.0 }
     timing: { close: shown, latch: firstDraw, readToDraw: 3, frameAges: [6, 7] }
+    hold: { frames: 30, enter: 6 }
     when:
       - { address: 0x000F123C, equals: 0x3F800000, width: 4 }
       - { address: 0x003770AC, equals: 0, width: 4 }
@@ -174,6 +194,31 @@ SLUS-20824:
     projection: {fx: 345.7771, fy: 430.3004, cx: 320, cy: 224, w_source: q, k: 0.0098418}
     side: {rule: centroid_x}
     trim_box: none
+    cuff_ring:
+      left:
+        - [0.768554687, 2, 0.771728483, 1.88696287, 0.848388577, 1.89990219]
+        - [0.771728483, 1.88696287, 0.789062469, 1.75854478, 0.854492103, 1.77880858]
+        - [0.790039026, 1.75854478, 0.806152343, 1.65893543, 0.914550734, 1.685791]
+        - [0.806152343, 1.65893543, 0.809570299, 1.54663083, 0.890380854, 1.5671386]
+        - [1.77368157, 0.602783165, 1.78759759, 0.715820279, 1.85253897, 0.686523426]
+        - [1.78417966, -0.049804683, 1.78930654, -0.0810546838, 1.86523436, -0.0810546827]
+        - [1.784912, -0.0119628903, 1.78417966, -0.049804683, 1.87158195, -0.0498046844]
+        - [1.78759759, 0.715820279, 1.78930664, 0.783203087, 1.85571281, 0.7856445]
+        - [1.78930654, -0.0810546838, 1.7980957, -0.149902336, 1.87426748, -0.149902342]
+        - [1.80590812, -0.207031229, 1.7980957, -0.149902336, 1.87426748, -0.149902342]
+        - [2.81225584, 1.93530271, 2.81445302, 1.80786129, 2.8962401, 1.79785139]
+      right:
+        - [0.771728462, 1.88696286, 0.768554652, 2, 0.803466791, 1.89990232]
+        - [0.78906248, 1.75854478, 0.771728462, 1.88696286, 0.856689424, 1.77880841]
+        - [0.806152258, 1.65893544, 0.79003906, 1.75854478, 0.914550771, 1.68579097]
+        - [0.809570296, 1.54663078, 0.806152258, 1.65893544, 0.890380855, 1.56713855]
+        - [1.78417968, -0.0498046837, 1.78491206, -0.0119628906, 1.87158193, -0.0498046826]
+        - [1.78759755, 0.715820248, 1.77368151, 0.602783199, 1.85253901, 0.686523431]
+        - [1.78930652, -0.0810546844, 1.78417968, -0.0498046837, 1.86523423, -0.0810546878]
+        - [1.78930662, 0.783203098, 1.78759755, 0.715820248, 1.8557128, 0.78564453]
+        - [1.7980956, -0.14990234, 1.78930652, -0.0810546844, 1.87426749, -0.149902336]
+        - [1.7980956, -0.14990234, 1.80590809, -0.207031246, 1.87426749, -0.149902336]
+        - [2.81445309, 1.8078613, 2.81225577, 1.9353026, 2.89624007, 1.79785155]
     fingers: rigid
     rest_fix:
       metres_per_unit: 21.56

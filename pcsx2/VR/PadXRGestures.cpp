@@ -89,11 +89,7 @@ namespace VR::PadXRGestures
 
 	uint32_t TitleCount(const TitlePress& tp)
 	{
-#ifdef VR_GESTURES_PLANTED_DEFAULT_COUNT
-		return tp.transactions ? tp.transactions : 1;
-#else
 		return tp.transactions;
-#endif
 	}
 
 	bool AddPress(PressPlan* plan, const TitlePress& tp, float start_ms, float hold_ms, Refusal* why)
@@ -202,14 +198,8 @@ namespace VR::PadXRGestures
 	{
 		if (have && pos.x == last.x && pos.y == last.y && pos.z == last.z)
 		{
-#ifndef VR_GESTURES_PLANTED_NO_REPEAT_SKIP
 			if (now_ms - last_ms <= max_gap_ms)
 				return kRepeat;
-#else
-			const double dt0 = now_ms - last_ms;
-			last_ms = now_ms;
-			return (dt0 > 0.0 && dt0 <= max_gap_ms) ? 0.0f : kGap;
-#endif
 		}
 		const double dt = now_ms - last_ms;
 		const bool usable = have && dt > 0.0 && dt <= max_gap_ms;
@@ -287,11 +277,7 @@ namespace VR::PadXRGestures
 			if (hs.zone < 0)
 				continue;
 			bool fire = edge && hs.open_seen;
-#ifdef VR_GESTURES_PLANTED_REACH_CLOSED_ENTRY
-			fire = fire || (entered && hs.grip.closed);
-#else
 			(void)entered;
-#endif
 			if (fire)
 			{
 				hs.open_seen = false;
@@ -364,11 +350,7 @@ namespace VR::PadXRGestures
 				if (!objects[i].valid)
 					continue;
 				const float d = GameDistanceM(world, objects[i].position, camera);
-#ifdef VR_GESTURES_PLANTED_CONTACT_NO_DISTANCE
-				const bool touching = true;
-#else
 				const bool touching = d < params.radiusM;
-#endif
 				if (touching && (nearest < 0 || d < best))
 				{
 					nearest = static_cast<int>(i);
@@ -449,11 +431,7 @@ namespace VR::PadXRGestures
 				if (!m_stroke_fired && speed >= params.speedOn)
 				{
 					const float disp = Length(tip - m_start);
-#ifdef VR_GESTURES_PLANTED_SWING_NO_STRAIGHT
-					const bool straight = true;
-#else
 					const bool straight = m_path > 0.0f && disp / m_path >= params.straightness;
-#endif
 					if (disp >= params.travelM && straight)
 					{
 						m_stroke_fired = true;
@@ -498,9 +476,6 @@ namespace VR::PadXRGestures
 	{
 		Result r;
 		bool gate_ok = grabbed.parsed;
-#ifdef VR_GESTURES_PLANTED_SHAKE_BAD_GATE_ARMS
-		gate_ok = true;
-#endif
 		if (!gate_ok)
 		{
 			r.refusal = Refusal::GateUnparsed;
@@ -564,9 +539,6 @@ namespace VR::PadXRGestures
 		m_active = now_ms <= m_active_until;
 
 		bool gate_open = grabbed.open;
-#ifdef VR_GESTURES_PLANTED_SHAKE_NO_GATE
-		gate_open = true;
-#endif
 		if (!gate_open || !m_active)
 		{
 			r.cancel = m_running && !gate_open;
@@ -639,11 +611,7 @@ namespace VR::PadXRGestures
 				{
 					if (hs.lost_since < 0.0)
 						hs.lost_since = now_ms;
-#ifdef VR_GESTURES_PLANTED_CARRY_NO_GRACE
-					const bool lapsed = true;
-#else
 					const bool lapsed = now_ms - hs.lost_since > params.trackingGraceMs;
-#endif
 					if (lapsed)
 					{
 						hs.carrying = false;
@@ -661,9 +629,9 @@ namespace VR::PadXRGestures
 				{
 					hs.carrying = false;
 					hs.open_seen = false;
-					const bool near = other.grip_pose.valid &&
-									  Length(PosOf(hand.grip_pose) - PosOf(other.grip_pose)) <= params.toRadiusM;
-					if (near)
+					const bool hands_near = other.grip_pose.valid &&
+									        Length(PosOf(hand.grip_pose) - PosOf(other.grip_pose)) <= params.toRadiusM;
+					if (hands_near)
 					{
 						if (!ready.parsed)
 							r.refusal = Refusal::GateUnparsed;
@@ -748,10 +716,6 @@ namespace VR::PadXRGestures
 			}
 			float peak = -1.0f;
 			double peak_ms = now_ms;
-#ifdef VR_GESTURES_PLANTED_THROW_NO_BACKDATE
-			if (hs.hist_count > 0)
-				peak = hs.hist[(hs.hist_head + hs.hist.size() - 1) % hs.hist.size()].speed;
-#else
 			for (size_t i = 0; i < hs.hist_count; i++)
 			{
 				const Sample& smp = hs.hist[i];
@@ -761,7 +725,6 @@ namespace VR::PadXRGestures
 					peak_ms = smp.ms;
 				}
 			}
-#endif
 			if (peak < 0.0f)
 				continue;
 			const float latency = params.source == PoseSource::Hands ? params.backDateHandsMs : params.backDateControllersMs;
@@ -797,11 +760,7 @@ namespace VR::PadXRGestures
 		Gate handoff_play)
 	{
 		Result r;
-#ifdef VR_GESTURES_PLANTED_MESH_WIDE
-		const float radius = 1.0f;
-#else
 		const float radius = params.targetRadiusM;
-#endif
 		for (int h = 0; h < 2; h++)
 		{
 			HandState& hs = m_hand[h];

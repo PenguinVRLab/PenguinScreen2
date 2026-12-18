@@ -50,9 +50,6 @@ namespace VR::GuestPatch
 
 	void Ledger::OnStateLoaded()
 	{
-#ifdef VR_GUESTPATCH_PLANTED_KEEP_ON_LOAD
-		return;
-#endif
 		for (Word& w : m_words)
 			w.ours = false;
 		m_silence_in = false;
@@ -137,9 +134,6 @@ namespace VR::GuestPatch
 
 	void Ledger::RetryRefusedSites(MemoryInterface& mem, u64 vsync)
 	{
-#ifdef VR_GUESTPATCH_PLANTED_NO_RETRY
-		return;
-#endif
 		const bool give_up = vsync >= m_refused_at + kSiteRetryVsyncs;
 		for (Word& w : m_words)
 		{
@@ -184,25 +178,11 @@ namespace VR::GuestPatch
 	void Ledger::TakeSilenceOut(MemoryInterface& mem, u64 vsync, bool repair)
 	{
 		size_t sites = 0, bodies = 0;
-#ifdef VR_GUESTPATCH_PLANTED_SAME_VSYNC
-		for (Word& w : m_words)
-		{
-			if (w.ours || repair)
-				mem.Write32(w.address, w.off);
-			w.ours = false;
-		}
-		m_silence_in = false;
-		return;
-#endif
 		for (Word& w : m_words)
 		{
 			if (!w.site || !(w.ours || repair) || w.on == w.off)
 				continue;
-#ifdef VR_GUESTPATCH_PLANTED_BLIND_RESTORE
-			if (true)
-#else
 			if (mem.Read32(w.address) == w.on)
-#endif
 			{
 				mem.Write32(w.address, w.off);
 				sites++;
@@ -235,11 +215,7 @@ namespace VR::GuestPatch
 	{
 		for (const Word& w : m_drain)
 		{
-#ifdef VR_GUESTPATCH_PLANTED_BLIND_RESTORE
-			if (true)
-#else
 			if (mem.Read32(w.address) == w.on)
-#endif
 				mem.Write32(w.address, w.off);
 		}
 		m_drain.clear();
@@ -259,10 +235,6 @@ namespace VR::GuestPatch
 			return;
 		}
 		const u32 at_site = mem.Read32(h.site);
-#ifdef VR_GUESTPATCH_PLANTED_ANY_JAL
-		if ((at_site >> 26) == 0x03u)
-			m_hooks[i].original = at_site;
-#endif
 		if (at_site != h.original && at_site != h.trampoline)
 		{
 			m_hook_state[i] = HookState::Refused;
@@ -276,11 +248,7 @@ namespace VR::GuestPatch
 		{
 			const u32 a = h.cave + k * 4u;
 			const u32 now = mem.Read32(a);
-#ifdef VR_GUESTPATCH_PLANTED_NO_CLOBBER
-			if (false)
-#else
 			if (now != 0 && now != h.body[k])
-#endif
 			{
 				if (at_site == h.trampoline)
 					mem.Write32(h.site, h.original);
@@ -350,11 +318,7 @@ namespace VR::GuestPatch
 		for (u32 k = 0; k < h.body.size(); k++)
 		{
 			const u32 now = mem.Read32(h.cave + k * 4u);
-#ifdef VR_GUESTPATCH_PLANTED_NO_CLOBBER
-			if (false)
-#else
 			if (now != h.body[k])
-#endif
 			{
 				DropHook(mem, i, fmt::format("its cave word at 0x{:08X} now holds 0x{:08X}", h.cave + k * 4u, now));
 				return;
@@ -368,11 +332,7 @@ namespace VR::GuestPatch
 		for (size_t i = 0; i < m_hooks.size(); i++)
 		{
 			const Hook& h = m_hooks[i];
-#ifdef VR_GUESTPATCH_PLANTED_BLIND_RESTORE
-			if (m_hook_state[i] == HookState::Live || repair)
-#else
 			if ((m_hook_state[i] == HookState::Live || repair) && mem.Read32(h.site) == h.trampoline)
-#endif
 			{
 				mem.Write32(h.site, h.original);
 				restored++;
@@ -391,11 +351,7 @@ namespace VR::GuestPatch
 			return false;
 		const u32 scratch = m_hooks[i].scratch;
 		const u32 now = mem.Read32(scratch);
-#ifdef VR_GUESTPATCH_PLANTED_NO_CLOBBER
-		if (false)
-#else
 		if (now != m_scratch_last[i])
-#endif
 		{
 			DropHook(mem, i, fmt::format("its scratch word at 0x{:08X} holds 0x{:08X}, not the 0x{:08X} written last", scratch,
 								 now, m_scratch_last[i]));
@@ -417,11 +373,6 @@ namespace VR::GuestPatch
 
 		if (m_silence_in && !SameWords(silence))
 		{
-#ifdef VR_GUESTPATCH_PLANTED_NEW_LIST
-			SetWords(silence);
-			for (Word& w : m_words)
-				w.ours = true;
-#endif
 			TakeSilenceOut(mem, vsync, false);
 		}
 		if (!m_silence_in)

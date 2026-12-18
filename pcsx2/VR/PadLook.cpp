@@ -10,6 +10,8 @@
 #include "VMManager.h"
 #include "VR/CameraDriver.h"
 #include "VR/ExecHook.h"
+#include "VR/SeatRecenter.h"
+#include "VR/SeatSession.h"
 #include "VR/XRCompositor.h"
 #include "VR/XRSession.h"
 
@@ -65,19 +67,5 @@ namespace VR::PadLook
 		if (offset == 0)
 			return real;
 		return static_cast<u8>(std::clamp(static_cast<int>(real) + offset, 0, 255));
-	}
-
-	void UpdateRecenterChord(bool l1, bool r1, bool l3, bool r3)
-	{
-		static bool s_chord_was_held = false;
-		const bool held = l1 && r1 && l3 && r3;
-		if (held && !s_chord_was_held && XRSession::IsSessionRunning())
-		{
-			CameraDriver::RequestRecenter();
-			XRCompositor::RequestScreenReanchor();
-			Host::AddKeyedOSDMessage("VRRecenter", "VR recentered (head + screen).", 2.0f);
-			Console.WriteLn("(VR) Recenter chord (L1+R1+L3+R3) fired: head camera + screen re-anchor.");
-		}
-		s_chord_was_held = held;
 	}
 }

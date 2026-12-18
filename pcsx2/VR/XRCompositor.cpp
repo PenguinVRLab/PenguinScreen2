@@ -3,13 +3,20 @@
 
 #include "VR/XRCompositor.h"
 #include "VR/WorldProjection.h"
+#include "VR/OneCopyVisit.h"
 #include "VR/SplitState.h"
+#include "VR/SplitTransition.h"
+#include "VR/SnapTurnFade.h"
 #include "VR/ControlQuads.h"
 #include "VR/NearField.h"
+#include "VR/ControlGltf.h"
 #include "VR/VrUiPanel.h"
 #include "VR/SpatialControls.h"
 #include "VR/VRManager.h"
 #include "VR/SeatCast.h"
+#include "VR/SeatCastSource.h"
+#include "VR/SeatRecenter.h"
+#include "VR/SeatScreen.h"
 #include "GS/Renderers/Common/GSDevice.h"
 #include "VR/SeatSession.h"
 #include "VR/HeadPose.h"
@@ -22,8 +29,11 @@
 #include "VR/XRSession.h"
 #include "VR/XRSwapchainFormat.h"
 #include "VR/ScreenProjector.h"
+#include "VR/SplitTier.h"
 #include "VR/SwapchainWait.h"
 #include "VR/XRFrameHealth.h"
+#include "VR/XRFrameStats.h"
+#include "VR/PredictGuard.h"
 #include "VR/UiPanel.h"
 #include "VMManager.h"
 #include "Host.h"
@@ -31,6 +41,7 @@
 #include "ImGui/ImGuiManager.h"
 #include "Config.h"
 #include "VR/PadXRActions.h"
+#include "VR/PadXR.h"
 
 #ifdef ENABLE_VULKAN
 #include "GS/GS.h"
@@ -80,18 +91,27 @@ namespace VR::XRCompositor
 	{
 		std::atomic<float> s_presented_hfov_deg{std::numeric_limits<float>::quiet_NaN()};
 
+		std::atomic<s32> s_profile_shape{static_cast<s32>(0xFF)};
+		std::atomic<s32> s_projection_shape{0};
+		std::atomic<s32> s_shape_hold{ScreenCurve::kShapeHoldMsDefault};
+
 		struct ScreenParams
 		{
 			float distance = 2.0f;
 			float height = 1.4f;
 			float arc_deg = 0.0f;
+			float flat_distance = 2.0f;
 			float voffset = 0.0f;
+			std::string profile_scene_label;
 			bool follow_head = false;
 			ScreenCurve::Fallback curve_fallback = ScreenCurve::Fallback::Flat;
 			ScreenCurve::Force force_fallback = ScreenCurve::Force::None;
+			std::optional<ScreenCurve::Shape> game_shape;
+			ScreenCurve::Shape global_shape = ScreenCurve::Shape::Flat;
 			float projector_supersample = 1.5f;
 			bool projector_depth = false;
 			float fit_fill = DisplayFit::kDefaultFill;
+			bool glasses_world_fit = true;
 			bool follow_patch_aspect = false;
 			s64 lag_ns = 0;
 			u8 lag_axes = 0;
@@ -100,6 +120,7 @@ namespace VR::XRCompositor
 		ScreenParams s_screen_params;
 
 		std::atomic<bool> s_reanchor_requested{false};
+		std::atomic<int> s_reanchor_asker{0};
 		std::atomic<bool> s_ui_recentre_requested{false};
 		static_assert(kUiPanelWidth == UiPanel::kTextureWidth && kUiPanelHeight == UiPanel::kTextureHeight,
 			"the panel target the present draws is the panel texture");
@@ -139,7 +160,7 @@ namespace VR::XRCompositor
 			{
 				XrSwapchain swapchain = XR_NULL_HANDLE;
 				std::vector<XrSwapchainImageVulkan2KHR> images;
-				bool ever_released = false;
+				VR::WorldProjection::ChainImage image;
 				bool wait_pending = false;
 				uint32_t pending_index = 0;
 				bool waited = false;
@@ -224,11 +245,30 @@ namespace VR::XRCompositor
 			bool nf_fence_submitted = false;
 			bool nf_failed = false;
 			int nf_logged = -1;
+			std::chrono::steady_clock::time_point nf_nohand_since{}, nf_nohand_logged{};
 			u32 nf_layers_logged = 0;
 			u32 nf_frames = 0;
 			double nf_ms_sum = 0.0, nf_ms_max = 0.0;
 			std::vector<u32> nf_pixels;
 			std::vector<float> nf_depth;
+			struct NearFieldControl
+			{
+				std::string path;
+				bool mirror = false;
+				bool bound = false;
+				SpatialControls::LeverParams lever{};
+				NearField::ControlModel model = NearField::ControlModel::None;
+				ControlGltf::ControlAsset asset;
+				ControlGltf::Posed posed;
+				std::array<NearField::Mesh, 2> meshes{};
+				size_t mesh_count = 0;
+				NearField::ControlPoseKey key{};
+				bool uploaded = false;
+			};
+			NearFieldControl nf_ctl[2];
+			u32 nf_ctl_generation = 0;
+			NearField::GpuLayout nf_layout{};
+			u32 nf_ctl_poses = 0;
 
 			struct UiChain
 			{
@@ -269,8 +309,11 @@ namespace VR::XRCompositor
 			float display_hfov_union_deg = 0.0f;
 			LagMatch::Follower lag_follower;
 			bool lag_logged_on = false;
-			u32 wp_declared = 0, wp_flat = 0;
 			VR::WorldProjection::HeadTally wp_head;
+			VR::WorldProjection::LayerHold wp_hold;
+			VR::OneCopyVisit::CopyCounts wpc;
+			VR::WorldProjection::PictureMemory wp_picture;
+			VR::OneCopyVisit::PrimeLineState wp_prime;
 			float wp_eye_offset[2][3] = {};
 			float wp_eye_cant_deg = 0.0f;
 			u32 wp_eye_frames = 0;
@@ -303,9 +346,22 @@ namespace VR::XRCompositor
 			XRSwapchainFormat::Rung swapchain_rung = XRSwapchainFormat::Rung::RawCopy;
 			bool swapchain_srgb = true;
 			ScreenProjector::Frame proj_frame;
+			bool snap_fade_on = false;
 
 			bool mode_logged = false;
 			ScreenCurve::Mode mode_last = ScreenCurve::Mode::Flat;
+			bool shape_logged = false;
+			bool shape_last_curved = false;
+			ScreenCurve::ShapeSmoother shape_smoother;
+			float blend_tall_min_deg = 1.0e9f;
+			float blend_tall_max_deg = -1.0e9f;
+			ScreenCurve::ShapeSource shape_last_source = ScreenCurve::ShapeSource::Setting;
+			bool sources_logged = false;
+			u64 sources_last_key = 0;
+			ScreenCurve::SettingLayer sources_last_layer = ScreenCurve::SettingLayer::Global;
+			ScreenCurve::SettingLayer shape_last_layer = ScreenCurve::SettingLayer::Global;
+			s32 shape_last_profile = static_cast<s32>(0xFF);
+			bool arc_clamp_logged = false;
 			bool facets_logged = false;
 			bool projector_failed = false;
 			u32 proj_frame_w = 0;
@@ -313,33 +369,90 @@ namespace VR::XRCompositor
 
 			GSTexture* cast_rt = nullptr;
 			std::unique_ptr<GSDownloadTexture> cast_dl;
+			std::thread::id present_thread{};
+
+			XRFrameStats::Stats frame_stats;
+			s64 frame_stats_xr_offset_ns = 0;
+			bool frame_stats_xr_valid = false;
+			int cast_logged_kind = -1;
+			int cast_logged_why = -1;
+			u32 cast_logged_w = 0;
+			u32 cast_logged_h = 0;
+			u32 cast_cost_frames = 0;
+			double cast_cost_sum_ms = 0.0;
+			double cast_cost_worst_ms = 0.0;
+			double cast_pub_sum_ms = 0.0;
+			double cast_pub_worst_ms = 0.0;
+			size_t cast_cost_bytes = 0;
+			bool cast_refused_logged = false;
+			u32 cast_seats_logged_pictures = 0;
+			u32 cast_seats_logged_w = 0;
+			u32 cast_seats_logged_h = 0;
+			bool cast_seat_nobox_logged = false;
+			std::chrono::steady_clock::time_point cast_cost_t0{};
+			bool cast_cost_open = false;
+			u32 cast_cost_visits = 0;
+			u64 cast_cost_paced0 = 0;
+			std::string cast_screen_line;
 		} s;
+
+		s64 FrameStatsNowNs()
+		{
+			return std::chrono::duration_cast<std::chrono::nanoseconds>(
+				std::chrono::steady_clock::now().time_since_epoch())
+				.count();
+		}
+		s64 FrameStatsXrNowNs(s64 steady_now_ns)
+		{
+			return s.frame_stats_xr_valid ? steady_now_ns + s.frame_stats_xr_offset_ns : 0;
+		}
+		void FrameStatsResetSession()
+		{
+			s.frame_stats.Reset(FrameStatsNowNs());
+			s.frame_stats_xr_offset_ns = 0;
+			s.frame_stats_xr_valid = false;
+			const s64 before = FrameStatsNowNs();
+			const XrTime rt = XRSession::HasRuntimeClock() ? XRSession::RuntimeClockNow() : 0;
+			const s64 after = FrameStatsNowNs();
+			if (rt != 0)
+			{
+				s.frame_stats_xr_offset_ns = static_cast<s64>(rt) - (before + (after - before) / 2);
+				s.frame_stats_xr_valid = true;
+			}
+#ifdef __linux__
+			else
+			{
+				s.frame_stats_xr_valid = true;
+			}
+#endif
+		}
 
 		const char* SwapchainFormatName(char* buf, size_t n)
 		{
 			return XRSwapchainFormat::FormatName(static_cast<int64_t>(s.swapchain_format), buf, n);
 		}
 
-		enum class CopyResult
+		using CopyResult = VR::OneCopyVisit::CopyResult;
+
+
+
+		struct CastTiming
 		{
-			Copied,
-			Skipped,
-			TimeoutZeroLayer
+			bool published = false;
+			double readback_ms = 0.0;
+			double publish_ms = 0.0;
 		};
-
-
-		void SeatCastReadback(GSTexture* src, const GSVector4i& crop, bool publish)
+		CastTiming SeatCastReadback(GSTexture* src, const SeatCastSource::Plan& plan, bool publish,
+			const SeatScreen::Screen& screen)
 		{
-			const s32 full_w = static_cast<s32>(src->GetWidth());
-			const s32 full_h = static_cast<s32>(src->GetHeight());
-			u32 out_w = static_cast<u32>(crop.width());
-			u32 out_h = static_cast<u32>(crop.height());
-			if (out_w > SeatCast::kMaxWidth)
-			{
-				const float scale = static_cast<float>(SeatCast::kMaxWidth) / out_w;
-				out_w = SeatCast::kMaxWidth;
-				out_h = static_cast<u32>(out_h * scale);
-			}
+			CastTiming t;
+			if (plan.kind == SeatCastSource::Kind::None || plan.eyes == 0 || plan.target_w == 0 || plan.target_h == 0)
+				return t;
+			const auto t0 = std::chrono::steady_clock::now();
+			const float full_w = static_cast<float>(src->GetWidth());
+			const float full_h = static_cast<float>(src->GetHeight());
+			const u32 out_w = plan.target_w;
+			const u32 out_h = plan.target_h;
 			if (!s.cast_rt || s.cast_rt->GetWidth() != static_cast<int>(out_w) ||
 				s.cast_rt->GetHeight() != static_cast<int>(out_h))
 			{
@@ -347,27 +460,284 @@ namespace VR::XRCompositor
 					g_gs_device->Recycle(s.cast_rt);
 				s.cast_rt = g_gs_device->CreateRenderTarget(out_w, out_h, GSTexture::Format::Color, false);
 			}
-			if (s.cast_rt)
+			if (!s.cast_rt)
+				return t;
+			SeatCastSource::Stretch stretches[4];
+			const u32 n_stretch = SeatCastSource::Stretches(plan, stretches);
+			for (u32 i = 0; i < n_stretch; i++)
 			{
-				const GSVector4 src_uv(
-					static_cast<float>(crop.x) / full_w, static_cast<float>(crop.y) / full_h,
-					static_cast<float>(crop.z) / full_w, static_cast<float>(crop.w) / full_h);
-				g_gs_device->StretchRect(src, src_uv, s.cast_rt,
-					GSVector4(0.0f, 0.0f, static_cast<float>(out_w), static_cast<float>(out_h)),
+				const SeatCastSource::Rect& sr = stretches[i].src;
+				const SeatCastSource::Rect& dr = stretches[i].dst;
+				(void)sr;
+				const float* f = stretches[i].f;
+				const GSVector4 src_uv(f[0] / full_w, f[1] / full_h, f[2] / full_w, f[3] / full_h);
+				g_gs_device->StretchRect(src->GetLayerProxyTexture(stretches[i].layer), src_uv, s.cast_rt,
+					GSVector4(static_cast<float>(dr.x0), static_cast<float>(dr.y0), static_cast<float>(dr.x1),
+						static_cast<float>(dr.y1)),
 					ShaderConvertSelector(ShaderConvert::COPY), Filter::Biln);
-				if (!s.cast_dl || s.cast_dl->GetWidth() < out_w || s.cast_dl->GetHeight() < out_h)
-					s.cast_dl = g_gs_device->CreateDownloadTexture(out_w, out_h, GSTexture::Format::Color);
-				const GSVector4i rc(0, 0, out_w, out_h);
-				if (s.cast_dl)
+			}
+			if (!s.cast_dl || s.cast_dl->GetWidth() < out_w || s.cast_dl->GetHeight() < out_h)
+				s.cast_dl = g_gs_device->CreateDownloadTexture(out_w, out_h, GSTexture::Format::Color);
+			if (!s.cast_dl)
+				return t;
+			const GSVector4i rc(0, 0, out_w, out_h);
+			s.cast_dl->CopyFromTexture(rc, s.cast_rt, rc, 0);
+			s.cast_dl->Flush();
+			if (!publish || !s.cast_dl->Map(rc))
+				return t;
+			const auto t1 = std::chrono::steady_clock::now();
+			const SeatCast::Layout layout = (plan.eyes == 2) ? SeatCast::Layout::SideBySide : SeatCast::Layout::Mono;
+			const u32 pitch = s.cast_dl->GetMapPitch();
+			const bool published =
+				SeatCast::Publish(s.cast_dl->GetMapPointer(), out_w, out_h, pitch, layout, plan.display_aspect, screen);
+			const auto t2 = std::chrono::steady_clock::now();
+			t.readback_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+			t.publish_ms = std::chrono::duration<double, std::milli>(t2 - t1).count();
+			t.published = published;
+			if (published)
+			{
+				s.cast_cost_bytes = static_cast<size_t>(pitch) * out_h;
+			}
+			else if (!s.cast_refused_logged)
+			{
+				s.cast_refused_logged = true;
+				Console.Warning("(VR) SeatCast: a %ux%u frame (%zu bytes) was not published: over the seat's %zu-byte buffer.",
+					out_w, out_h, static_cast<size_t>(pitch) * out_h, SeatCast::kMaxFrameBytes);
+			}
+			s.cast_dl->Unmap();
+			return t;
+		}
+
+		u32 CastSeatMask()
+		{
+			u32 mask = 1u << 2;
+			return mask;
+		}
+
+		bool PublishSeatRows(int seat, const u8* rows, u32 w, u32 h, u32 pitch, SeatCast::Layout layout, float aspect,
+			const SeatScreen::Screen& screen)
+		{
+			if (seat == 2)
+				return SeatCast::Publish(rows, w, h, pitch, layout, aspect, screen);
+			if (!s.cast_seat_nobox_logged)
+			{
+				s.cast_seat_nobox_logged = true;
+				Console.WriteLn("(VR) SeatCast: seat %d's picture was read back but not published: no box for seat %d in "
+								"this build (said once).", seat, seat);
+			}
+			return false;
+		}
+
+		CastTiming SeatCastReadbackSeats(GSTexture* src, const SeatCastSource::SeatsPlan& plan,
+			const SeatScreen::Screen& screen)
+		{
+			CastTiming t;
+			if (plan.pictures == 0 || plan.target_w == 0 || plan.target_h == 0 || plan.n_stretch == 0)
+				return t;
+			const auto t0 = std::chrono::steady_clock::now();
+			const float full_w = static_cast<float>(src->GetWidth());
+			const float full_h = static_cast<float>(src->GetHeight());
+			const u32 out_w = plan.target_w;
+			const u32 out_h = plan.target_h;
+			if (!s.cast_rt || s.cast_rt->GetWidth() != static_cast<int>(out_w) ||
+				s.cast_rt->GetHeight() != static_cast<int>(out_h))
+			{
+				if (s.cast_rt)
+					g_gs_device->Recycle(s.cast_rt);
+				s.cast_rt = g_gs_device->CreateRenderTarget(out_w, out_h, GSTexture::Format::Color, false);
+			}
+			if (!s.cast_rt)
+				return t;
+			for (u32 i = 0; i < plan.n_stretch; i++)
+			{
+				const float* f = plan.stretch[i].f;
+				const SeatCastSource::Rect& dr = plan.stretch[i].dst;
+				const GSVector4 src_uv(f[0] / full_w, f[1] / full_h, f[2] / full_w, f[3] / full_h);
+				g_gs_device->StretchRect(src->GetLayerProxyTexture(plan.stretch[i].layer), src_uv, s.cast_rt,
+					GSVector4(static_cast<float>(dr.x0), static_cast<float>(dr.y0), static_cast<float>(dr.x1),
+						static_cast<float>(dr.y1)),
+					ShaderConvertSelector(ShaderConvert::COPY), Filter::Biln);
+			}
+			if (!s.cast_dl || s.cast_dl->GetWidth() < out_w || s.cast_dl->GetHeight() < out_h)
+				s.cast_dl = g_gs_device->CreateDownloadTexture(out_w, out_h, GSTexture::Format::Color);
+			if (!s.cast_dl)
+				return t;
+			const GSVector4i rc(0, 0, out_w, out_h);
+			s.cast_dl->CopyFromTexture(rc, s.cast_rt, rc, 0);
+			s.cast_dl->Flush();
+			if (!s.cast_dl->Map(rc))
+				return t;
+			const auto t1 = std::chrono::steady_clock::now();
+			const u32 pitch = s.cast_dl->GetMapPitch();
+			const u8* base = static_cast<const u8*>(s.cast_dl->GetMapPointer());
+			bool any = false;
+			for (int seat = 0; seat <= 4; seat++)
+			{
+				const SeatCastSource::SeatPart& part = plan.part[seat];
+				if (part.kind == SeatCastSource::Kind::None || seat == 1)
+					continue;
+				const SeatCastSource::Rect& r = part.in_target;
+				const SeatCast::Layout layout = (part.eyes == 2) ? SeatCast::Layout::SideBySide : SeatCast::Layout::Mono;
+				const u8* rows = base + static_cast<size_t>(r.y0) * pitch;
+				if (seat == 0)
+					any |= PublishSeatRows(2, rows, r.Width(), r.Height(), pitch, layout, part.display_aspect, screen);
+				else
+					any |= PublishSeatRows(seat, rows, r.Width(), r.Height(), pitch, layout, part.display_aspect, screen);
+			}
+			const auto t2 = std::chrono::steady_clock::now();
+			t.readback_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+			t.publish_ms = std::chrono::duration<double, std::milli>(t2 - t1).count();
+			t.published = any;
+			if (any)
+				s.cast_cost_bytes = static_cast<size_t>(pitch) * out_h;
+			s.cast_dl->Unmap();
+			return t;
+		}
+
+		constexpr u32 kCastCostWindow = 300;
+		constexpr double kCastCostWindowSec = 10.0;
+		void SeatCastFromFrame(GSTexture* current, bool layered, const SplitState::Snapshot& split, bool has_picture,
+			float screen_aspect, SeatScreen::Screen screen, u32 view_w, u32 view_h)
+		{
+			SeatCastSource::Inputs in;
+			in.cast_armed = true;
+			in.game_running = VMManager::HasValidVM();
+			in.has_frame = (current != nullptr) && has_picture;
+			in.frame_w = current ? static_cast<u32>(current->GetWidth()) : 0u;
+			in.frame_h = current ? static_cast<u32>(current->GetHeight()) : 0u;
+			in.layered = layered;
+			in.split_active = split.split_active;
+			in.split_stereo_on = split.stereo_on;
+			in.local_view = split.local_view;
+			in.views = split.views;
+			for (int v = 0; v < 4; v++)
+			{
+				in.rect_x[v] = split.rect_x[v];
+				in.rect_y[v] = split.rect_y[v];
+				in.rect_w[v] = split.rect_w[v];
+				in.rect_h[v] = split.rect_h[v];
+			}
+			in.screen_aspect = screen_aspect;
+			in.max_target_w = SeatSession::MaxImageWidth();
+			in.view_w = view_w;
+			in.view_h = view_h;
+			{
+				const PadXR::SeatPortMap seat_map = PadXR::CurrentSeatMap();
+				in.has_seat_players = true;
+				in.cast_seat = static_cast<u8>(std::clamp(SeatCastTarget(), 2, 4));
+				for (int seat = 1; seat <= 4; seat++)
+					in.player_of_seat[seat] = static_cast<s8>(PadXR::PlayerOfSeat(seat_map, static_cast<u32>(seat - 1)));
+			}
+			const SeatCastSource::Plan plan = SeatCastSource::Decide(in);
+
+			const int kind = static_cast<int>(plan.kind);
+			const int why = static_cast<int>(plan.why);
+			if (kind != s.cast_logged_kind || why != s.cast_logged_why || plan.target_w != s.cast_logged_w ||
+				plan.target_h != s.cast_logged_h)
+			{
+				s.cast_logged_kind = kind;
+				s.cast_logged_why = why;
+				s.cast_logged_w = plan.target_w;
+				s.cast_logged_h = plan.target_h;
+				const char* seat_note = plan.seat_capped ? " (narrowed to the seat runtime's widest image)" : "";
+				switch (plan.kind)
 				{
-					s.cast_dl->CopyFromTexture(rc, s.cast_rt, rc, 0);
-					s.cast_dl->Flush();
-					if (publish && s.cast_dl->Map(rc))
+					case SeatCastSource::Kind::WholeStereo:
+						Console.WriteLn("(VR) SeatCast: source whole stereo %ux%u per eye, target %ux%u side by side (left "
+										"eye = layer 0 in the left half, right eye = layer 1 in the right half), display "
+										"aspect %.3f per eye%s.",
+							plan.eye_w, plan.eye_h, plan.target_w, plan.target_h, plan.display_aspect, seat_note);
+						break;
+					case SeatCastSource::Kind::WholeMono:
+						Console.WriteLn("(VR) SeatCast: source whole mono %ux%u, target %ux%u, layer 0, display aspect %.3f%s.",
+							plan.eye_w, plan.eye_h, plan.target_w, plan.target_h, plan.display_aspect, seat_note);
+						break;
+					case SeatCastSource::Kind::Crop:
+						if (plan.eyes == 2)
+							Console.WriteLn("(VR) SeatCast: source crop stereo %ux%u per eye, target %ux%u side by side, "
+											"viewport %u (left eye = layer 0 left, right eye = layer 1 right), display "
+											"aspect %.3f per eye%s.",
+								plan.eye_w, plan.eye_h, plan.target_w, plan.target_h, static_cast<unsigned>(plan.viewport),
+								plan.display_aspect, seat_note);
+						else
+							Console.WriteLn("(VR) SeatCast: source crop mono %ux%u, target %ux%u, viewport %u, layer 0 (left "
+											"eye), display aspect %.3f%s.",
+								plan.eye_w, plan.eye_h, plan.target_w, plan.target_h, static_cast<unsigned>(plan.viewport),
+								plan.display_aspect, seat_note);
+						break;
+					case SeatCastSource::Kind::None:
+					default:
+						Console.WriteLn("(VR) SeatCast: source none 0x0 (%s).", SeatCastSource::WhyName(plan.why));
+						break;
+				}
+			}
+			const auto now = std::chrono::steady_clock::now();
+			if (!s.cast_cost_open)
+			{
+				s.cast_cost_open = true;
+				s.cast_cost_t0 = now;
+				s.cast_cost_visits = 0;
+				s.cast_cost_paced0 = s.paced_frames_consumed.load(std::memory_order_relaxed);
+			}
+			s.cast_cost_visits++;
+			in.seat_mask = CastSeatMask();
+			if (in.seat_mask != (1u << 2))
+			{
+				in.budget_bytes = SeatCastSource::DefaultBudgetBytes();
+				const SeatCastSource::SeatsPlan seats = SeatCastSource::DecideSeats(in);
+				if (seats.pictures != s.cast_seats_logged_pictures || seats.target_w != s.cast_seats_logged_w ||
+					seats.target_h != s.cast_seats_logged_h)
+				{
+					s.cast_seats_logged_pictures = seats.pictures;
+					s.cast_seats_logged_w = seats.target_w;
+					s.cast_seats_logged_h = seats.target_h;
+					Console.WriteLn("%s", SeatCastSource::SeatsPlanLine(seats, in.seat_mask, in.views).c_str());
+				}
+				if (seats.pictures != 0)
+				{
+					const CastTiming t = SeatCastReadbackSeats(current, seats, screen);
+					if (t.published)
 					{
-						SeatCast::Publish(s.cast_dl->GetMapPointer(), out_w, out_h, s.cast_dl->GetMapPitch());
-						s.cast_dl->Unmap();
+						s.cast_cost_frames++;
+						s.cast_cost_sum_ms += t.readback_ms;
+						s.cast_cost_worst_ms = std::max(s.cast_cost_worst_ms, t.readback_ms);
+						s.cast_pub_sum_ms += t.publish_ms;
+						s.cast_pub_worst_ms = std::max(s.cast_pub_worst_ms, t.publish_ms);
 					}
 				}
+			}
+			else if (plan.kind != SeatCastSource::Kind::None)
+			{
+				const CastTiming t = SeatCastReadback(current, plan, true, screen);
+				if (t.published)
+				{
+					s.cast_cost_frames++;
+					s.cast_cost_sum_ms += t.readback_ms;
+					s.cast_cost_worst_ms = std::max(s.cast_cost_worst_ms, t.readback_ms);
+					s.cast_pub_sum_ms += t.publish_ms;
+					s.cast_pub_worst_ms = std::max(s.cast_pub_worst_ms, t.publish_ms);
+				}
+			}
+			const double secs = std::chrono::duration<double>(now - s.cast_cost_t0).count();
+			if (s.cast_cost_frames >= kCastCostWindow ||
+				(secs >= kCastCostWindowSec && (s.cast_cost_frames > 0 || plan.kind != SeatCastSource::Kind::None)))
+			{
+				const u64 paced = s.paced_frames_consumed.load(std::memory_order_relaxed) - s.cast_cost_paced0;
+				const double n = (s.cast_cost_frames > 0) ? static_cast<double>(s.cast_cost_frames) : 1.0;
+				const double span = (secs > 0.0) ? secs : 1.0;
+				Console.WriteLn("(VR) SeatCast: cost over %u published frames in %.1f s (%.1f published per second; "
+								"compositor visits %.1f per second, %.1f per second reaching the cast): readback mean %.2f ms, "
+								"worst %.2f ms; publish mean %.2f ms, worst %.2f ms; %zu bytes a frame (%s, %u eye%s, %ux%u).",
+					s.cast_cost_frames, secs, s.cast_cost_frames / span, static_cast<double>(paced) / span,
+					s.cast_cost_visits / span, s.cast_cost_sum_ms / n, s.cast_cost_worst_ms, s.cast_pub_sum_ms / n,
+					s.cast_pub_worst_ms, s.cast_cost_bytes, SeatCastSource::KindName(plan.kind), plan.eyes,
+					plan.eyes == 1 ? "" : "s", plan.target_w, plan.target_h);
+				s.cast_cost_frames = 0;
+				s.cast_cost_sum_ms = 0.0;
+				s.cast_cost_worst_ms = 0.0;
+				s.cast_pub_sum_ms = 0.0;
+				s.cast_pub_worst_ms = 0.0;
+				s.cast_cost_open = false;
 			}
 		}
 
@@ -400,6 +770,7 @@ namespace VR::XRCompositor
 		}
 
 
+
 		void WaitAllFences()
 		{
 			const Internal::VulkanHandles& h = Internal::GetVulkanHandles();
@@ -416,33 +787,87 @@ namespace VR::XRCompositor
 			}
 		}
 
-		void DestroyChains()
+		VR::OneCopyVisit::State OneCopyState()
 		{
-			WaitAllFences();
-			for (auto& chain : s.chains)
+			VR::OneCopyVisit::State st;
+			st.image[0] = &s.chains[0].image;
+			st.image[1] = &s.chains[1].image;
+			st.hold = &s.wp_hold;
+			st.picture = &s.wp_picture;
+			return st;
+		}
+
+		struct ChainOps : VR::OneCopyVisit::ChainBackend
+		{
+			void BeforeDestroy() override
 			{
+				WaitAllFences();
+			}
+			void DestroySwapchain(u32 i) override
+			{
+				auto& chain = s.chains[i];
 				if (chain.swapchain != XR_NULL_HANDLE)
 				{
 					xrDestroySwapchain(chain.swapchain);
 					chain.swapchain = XR_NULL_HANDLE;
 				}
 				chain.images.clear();
-				chain.ever_released = false;
 				chain.wait_pending = false;
 				chain.waited = false;
 				chain.wait_failures = {};
 			}
-			s.swapchain_width = 0;
-			s.swapchain_height = 0;
-			s.source_width = 0;
-			s.source_height = 0;
+			void ForgetSwapchain(u32 i, bool destroy) override
+			{
+				auto& chain = s.chains[i];
+				if (chain.swapchain != XR_NULL_HANDLE)
+				{
+					if (destroy)
+						xrDestroySwapchain(chain.swapchain);
+					chain.swapchain = XR_NULL_HANDLE;
+				}
+				chain.images.clear();
+			}
+			void ForgetAcquires(u32 i) override
+			{
+				auto& chain = s.chains[i];
+				chain.wait_pending = false;
+				chain.waited = false;
+				chain.wait_failures = {};
+			}
+			void AfterDestroy() override
+			{
+				VR::OneCopyVisit::Run::ResetPrimeLine(s.wp_prime);
+				s.swapchain_width = 0;
+				s.swapchain_height = 0;
+				s.source_width = 0;
+				s.source_height = 0;
+			}
+		};
+
+		void DestroyChains()
+		{
+			ChainOps ops;
+			VR::OneCopyVisit::State st = OneCopyState();
+			VR::OneCopyVisit::Run::DestroyChains(ops, st);
+		}
+
+		void GameEndChains()
+		{
+			ChainOps ops;
+			VR::OneCopyVisit::State st = OneCopyState();
+			VR::OneCopyVisit::Run::GameEndChains(ops, st);
+		}
+
+		void DropClampTarget()
+		{
+			delete s.clamp_rt;
+			s.clamp_rt = nullptr;
 		}
 
 		void DestroySwapchains()
 		{
 			DestroyChains();
-			delete s.clamp_rt;
-			s.clamp_rt = nullptr;
+			DropClampTarget();
 		}
 
 		void ClampToRuntimeMaxima(u32 w, u32 h, u32& out_w, u32& out_h)
@@ -730,12 +1155,7 @@ namespace VR::XRCompositor
 			return res;
 		}
 
-		enum class EyeWait
-		{
-			Ready,
-			NotReady,
-			Skipped,
-		};
+		using EyeWait = VR::OneCopyVisit::EyeWait;
 
 		EyeWait AcquireAndWait(decltype(s.chains[0])& chain, SwapchainWait::Budget& budget)
 		{
@@ -797,39 +1217,67 @@ namespace VR::XRCompositor
 			}
 		}
 
-		CopyResult CopyAndRelease(GSTextureVK* src, u32 src_layer, decltype(s.chains[0])& chain)
+		bool SubmitChainCopy(GSTextureVK* src, u32 src_layer, decltype(s.chains[0])& chain)
 		{
 			chain.waited = false;
-			const bool submitted = RecordAndSubmitCopy(src, src_layer, chain.images[chain.pending_index].image);
-
-			XrSwapchainImageReleaseInfo ri = {XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
-			const XrResult res = xrReleaseSwapchainImage(chain.swapchain, &ri);
-			if (XR_FAILED(res))
-			{
-				if (!s.warned_release)
-				{
-					s.warned_release = true;
-					Console.Error("(VR) xrReleaseSwapchainImage failed (%d).", static_cast<int>(res));
-				}
-				return CopyResult::Skipped;
-			}
-
-			return submitted ? CopyResult::Copied : CopyResult::Skipped;
+			return RecordAndSubmitCopy(src, src_layer, chain.images[chain.pending_index].image);
 		}
 
-		CopyResult CopyToSwapchain(GSTextureVK* src, u32 src_layer, decltype(s.chains[0])& chain,
-			SwapchainWait::Budget& budget)
+		bool ReleaseChain(decltype(s.chains[0])& chain)
 		{
-			switch (AcquireAndWait(chain, budget))
+			chain.waited = false;
+			XrSwapchainImageReleaseInfo ri = {XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
+			const XrResult res = xrReleaseSwapchainImage(chain.swapchain, &ri);
+			if (XR_FAILED(res) && !s.warned_release)
 			{
-				case EyeWait::Ready:
-					return CopyAndRelease(src, src_layer, chain);
-				case EyeWait::NotReady:
-					return CopyResult::TimeoutZeroLayer;
-				case EyeWait::Skipped:
-				default:
-					return CopyResult::Skipped;
+				s.warned_release = true;
+				Console.Error("(VR) xrReleaseSwapchainImage failed (%d).", static_cast<int>(res));
 			}
+			return XR_SUCCEEDED(res);
+		}
+
+		struct ScreenChainOps : VR::OneCopyVisit::VisitBackend
+		{
+			ChainOps chain;
+			GSTextureVK* src = nullptr;
+			SwapchainWait::Budget* budget = nullptr;
+			void BeforeDestroy() override { chain.BeforeDestroy(); }
+			void DestroySwapchain(u32 i) override { chain.DestroySwapchain(i); }
+			void AfterDestroy() override { chain.AfterDestroy(); }
+			void ForgetSwapchain(u32 i, bool destroy) override { chain.ForgetSwapchain(i, destroy); }
+			void ForgetAcquires(u32 i) override { chain.ForgetAcquires(i); }
+			void DestroyAllSwapchains() override { DestroySwapchains(); }
+			bool ChainsSizedFor(u32 w, u32 h) override
+			{
+				return s.source_width == 0 || (s.source_width == w && s.source_height == h);
+			}
+			bool EnsureChains(u32 w, u32 h, bool stereo) override { return EnsureSwapchains(w, h, stereo); }
+			EyeWait AcquireAndWait(u32 i) override { return XRCompositor::AcquireAndWait(s.chains[i], *budget); }
+			bool SubmitCopy(u32 i, u32 src_layer) override { return SubmitChainCopy(src, src_layer, s.chains[i]); }
+			bool Release(u32 i) override { return ReleaseChain(s.chains[i]); }
+		};
+
+		void SessionStartChains()
+		{
+			ChainOps ops;
+			VR::OneCopyVisit::State st = OneCopyState();
+			VR::OneCopyVisit::Run::SessionStartChains(ops, st);
+			VR::OneCopyVisit::Run::ResetPrimeLine(s.wp_prime);
+			s.swapchain_width = 0;
+			s.swapchain_height = 0;
+			s.source_width = 0;
+			s.source_height = 0;
+		}
+
+		void ShutdownChains(bool abandoned)
+		{
+			ChainOps ops;
+			VR::OneCopyVisit::State st = OneCopyState();
+			VR::OneCopyVisit::Run::ShutdownChains(ops, st, abandoned);
+			s.swapchain_width = 0;
+			s.swapchain_height = 0;
+			s.source_width = 0;
+			s.source_height = 0;
 		}
 
 		void DestroyLeverChains()
@@ -1274,6 +1722,63 @@ namespace VR::XRCompositor
 			s.nf_vb_map = nullptr;
 			s.nf_hand_vertices[0] = s.nf_hand_vertices[1] = 0;
 			s.nf_hand_indices[0] = s.nf_hand_indices[1] = 0;
+			s.nf_layout = {};
+			for (auto& c : s.nf_ctl)
+				c.uploaded = false;
+		}
+
+		void RebuildNearFieldGpu()
+		{
+			if (s.nf_pipe == VK_NULL_HANDLE)
+				return;
+			const Internal::VulkanHandles& vh = Internal::GetVulkanHandles();
+			if (s.nf_fence_submitted && vkWaitForFences(vh.device, 1, &s.nf_fence, VK_TRUE, ONE_SECOND_NS) != VK_SUCCESS)
+				vkQueueWaitIdle(vh.queue);
+			DestroyNearFieldGpu(vh.device);
+		}
+
+		void BindNearFieldControl(int i, const ControlQuads::Slot& q)
+		{
+			auto& c = s.nf_ctl[i];
+			NearField::LeverSlot ls;
+			ls.sweep_deg = q.sweep_deg;
+			ls.arm_length = q.arm_length;
+			ls.upright = q.upright;
+			ls.grip_axis = q.grip_axis;
+			ls.grip_roll_deg = q.grip_roll_deg;
+			const SpatialControls::LeverParams p = NearField::LeverSlotParams(ls);
+			if (c.bound && c.lever.sweep_deg == p.sweep_deg && c.lever.arm_length == p.arm_length && c.lever.upright == p.upright &&
+				c.lever.grip_axis == p.grip_axis && c.lever.grip_roll_deg == p.grip_roll_deg)
+				return;
+			const bool was_loaded = (c.model == NearField::ControlModel::Loaded);
+			const std::string path = c.path;
+			const bool mirror = c.mirror;
+			c = {};
+			c.path = path;
+			c.mirror = mirror;
+			c.bound = true;
+			c.lever = p;
+			if (!path.empty())
+			{
+				std::string why;
+				if (ControlGltf::LoadGlbFile(Path::Combine(EmuFolders::Resources, path), ControlGltf::Names{}, &c.asset, &why))
+					why = ControlGltf::MismatchWithProfile(c.asset, p, c.mirror ? 0 : i);
+				if (!why.empty())
+				{
+					c.model = NearField::ControlModel::Refused;
+					c.asset = {};
+					Console.Warning("%s", ControlGltf::NotDrawnLine(path, why).c_str());
+				}
+				else
+				{
+					c.model = NearField::ControlModel::Loaded;
+					Console.WriteLn("(VR) ControlGltf: %s drawn for lever %d (%u triangles, %.0f x %.0f x %.0f mm%s); the lever cards stay.",
+						path.c_str(), i, c.asset.TriangleCount(), c.asset.extent[0] * 1000.0f, c.asset.extent[1] * 1000.0f,
+						c.asset.extent[2] * 1000.0f, c.mirror ? ", mirrored" : "");
+				}
+			}
+			if (was_loaded || c.model == NearField::ControlModel::Loaded)
+				RebuildNearFieldGpu();
 		}
 
 		static u32 NearFieldMemoryType(u32 bits, VkMemoryPropertyFlags want)
@@ -1511,15 +2016,29 @@ namespace VR::XRCompositor
 				}
 			}
 
-			u32 total_v = 0, total_i = 0;
+			std::array<u32, 2> hv{}, hi{};
+			std::array<u32, NearField::kControlParts> pv{}, pi{};
 			for (int i = 0; i < 2; i++)
 			{
 				const HandsGltf::HandAsset& a = s.nf_model.Asset(i);
-				s.nf_hand_vertices[i] = static_cast<u32>(a.positions.size() / 3);
-				s.nf_hand_indices[i] = static_cast<u32>(a.indices.size());
-				total_v += s.nf_hand_vertices[i];
-				total_i += s.nf_hand_indices[i];
+				hv[i] = static_cast<u32>(a.positions.size() / 3);
+				hi[i] = static_cast<u32>(a.indices.size());
+				const auto& c = s.nf_ctl[i];
+				if (c.model == NearField::ControlModel::Loaded)
+				{
+					pv[2 * i] = static_cast<u32>(c.asset.fixed.VertexCount());
+					pi[2 * i] = static_cast<u32>(c.asset.fixed.indices.size());
+					pv[2 * i + 1] = static_cast<u32>(c.asset.moving.VertexCount());
+					pi[2 * i + 1] = static_cast<u32>(c.asset.moving.indices.size());
+				}
 			}
+			s.nf_layout = NearField::MakeGpuLayout(hv, hi, pv, pi);
+			for (int i = 0; i < 2; i++)
+			{
+				s.nf_hand_vertices[i] = hv[i];
+				s.nf_hand_indices[i] = hi[i];
+			}
+			const u32 total_v = s.nf_layout.total_vertices, total_i = s.nf_layout.total_indices;
 			void* vb_map = nullptr;
 			void* ib_map = nullptr;
 			if (total_v == 0 || total_i == 0 ||
@@ -1529,9 +2048,23 @@ namespace VR::XRCompositor
 					&s.nf_ib_memory, &ib_map))
 				return fail("the vertex and index buffers");
 			s.nf_vb_map = static_cast<float*>(vb_map);
-			std::memcpy(ib_map, s.nf_model.Asset(0).indices.data(), s.nf_hand_indices[0] * sizeof(u32));
-			std::memcpy(static_cast<u32*>(ib_map) + s.nf_hand_indices[0], s.nf_model.Asset(1).indices.data(),
-				s.nf_hand_indices[1] * sizeof(u32));
+			for (int i = 0; i < 2; i++)
+			{
+				if (s.nf_hand_indices[i] != 0)
+					std::memcpy(static_cast<u32*>(ib_map) + s.nf_layout.hands[i].first_index, s.nf_model.Asset(i).indices.data(),
+						s.nf_hand_indices[i] * sizeof(u32));
+			}
+			for (int i = 0; i < 2; i++)
+			{
+				const auto& c = s.nf_ctl[i];
+				if (c.model != NearField::ControlModel::Loaded)
+					continue;
+				if (!c.asset.fixed.indices.empty())
+					std::memcpy(static_cast<u32*>(ib_map) + s.nf_layout.controls[2 * i].first_index, c.asset.fixed.indices.data(),
+						c.asset.fixed.indices.size() * sizeof(u32));
+				std::memcpy(static_cast<u32*>(ib_map) + s.nf_layout.controls[2 * i + 1].first_index, c.asset.moving.indices.data(),
+					c.asset.moving.indices.size() * sizeof(u32));
+			}
 			vkUnmapMemory(dev, s.nf_ib_memory);
 			{
 				VkFormatProperties tfp = {};
@@ -1564,6 +2097,12 @@ namespace VR::XRCompositor
 				static_cast<int>(color), s.swapchain_srgb ? "sRGB in hardware" : "sRGB in the shader",
 				static_cast<int>(s.nf_depth_format), s.nf_hand_vertices[0], s.nf_hand_vertices[1], s.nf_hand_indices[0] / 3,
 				s.nf_hand_indices[1] / 3);
+			if (s.nf_layout.total_vertices != s.nf_hand_vertices[0] + s.nf_hand_vertices[1])
+			{
+				Console.WriteLn("(VR) NearField: the GPU route also draws the lever models (%u vertices, %u triangles, in the hands' pass).",
+					s.nf_layout.total_vertices - s.nf_hand_vertices[0] - s.nf_hand_vertices[1],
+					(s.nf_layout.total_indices - s.nf_hand_indices[0] - s.nf_hand_indices[1]) / 3);
+			}
 			return true;
 		}
 
@@ -1703,12 +2242,48 @@ namespace VR::XRCompositor
 
 
 		void LogNearFieldCost();
+		static size_t ControlPart(const decltype(s)::NearFieldControl& c, int i, size_t k)
+		{
+			return static_cast<size_t>(2 * i) + (c.meshes[k].indices == &c.asset.fixed.indices ? 0u : 1u);
+		}
 		bool BuildNearFieldLayer(XrCompositionLayerProjection* layer, XrCompositionLayerProjectionView* views,
 			const XrCompositionLayerBaseHeader** layers, u32& layer_count, u32 capacity, XrTime display_time,
 			SwapchainWait::Budget& budget)
 		{
 			const NearField::Hands want = NearField::ProfileHands();
-			if (want == NearField::Hands::Off)
+			const u32 ctl_gen = ControlQuads::ModelGeneration();
+			if (ctl_gen != s.nf_ctl_generation)
+			{
+				s.nf_ctl_generation = ctl_gen;
+				std::array<std::string, 2> paths{ControlQuads::ModelPath(0), ControlQuads::ModelPath(1)};
+				for (int i = 0; i < 2; i++)
+				{
+					const bool mirror = NearField::SlotModelMirrored(i, paths[0], paths[1]);
+					if (paths[i] == s.nf_ctl[i].path && mirror == s.nf_ctl[i].mirror)
+						continue;
+					const bool was_loaded = (s.nf_ctl[i].model == NearField::ControlModel::Loaded);
+					s.nf_ctl[i] = {};
+					s.nf_ctl[i].path = paths[i];
+					s.nf_ctl[i].mirror = mirror;
+					if (was_loaded)
+						RebuildNearFieldGpu();
+				}
+			}
+			std::array<ControlQuads::Slot, 2> ctl_q{};
+			std::array<NearField::ControlModel, 2> ctl_models{};
+			std::array<NearField::ControlDraw, 2> ctl_draw{};
+			if (!s.nf_ctl[0].path.empty() || !s.nf_ctl[1].path.empty())
+			{
+				for (int i = 0; i < 2; i++)
+				{
+					ctl_q[i] = ControlQuads::Get(i);
+					if (!s.nf_ctl[i].path.empty())
+						BindNearFieldControl(i, ctl_q[i]);
+					ctl_models[i] = s.nf_ctl[i].model;
+					ctl_draw[i] = NearField::DecideControlDraw(ctl_q[i].active, ctl_models[i]);
+				}
+			}
+			if (!NearField::LayerWanted(want, ctl_models))
 			{
 				if (s.nf[0].swapchain != XR_NULL_HANDLE || s.nf_staging != VK_NULL_HANDLE)
 				{
@@ -1717,29 +2292,34 @@ namespace VR::XRCompositor
 				}
 				return false;
 			}
-			if (!s.nf_model.Loaded() || s.nf_model.Which() != want)
+			const bool any_ctl_loaded = ctl_models[0] == NearField::ControlModel::Loaded || ctl_models[1] == NearField::ControlModel::Loaded;
+			bool hands_on = (want != NearField::Hands::Off);
+			if (hands_on && s.nf_load_failed == want)
 			{
-				if (s.nf_load_failed == want)
+				if (!any_ctl_loaded)
 					return false;
+				hands_on = false;
+			}
+			else if (hands_on && (!s.nf_model.Loaded() || s.nf_model.Which() != want))
+			{
 				std::string err;
 				if (!s.nf_model.Load(EmuFolders::Resources, want, &err))
 				{
 					s.nf_load_failed = want;
 					Console.Error("(VR) NearField: hands '%s' did not load (%s); no hands are drawn.", NearField::HandsName(want),
 						err.c_str());
-					return false;
+					if (!any_ctl_loaded)
+						return false;
+					hands_on = false;
 				}
-				Console.WriteLn("(VR) NearField: hands '%s' loaded (%u + %u triangles).", NearField::HandsName(want),
-					s.nf_model.Asset(0).TriangleCount(), s.nf_model.Asset(1).TriangleCount());
-				if (s.nf_pipe != VK_NULL_HANDLE)
+				else
 				{
-					const Internal::VulkanHandles& vh = Internal::GetVulkanHandles();
-					if (s.nf_fence_submitted && vkWaitForFences(vh.device, 1, &s.nf_fence, VK_TRUE, ONE_SECOND_NS) != VK_SUCCESS)
-						vkQueueWaitIdle(vh.queue);
-					DestroyNearFieldGpu(vh.device);
+					Console.WriteLn("(VR) NearField: hands '%s' loaded (%u + %u triangles).", NearField::HandsName(want),
+						s.nf_model.Asset(0).TriangleCount(), s.nf_model.Asset(1).TriangleCount());
+					RebuildNearFieldGpu();
 				}
 			}
-			if (s.nf_model.RefreshGameHands())
+			if (hands_on && s.nf_model.RefreshGameHands())
 			{
 				Console.WriteLn("(VR) NearField: hands now left %s, right %s (%u + %u triangles).",
 					s.nf_model.UsingGameHand(0) ? "game" : "glove", s.nf_model.UsingGameHand(1) ? "game" : "glove",
@@ -1779,18 +2359,62 @@ namespace VR::XRCompositor
 			for (int i = 0; i < 2; i++)
 			{
 				const ControlQuads::Slot q = ControlQuads::Get(i);
-				levers[i] = {q.active, q.grabbed, q.t, q.side, q.height, q.forward, q.yaw_deg};
+				levers[i] = {q.active, q.grabbed, q.t, q.side, q.height, q.forward, q.yaw_deg, q.sweep_deg, q.arm_length,
+					q.upright, q.grip_axis, q.grip_roll_deg};
 			}
 			const NearField::Anchor anchor{s.screen_anchor_x, s.screen_anchor_y, s.screen_anchor_z, s.screen_anchor_yaw};
+			const std::array<NearField::JointSet, 2>* nf_joints = NearField::JointsForModel(s.nf_model.Which(), HandTracking::JointsForDraw());
+			const std::array<u32, 2> nf_weighted{HandsGltf::WeightedJoints(s.nf_model.Asset(0)), HandsGltf::WeightedJoints(s.nf_model.Asset(1))};
+			const std::array<std::string, 2> nf_profiles = HandTracking::CurrentProfiles();
+			const std::array<bool, 2> nf_controllers = HandTracking::ControllersInHands(snap, nf_profiles);
+			const bool nf_active = snap.actions_active && !snap.stale;
 			const std::array<NearField::HandDraw, 2> draw =
-				NearField::PlaceHands(snap.hands, snap.actions_active && !snap.stale, levers, anchor, NearField::JointsForModel(s.nf_model.Which(), HandTracking::JointsForDraw()), {HandsGltf::WeightedJoints(s.nf_model.Asset(0)), HandsGltf::WeightedJoints(s.nf_model.Asset(1))}, HandTracking::ControllersInHands(snap, HandTracking::CurrentProfiles()));
+				NearField::PlaceHands(snap.hands, nf_active, levers, anchor, nf_joints, nf_weighted, nf_controllers);
 			std::array<NearField::Mesh, 2> meshes{};
 			using Clock = std::chrono::steady_clock;
 			auto ms_between = [](Clock::time_point a, Clock::time_point b) { return std::chrono::duration<double, std::milli>(b - a).count(); };
 			const auto t0 = Clock::now();
-			const size_t mesh_count = s.nf_model.Update(draw, &meshes);
+			const size_t mesh_count = hands_on ? s.nf_model.Update(draw, &meshes) : 0;
+			std::array<NearField::Mesh, 2 + NearField::kControlParts> all{};
+			size_t all_count = 0;
+			for (size_t k = 0; k < mesh_count; k++)
+				all[all_count++] = meshes[k];
+			for (int i = 0; i < 2; i++)
+			{
+				auto& c = s.nf_ctl[i];
+				if (!ctl_draw[i].model)
+					continue;
+				const NearField::ControlPoseKey key = NearField::MakeControlPoseKey(levers[i], anchor);
+				if (key != c.key)
+				{
+					c.mesh_count = ControlGltf::Pose(c.asset, NearField::LeverSlotFrame(levers[i], anchor), NearField::LeverSlotParams(levers[i]),
+						levers[i].t, c.mirror, &c.posed, &c.meshes);
+					c.key = key;
+					c.uploaded = false;
+					s.nf_ctl_poses++;
+				}
+				for (size_t k = 0; k < c.mesh_count; k++)
+					all[all_count++] = c.meshes[k];
+			}
 			const auto t_skin = Clock::now();
-			if (mesh_count == 0)
+			if (mesh_count != 0)
+				s.nf_nohand_since = {};
+			else if (hands_on && s.nf_model.Loaded())
+			{
+				if (s.nf_nohand_since == Clock::time_point{})
+					s.nf_nohand_since = t_skin;
+				if (t_skin - s.nf_nohand_since >= std::chrono::seconds(10) &&
+					(s.nf_nohand_logged == Clock::time_point{} || t_skin - s.nf_nohand_logged >= std::chrono::seconds(10)))
+				{
+					s.nf_nohand_logged = t_skin;
+					std::array<const char*, 2> why{};
+					for (int i = 0; i < 2; i++)
+						why[i] = NearField::NoDrawReason(snap.hands[i], nf_active, nf_controllers[i],
+							nf_joints ? &(*nf_joints)[i] : nullptr, nf_weighted[i], levers[i].active && levers[i].grabbed);
+					Console.WriteLn("%s", NearField::NoHandLine(s.nf_model.Which(), nf_profiles, why).c_str());
+				}
+			}
+			if (all_count == 0)
 			{
 				if (s.nf_logged != 0)
 				{
@@ -1886,6 +2510,11 @@ namespace VR::XRCompositor
 			}
 			bool dump_due = false;
 			(void)dump_due;
+			std::array<u32, 2> ctl_drawn_e0{}, ctl_drawn_e1{};
+			std::array<bool, 2> ctl_packed{};
+			(void)ctl_drawn_e0;
+			(void)ctl_drawn_e1;
+			(void)ctl_packed;
 			double draw_ms = 0.0, upload_ms = 0.0;
 			if (gpu)
 			{
@@ -1894,6 +2523,20 @@ namespace VR::XRCompositor
 				{
 					const bool right = (meshes[k].indices == &s.nf_model.Asset(1).indices);
 					NearField::PackGpuVertices(meshes[k], s.nf_vb_map + static_cast<size_t>(right ? s.nf_hand_vertices[0] : 0) * NearField::kGpuVertexFloats);
+				}
+				for (int i = 0; i < 2; i++)
+				{
+					auto& c = s.nf_ctl[i];
+					if (!ctl_draw[i].model || c.uploaded)
+						continue;
+					for (size_t k = 0; k < c.mesh_count; k++)
+					{
+						const NearField::GpuRange& r = s.nf_layout.controls[ControlPart(c, i, k)];
+						if (r.vertex_count == c.meshes[k].positions->size() / 3)
+							NearField::PackGpuVertices(c.meshes[k], s.nf_vb_map + static_cast<size_t>(r.first_vertex) * NearField::kGpuVertexFloats);
+					}
+					c.uploaded = true;
+					ctl_packed[i] = true;
 				}
 				const auto tb = Clock::now();
 				upload_ms = ms_between(ta, tb);
@@ -1936,6 +2579,21 @@ namespace VR::XRCompositor
 						vkCmdDrawIndexed(s.nf_cmd, s.nf_hand_indices[right ? 1 : 0], 1, right ? s.nf_hand_indices[0] : 0,
 							static_cast<s32>(right ? s.nf_hand_vertices[0] : 0), 0);
 					}
+					for (int i = 0; i < 2; i++)
+					{
+						const auto& c = s.nf_ctl[i];
+						if (!ctl_draw[i].model)
+							continue;
+						for (size_t k = 0; k < c.mesh_count; k++)
+						{
+							const NearField::GpuRange& r = s.nf_layout.controls[ControlPart(c, i, k)];
+							if (r.index_count == 0 || r.vertex_count != c.meshes[k].positions->size() / 3)
+								continue;
+							vkCmdBindDescriptorSets(s.nf_cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, s.nf_pl, 0, 1, &s.nf_dset[0], 0, nullptr);
+							vkCmdDrawIndexed(s.nf_cmd, r.index_count, 1, r.first_index, static_cast<s32>(r.first_vertex), 0);
+							(e == 0 ? ctl_drawn_e0 : ctl_drawn_e1)[i]++;
+						}
+					}
 					vkCmdEndRenderPass(s.nf_cmd);
 				}
 				draw_ms = ms_between(tb, Clock::now());
@@ -1945,7 +2603,7 @@ namespace VR::XRCompositor
 				for (int e = 0; e < 2; e++)
 				{
 					const NearField::RasterStats st =
-						NearField::Raster(evs[e], kNearFieldEdge, kNearFieldEdge, meshes.data(), mesh_count, &s.nf_pixels, &s.nf_depth);
+						NearField::Raster(evs[e], kNearFieldEdge, kNearFieldEdge, all.data(), all_count, &s.nf_pixels, &s.nf_depth);
 					draw_ms += st.clear_ms + st.draw_ms;
 					const auto tu = Clock::now();
 					if (s.swapchain_rung == XRSwapchainFormat::Rung::BlitSwizzle)
@@ -2361,10 +3019,8 @@ namespace VR::XRCompositor
 			if (route.recentre)
 			{
 				RequestScreenReanchor();
-#ifndef VR_UIPANEL_PLANTED_RECENTRE_SCREEN_ONLY
 				CameraDriver::RequestRecenter();
 				Host::AddKeyedOSDMessage("VRRecenter", "VR recentered (head + screen).", 2.0f);
-#endif
 				Console.WriteLn("(VR) UiPanel: recentre (head + screen)%s.",
 					route.replace_panel ? "; the menu stays open and re-places" : "");
 			}
@@ -2487,6 +3143,13 @@ namespace VR::XRCompositor
 			const XrSession session = XRSession::GetSession();
 			const u64 my_gen = s.pacer_generation.load(std::memory_order_acquire);
 			const auto current = [&]() { return s.pacer_generation.load(std::memory_order_acquire) == my_gen; };
+			PredictGuard::State predict_guard;
+			bool predict_clock = XRSession::HasRuntimeClock();
+			{
+				char line[160];
+				PredictGuard::ModeLine(line, sizeof(line), "player 1", predict_clock);
+				Console.WriteLn("%s", line);
+			}
 
 			while (!s.pacer_exit.load(std::memory_order_acquire) && current())
 			{
@@ -2503,9 +3166,13 @@ namespace VR::XRCompositor
 				}
 
 				XrFrameState fs = {XR_TYPE_FRAME_STATE};
+				const s64 wait_call_ns = FrameStatsNowNs();
 				const XrResult res = xrWaitFrame(session, nullptr, &fs);
+				const s64 wait_return_ns = FrameStatsNowNs();
 				if (!current())
 					break;
+				if (XR_SUCCEEDED(res))
+					s.frame_stats.OnWait(wait_call_ns, wait_return_ns, fs.predictedDisplayPeriod);
 
 				if (XR_FAILED(res))
 				{
@@ -2531,6 +3198,26 @@ namespace VR::XRCompositor
 					}
 					std::this_thread::sleep_for(std::chrono::milliseconds(100));
 					continue;
+				}
+
+				const int64_t predict_now = PredictGuard::Now();
+				const int64_t predict_now_xr = predict_clock ? XRSession::RuntimeClockNow() : 0;
+				if (PredictGuard::ClockNotice(predict_guard, predict_clock, predict_now_xr, predict_now))
+				{
+					char line[200];
+					PredictGuard::ClockLine(line, sizeof(line), "player 1", predict_guard);
+					Console.Warning("%s", line);
+				}
+				{
+					const PredictGuard::Result g = PredictGuard::Take(
+						predict_guard, fs.predictedDisplayTime, fs.predictedDisplayPeriod, predict_now, predict_now_xr);
+					if (g.log)
+					{
+						char line[320];
+						PredictGuard::Line(line, sizeof(line), "player 1", g, predict_guard);
+						Console.Warning("%s", line);
+					}
+					fs.predictedDisplayTime = g.time;
 				}
 
 				std::lock_guard<std::mutex> lock(s.frame_mutex);
@@ -2577,6 +3264,7 @@ namespace VR::XRCompositor
 			ei.layerCount = 0;
 			ei.layers = nullptr;
 			xrEndFrame(session, &ei);
+			s.frame_stats.OnOwedSettled();
 			s.begin_owed = false;
 			return true;
 		}
@@ -2619,6 +3307,7 @@ namespace VR::XRCompositor
 		s.screen_anchor_z = 0.0f;
 		s.screen_anchor_yaw = 0.0f;
 		s.screen_anchor_pitch = 0.0f;
+		s_reanchor_asker.store(0, std::memory_order_release);
 		s_reanchor_requested.store(false, std::memory_order_release);
 		s.display_vfov_deg = 0.0f;
 		s.display_hfov_deg = 0.0f;
@@ -2645,6 +3334,16 @@ namespace VR::XRCompositor
 		s.lever_screen_logged = 0;
 		s.mode_logged = false;
 		s.mode_last = ScreenCurve::Mode::Flat;
+		s.shape_logged = false;
+		s.shape_last_curved = false;
+		s.shape_smoother = ScreenCurve::ShapeSmoother{};
+		s.blend_tall_min_deg = 1.0e9f;
+		s.blend_tall_max_deg = -1.0e9f;
+		s.shape_last_source = ScreenCurve::ShapeSource::Setting;
+		s.sources_logged = false;
+		s.shape_last_layer = ScreenCurve::SettingLayer::Global;
+		s.shape_last_profile = static_cast<s32>(0xFF);
+		s.arc_clamp_logged = false;
 		s.facets_logged = false;
 		s.projector_failed = false;
 		s.proj_frame_w = 0;
@@ -2764,16 +3463,7 @@ namespace VR::XRCompositor
 			s.fence_submitted[i] = false;
 		}
 
-		for (auto& chain : s.chains)
-		{
-			chain.swapchain = XR_NULL_HANDLE;
-			chain.images.clear();
-			chain.ever_released = false;
-		}
-		s.swapchain_width = 0;
-		s.swapchain_height = 0;
-		s.source_width = 0;
-		s.source_height = 0;
+		SessionStartChains();
 		s.clamp_rt = nullptr;
 		s.warned_clamp = false;
 		s.clamp_warned_width = 0;
@@ -2819,6 +3509,17 @@ namespace VR::XRCompositor
 
 		s.lag_follower = LagMatch::Follower{};
 		s.lag_logged_on = false;
+		FrameStatsResetSession();
+		{
+			const std::vector<std::string>& ext = XRSession::EnabledExtensions();
+			const bool cs = std::find(ext.begin(), ext.end(), XR_KHR_COMPOSITION_LAYER_COLOR_SCALE_BIAS_EXTENSION_NAME) != ext.end();
+			const bool on = Host::GetBaseBoolSettingValue("VR", VR::SnapTurnFade::kSettingKey, VR::SnapTurnFade::kSettingDefault);
+			s.snap_fade_on = cs && on;
+			VR::SnapTurnFade::Seat(0).Reset();
+			VR::SnapTurnFade::Seat(0).SetCanFade(s.snap_fade_on);
+			Console.WriteLn("(VR) SnapTurnFade: seat 1 %s (colour scale %s, setting %s).", s.snap_fade_on ? "fades" : "steps without a fade",
+				cs ? "enabled" : "not offered", on ? "on" : "off");
+		}
 		s.initialized = true;
 		s.pacer = std::thread(PacerThreadMain);
 
@@ -2831,11 +3532,25 @@ namespace VR::XRCompositor
 	{
 		if (!s.initialized)
 			return;
+		s.present_thread = std::this_thread::get_id();
 		struct UiSourceDrop
 		{
 			~UiSourceDrop() { s.ui_source = nullptr; }
 		} ui_source_drop;
 
+		{
+			const s64 visit_ns = FrameStatsNowNs();
+			s.frame_stats.OnGsFrame(visit_ns);
+			XRFrameStats::Line line;
+			if (s.frame_stats.TakeLine(visit_ns, line) && XRSession::IsSessionRunning())
+			{
+				char buf[512];
+				XRFrameStats::Format(line, buf, sizeof(buf));
+				Console.WriteLn("%s", buf);
+			}
+		}
+
+		XRInput::HeadsetPadSessionGate(XRSession::IsSessionRunning());
 		if (s.begin_owed)
 		{
 			if (XRSession::IsSessionRunning())
@@ -2849,7 +3564,10 @@ namespace VR::XRCompositor
 		{
 			std::lock_guard<std::mutex> lock(s.frame_mutex);
 			if (!s.has_pending_frame)
+			{
+				s.frame_stats.OnNoFrameState();
 				return;
+			}
 			fs = s.pending_frame_state;
 			s.has_pending_frame = false;
 		}
@@ -2862,8 +3580,13 @@ namespace VR::XRCompositor
 
 		XrFrameBeginInfo bi = {XR_TYPE_FRAME_BEGIN_INFO};
 		XrResult res;
+		s.frame_stats.OnBeginCall(FrameStatsNowNs());
 		{
 			res = xrBeginFrame(session, &bi);
+		}
+		{
+			const s64 begin_return_ns = FrameStatsNowNs();
+			s.frame_stats.OnBeginReturn(begin_return_ns, fs.predictedDisplayTime, FrameStatsXrNowNs(begin_return_ns));
 		}
 		RecordFrameCall(res, "xrBeginFrame");
 		if (XR_FAILED(res))
@@ -2956,6 +3679,15 @@ namespace VR::XRCompositor
 					Console.WriteLn("(VR) Display: %.1f x %.1f deg per eye (%s).", h, v,
 						v < DisplayFit::kTightVerticalFovDeg ? "TIGHT: the screen and head angles are fitted to it" :
 															  "headset: no display fit");
+					if (DisplayFit::LaunchedAsGlasses() != (v < DisplayFit::kTightVerticalFovDeg))
+					{
+						if (DisplayFit::LaunchedAsGlasses())
+							Console.Warning("(VR) glasses route: launched as glasses (--vr-glasses), but the display is %.1f deg tall, not a "
+											"narrow one: world projection is not fitted.", v);
+						else
+							Console.Warning("(VR) glasses route: the display is %.1f deg tall, a narrow one, but this was not launched as "
+											"glasses (launch-vr-session.sh --runtime penguinlens): world projection is not fitted.", v);
+					}
 				}
 			}
 			if (s.display_vfov_deg <= 0.0f && s.display_fov_attempts == 120)
@@ -2993,6 +3725,17 @@ namespace VR::XRCompositor
 				const XrQuaternionf& b = views[1].pose.orientation;
 				s.wp_eye_cant_deg = VR::WorldProjection::QuatAngleDeg(
 					VR::WorldProjection::Quat{a.x, a.y, a.z, a.w}, VR::WorldProjection::Quat{b.x, b.y, b.z, b.w});
+				{
+					const float late = VR::WorldProjection::LateFovUnionDeg(s.display_hfov_union_deg,
+						DisplayFit::LaunchedAsGlasses(), views[0].fov.angleLeft, views[0].fov.angleRight,
+						views[1].fov.angleLeft, views[1].fov.angleRight);
+					if (late > 0.0f && !(s.display_hfov_union_deg > 0.0f))
+					{
+						s.display_hfov_union_deg = late;
+						Console.WriteLn("(VR) Display: field of view read late by world projection: %.1f deg across both eyes "
+										"(the startup read gave none); a profile's `target: screen` uses it.", late);
+					}
+				}
 				if (!s.wp_views_logged)
 				{
 					s.wp_views_logged = true;
@@ -3021,25 +3764,36 @@ namespace VR::XRCompositor
 			head.valid = located && (loc.locationFlags & XR_SPACE_LOCATION_ORIENTATION_VALID_BIT);
 			bool position_valid = located && (loc.locationFlags & XR_SPACE_LOCATION_POSITION_VALID_BIT);
 			ReanchorHead(&head, &position_valid);
-			if (head.valid)
+			SeatRecenter::Head rh;
+			rh.qx = head.orientation_x;
+			rh.qy = head.orientation_y;
+			rh.qz = head.orientation_z;
+			rh.qw = head.orientation_w;
+			rh.px = head.position_x;
+			rh.py = head.position_y;
+			rh.pz = head.position_z;
+			rh.orientation_valid = head.valid;
+			rh.position_valid = position_valid;
+			SeatRecenter::Anchor ra;
+			ra.x = s.screen_anchor_x;
+			ra.y = s.screen_anchor_y;
+			ra.z = s.screen_anchor_z;
+			ra.yaw = s.screen_anchor_yaw;
+			ra.pitch = s.screen_anchor_pitch;
+			if (SeatRecenter::Reanchor(ra, rh, DisplayFit::Get()))
 			{
-				const float qx = head.orientation_x, qy = head.orientation_y;
-				const float qz = head.orientation_z, qw = head.orientation_w;
-				const float fx = -2.0f * (qw * qy + qz * qx);
-				const float fz = -(1.0f - 2.0f * (qx * qx + qy * qy));
-				if ((fx * fx + fz * fz) > 1.0e-4f)
-					s.screen_anchor_yaw = std::atan2(-fx, -fz);
-				s.screen_anchor_pitch = DisplayFit::RecenterPitch(DisplayFit::ForwardY(qx, qy, qz, qw), DisplayFit::Get());
-				if (position_valid)
-				{
-					s.screen_anchor_x = head.position_x;
-					s.screen_anchor_y = head.position_y;
-					s.screen_anchor_z = head.position_z;
-				}
+				s.screen_anchor_x = ra.x;
+				s.screen_anchor_y = ra.y;
+				s.screen_anchor_z = ra.z;
+				s.screen_anchor_yaw = ra.yaw;
+				s.screen_anchor_pitch = ra.pitch;
 				s_reanchor_requested.store(false, std::memory_order_release);
 				Console.WriteLn("(VR) Screen re-anchored: pos (%.2f, %.2f, %.2f) yaw %.1f deg pitch %.1f deg.",
 					s.screen_anchor_x, s.screen_anchor_y, s.screen_anchor_z,
 					s.screen_anchor_yaw * (180.0f / 3.14159265f), s.screen_anchor_pitch * (180.0f / 3.14159265f));
+				const int asker = s_reanchor_asker.exchange(0, std::memory_order_acq_rel);
+				if (asker != 0)
+					Console.WriteLn("(VR) %s", SeatRecenter::FormatLine(1, static_cast<SeatRecenter::Asker>(asker), ra).c_str());
 				{
 					std::lock_guard<std::mutex> lock(s_screen_mutex);
 					s_anchor_snapshot.x = s.screen_anchor_x;
@@ -3056,8 +3810,91 @@ namespace VR::XRCompositor
 			std::lock_guard<std::mutex> lock(s_screen_mutex);
 			sp = s_screen_params;
 		}
-		const ScreenCurve::Decision decision =
-			ScreenCurve::Decide(sp.arc_deg, XRSession::HasCylinderLayer(), sp.curve_fallback, sp.force_fallback);
+		const CameraDriver::Driving driving = CameraDriver::DrivingNow();
+		const s32 profile_packed = s_profile_shape.load(std::memory_order_acquire);
+		const s8 profile_code = static_cast<s8>(profile_packed & 0xFF);
+		const int profile_scene = ((profile_packed >> 8) & 0xFFFF) - 1;
+		const bool profile_from_scene = ((profile_packed >> 30) & 1) != 0;
+		const s32 projection_packed = s_projection_shape.load(std::memory_order_acquire);
+		const std::optional<ScreenCurve::Shape> profile_shape = (profile_code < 0) ? std::nullopt :
+			std::optional<ScreenCurve::Shape>(profile_code ? ScreenCurve::Shape::Curved : ScreenCurve::Shape::Flat);
+		const ScreenCurve::ShapeSetting setting = ScreenCurve::ResolveShapeSetting(sp.game_shape, profile_shape, sp.global_shape);
+		ScreenCurve::ShapeInputs shape_in;
+		shape_in.setting = setting.shape;
+		shape_in.setting_layer = setting.layer;
+		shape_in.setting_from_scene = profile_from_scene;
+		shape_in.scene = sp.profile_scene_label;
+		if ((projection_packed & 3) != 0)
+		{
+			shape_in.projection_fallback = ((projection_packed & 3) == 2) ? ScreenCurve::Shape::Curved : ScreenCurve::Shape::Flat;
+			shape_in.projection_override = ((projection_packed >> 8) & 0xFFFF) - 1;
+			shape_in.projection_override_shape = (projection_packed & 4) ? ScreenCurve::Shape::Curved : ScreenCurve::Shape::Flat;
+		}
+		shape_in.head_look_armed = driving.head_look;
+		shape_in.world_projection = VR::WorldProjection::GsActive();
+		shape_in.lever_armed = driving.lever;
+		shape_in.arc_deg = sp.arc_deg;
+		shape_in.has_cylinder_ext = XRSession::HasCylinderLayer();
+		shape_in.fallback = sp.curve_fallback;
+		shape_in.force = sp.force_fallback;
+		const ScreenCurve::ShapeDecision shape_decision = ScreenCurve::DecideShape(shape_in);
+		const s32 hold_packed = s_shape_hold.load(std::memory_order_acquire);
+		const int hold_ms = hold_packed & 0xFFFF;
+		ScreenCurve::SmoothInputs smooth_in;
+		smooth_in.decided_curved = shape_decision.curved;
+		smooth_in.source = shape_decision.source;
+		smooth_in.setting_layer = setting.layer;
+		smooth_in.player.game_page = sp.game_shape;
+		smooth_in.player.global = sp.global_shape;
+		smooth_in.host_ns = static_cast<std::int64_t>(
+			std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
+		smooth_in.predicted_display_ns = static_cast<std::int64_t>(fs.predictedDisplayTime);
+		smooth_in.emulator_paused = (VMManager::GetState() == VMState::Paused);
+		smooth_in.hold_ns = static_cast<std::int64_t>(hold_ms) * 1000000;
+		smooth_in.blend_ns = static_cast<std::int64_t>(ScreenCurve::kShapeBlendMsDefault) * 1000000;
+		const ScreenCurve::SmoothStep smooth = ScreenCurve::SmoothFrame(s.shape_smoother, smooth_in);
+		const ScreenCurve::DrawnShape drawn = ScreenCurve::DrawnRung(shape_in, smooth);
+		{
+			const std::string line = ScreenCurve::ShapeSmoothingLine(smooth, shape_decision.curved, shape_decision.source,
+				hold_ms, ScreenCurve::kShapeBlendMsDefault);
+			if (!line.empty())
+				Console.WriteLn("%s", line.c_str());
+		}
+		const ScreenCurve::Decision decision = drawn.rung;
+		const float curved_arc_deg = drawn.arc_deg;
+		if (!s.shape_logged || shape_decision.curved != s.shape_last_curved || shape_decision.source != s.shape_last_source ||
+			setting.layer != s.shape_last_layer || profile_packed != s.shape_last_profile)
+		{
+			s.shape_logged = true;
+			s.shape_last_curved = shape_decision.curved;
+			s.shape_last_source = shape_decision.source;
+			s.shape_last_layer = setting.layer;
+			s.shape_last_profile = profile_packed;
+			Console.WriteLn("(VR) Screen shape: %s (%s; VR/ScreenShape=%s from the %s; profile %s, scene rule %d).",
+				shape_decision.curved ? "curved" : "flat", ScreenCurve::ShapeSourceName(shape_decision.source),
+				ScreenCurve::ShapeName(setting.shape), ScreenCurve::SettingLayerName(setting.layer),
+				profile_shape.has_value() ? ScreenCurve::ShapeName(profile_shape.value()) : "none", profile_scene);
+		}
+		{
+			const u32 sources_key = (shape_decision.curved ? 1u : 0u) | (static_cast<u32>(shape_decision.source) << 1) |
+				(shape_in.head_look_armed ? 1u << 4 : 0u) | (shape_in.lever_armed ? 1u << 5 : 0u) |
+				(shape_in.world_projection ? 1u << 6 : 0u) | (static_cast<u32>(projection_packed & 0xFFFFFF) << 7);
+			const u64 key = (static_cast<u64>(sources_key) << 32) | (static_cast<u64>(static_cast<u32>(profile_packed)) & 0x7FFFFFFFu) |
+				(setting.shape == ScreenCurve::Shape::Curved ? (1ull << 31) : 0ull);
+			if (!s.sources_logged || key != s.sources_last_key || setting.layer != s.sources_last_layer)
+			{
+				s.sources_logged = true;
+				s.sources_last_key = key;
+				s.sources_last_layer = setting.layer;
+				Console.WriteLn("%s", ScreenCurve::SourcesLine(shape_in, shape_decision).c_str());
+			}
+		}
+		if (shape_decision.arc_clamped && !s.arc_clamp_logged)
+		{
+			s.arc_clamp_logged = true;
+			Console.WriteLn("(VR) Screen shape: curved with an arc of %.1f deg, under %.0f; the cylinder is drawn %.0f deg wide.",
+				sp.arc_deg, ScreenCurve::kCurveThresholdDeg, ScreenCurve::kCurveThresholdDeg);
+		}
 		ScreenCurve::Mode mode = decision.mode;
 		if (mode == ScreenCurve::Mode::Projector && ScreenProjector::Failed())
 		{
@@ -3067,11 +3904,13 @@ namespace VR::XRCompositor
 		}
 		if (mode == ScreenCurve::Mode::Projector && s.projector_failed)
 			mode = ScreenCurve::Mode::Flat;
+		bool entered_projector = false;
 		if (mode == ScreenCurve::Mode::Projector && !ScreenProjector::IsInitialized())
 		{
-			DestroySwapchains();
+			entered_projector = true;
 			if (!ScreenProjector::Initialize(s.swapchain_format, s.swapchain_srgb, sp.projector_supersample, sp.projector_depth))
 			{
+				entered_projector = false;
 				s.projector_failed = true;
 				mode = ScreenCurve::Mode::Flat;
 				Console.Warning("(VR) Curved screen: the projector could not start; falling to the flat quad for this session.");
@@ -3102,108 +3941,92 @@ namespace VR::XRCompositor
 		const bool curved = (mode == ScreenCurve::Mode::NativeCylinder);
 		const SplitState::Snapshot split_snap = SplitState::Get();
 
-		const bool layered = current && (static_cast<GSTextureVK*>(current)->GetArrayLayers() >= 2);
-		const bool stereo = layered || (eye != MonoEye);
-		bool force_zero_layers = false;
+		VR::OneCopyVisit::FrameFacts wp_ff;
+		wp_ff.has_frame = current != nullptr;
+		wp_ff.array_layers = current ? static_cast<u32>(static_cast<GSTextureVK*>(current)->GetArrayLayers()) : 0u;
+		wp_ff.eye = eye;
+		wp_ff.mono_eye = MonoEye;
+		const bool layered = VR::OneCopyVisit::Run::FrameLayered(wp_ff);
+		const bool stereo = VR::OneCopyVisit::Run::FrameStereo(wp_ff);
 		SwapchainWait::Budget wait_budget(SwapchainWait::kPresentWaitBudgetNs);
-		int cl_copy[2] = {-1, -1};
-		if (projector)
+		const VR::WorldProjection::Presented wp_present = VR::WorldProjection::LastPresent();
+		const auto wpb_planned = [&](const VR::WorldProjection::VisitPlan& wp_plan, bool wp_render) {
+			const VR::OneCopyVisit::PrimeLine wp_pl = VR::OneCopyVisit::Run::StepPrimeLine(s.wp_prime, wp_plan, wp_render);
+			if (wp_pl.print)
+			{
+				u32 wp_waiting = 0;
+				for (const auto& c : s.chains)
+					wp_waiting += VR::OneCopyVisit::Run::ChainWaitingForPrime(c.wait_pending, c.image) ? 1u : 0u;
+				Console.WriteLn("(VR) wp prime: the first declaring frame under the projector since the chains were made: "
+								"before=%u primed=%u waiting=%u.", wp_pl.before,
+					s.chains[0].image.Primes() + s.chains[1].image.Primes(), wp_waiting);
+			}
+		};
+		bool wpc_to_ring = false;
+		const auto wpb_publish_ring = [&]() -> bool
 		{
-			if (fs.shouldRender && current)
+			const VR::OneCopyVisit::RingPublishPlan wp_rp = VR::OneCopyVisit::Run::PlanRingPublish(wp_ff);
+			if (wp_rp.publish)
 			{
 				GSTextureVK* src = static_cast<GSTextureVK*>(current);
-				const u32 w = static_cast<u32>(src->GetWidth());
-				const u32 h = static_cast<u32>(src->GetHeight());
-				if (w > 0 && h > 0)
+				s.proj_frame_w = wp_rp.frame_w;
+				s.proj_frame_h = wp_rp.frame_h;
+				for (u32 k = 0; k < wp_rp.count; k++)
 				{
-					s.proj_frame_w = w;
-					s.proj_frame_h = h;
-					const auto publish = [&](u32 index, u32 layer, s32 x, s32 y, s32 cw, s32 ch) {
-						ScreenProjector::Source ps;
-						ps.texture = src;
-						ps.layer = layer;
-						ps.x = x;
-						ps.y = y;
-						ps.w = cw;
-						ps.h = ch;
-						ScreenProjector::Publish(ps, index);
-					};
-					if (split_snap.split_active)
-					{
-						for (int vp = 0; vp < 2; vp++)
-						{
-							if (split_snap.mode == 2 && vp != split_snap.local_view)
-								continue;
-							s32 rx = static_cast<s32>(split_snap.rect_x[vp] * static_cast<s32>(w));
-							s32 ry = static_cast<s32>(split_snap.rect_y[vp] * static_cast<s32>(h));
-							s32 rw = static_cast<s32>(split_snap.rect_w[vp] * static_cast<s32>(w));
-							s32 rh = static_cast<s32>(split_snap.rect_h[vp] * static_cast<s32>(h));
-							rx += 1; ry += 1; rw -= 2; rh -= 2;
-							if (rw < 2 || rh < 2)
-								continue;
-							if (layered)
-							{
-								publish(static_cast<u32>(2 * vp), 0, rx, ry, rw, rh);
-								publish(static_cast<u32>(2 * vp + 1), 1, rx, ry, rw, rh);
-							}
-							else
-							{
-								publish(static_cast<u32>(2 * vp), 0, rx, ry, rw, rh);
-							}
-						}
-					}
-					else if (layered)
-					{
-						publish(0, 0, 0, 0, static_cast<s32>(w), static_cast<s32>(h));
-						publish(1, 1, 0, 0, static_cast<s32>(w), static_cast<s32>(h));
-					}
-					else
-					{
-						publish(0, 0, 0, 0, static_cast<s32>(w), static_cast<s32>(h));
-					}
-					ScreenProjector::FlushPublish();
+					const VR::OneCopyVisit::RingSourcePlan& rs = wp_rp.src[k];
+					ScreenProjector::Source ps;
+					ps.texture = src;
+					ps.layer = rs.layer;
+					ps.x = rs.x;
+					ps.y = rs.y;
+					ps.w = rs.w;
+					ps.h = rs.h;
+					ScreenProjector::Publish(ps, rs.index);
 				}
+				ScreenProjector::FlushPublish();
 			}
-		}
-		else if (fs.shouldRender && current)
+			wpc_to_ring = VR::OneCopyVisit::Run::RingPublished(wp_rp);
+			return wpc_to_ring;
+		};
+		struct VisitOps final : ScreenChainOps
 		{
-			GSTextureVK* src = static_cast<GSTextureVK*>(current);
-			const u32 w = static_cast<u32>(src->GetWidth());
-			const u32 h = static_cast<u32>(src->GetHeight());
-			if (w > 0 && h > 0 && EnsureSwapchains(w, h, stereo))
-			{
-				if (layered)
-				{
-					const EyeWait waits[2] = {AcquireAndWait(s.chains[0], wait_budget), AcquireAndWait(s.chains[1], wait_budget)};
-					const SwapchainWait::PairPlan plan =
-						SwapchainWait::PlanEyePair(waits[0] == EyeWait::Ready, waits[1] == EyeWait::Ready);
-					for (u32 l = 0; l < 2; l++)
-					{
-						CopyResult r;
-						if (plan.copy[l] && waits[l] == EyeWait::Ready)
-							r = CopyAndRelease(src, l, s.chains[l]);
-						else
-							r = (waits[l] == EyeWait::Skipped) ? CopyResult::Skipped : CopyResult::TimeoutZeroLayer;
-						cl_copy[l] = static_cast<int>(r);
-						if (r == CopyResult::Copied)
-							s.chains[l].ever_released = true;
-						else if (r == CopyResult::TimeoutZeroLayer && !s.chains[l].ever_released)
-							force_zero_layers = true;
-					}
-				}
-				else
-				{
-					const u32 cl_ci = (eye != MonoEye) ? eye : 0;
-					auto& chain = s.chains[cl_ci];
-					const CopyResult r = CopyToSwapchain(src, 0, chain, wait_budget);
-					cl_copy[cl_ci] = static_cast<int>(r);
-					if (r == CopyResult::Copied)
-						chain.ever_released = true;
-					else if (r == CopyResult::TimeoutZeroLayer && !chain.ever_released)
-						force_zero_layers = true;
-				}
-			}
+			const decltype(wpb_planned)* planned = nullptr;
+			const decltype(wpb_publish_ring)* publish_ring = nullptr;
+			void Planned(const VR::WorldProjection::VisitPlan& plan, bool render) override { (*planned)(plan, render); }
+			bool PublishRing() override { return (*publish_ring)(); }
+			bool RingHasSource(u32 index) override { return ScreenProjector::HasSource(index); }
+		} wp_ops;
+		wp_ops.src = static_cast<GSTextureVK*>(current);
+		wp_ops.budget = &wait_budget;
+		wp_ops.planned = &wpb_planned;
+		wp_ops.publish_ring = &wpb_publish_ring;
+		wp_ff.projector = projector;
+		wp_ff.entered_projector = entered_projector;
+		wp_ff.gs_active = VR::WorldProjection::GsActive();
+		wp_ff.should_render = fs.shouldRender;
+		wp_ff.frame_w = current ? static_cast<u32>(current->GetWidth()) : 0u;
+		wp_ff.frame_h = current ? static_cast<u32>(current->GetHeight()) : 0u;
+		wp_ff.split_active = split_snap.split_active;
+		wp_ff.split_mode = split_snap.mode;
+		wp_ff.split_local_view = split_snap.local_view;
+		wp_ff.split_stereo_on = split_snap.stereo_on;
+		for (u32 vp = 0; vp < 2; vp++)
+		{
+			wp_ff.split_rect[vp][0] = split_snap.rect_x[vp];
+			wp_ff.split_rect[vp][1] = split_snap.rect_y[vp];
+			wp_ff.split_rect[vp][2] = split_snap.rect_w[vp];
+			wp_ff.split_rect[vp][3] = split_snap.rect_h[vp];
 		}
+		wp_ff.present = wp_present;
+		for (u32 e = 0; e < 2; e++)
+			for (u32 i = 0; i < 3; i++)
+				wp_ff.eye_offset[e][i] = s.wp_eye_offset[e][i];
+		wp_ff.display_vfov_deg = s.display_vfov_deg;
+		const VR::OneCopyVisit::VisitInput wp_in = VR::OneCopyVisit::Run::MakeVisitInput(wp_ff);
+		VR::OneCopyVisit::State wp_st = OneCopyState();
+		const VR::OneCopyVisit::VisitOutcome wp_out = VR::OneCopyVisit::Run::RunVisit(wp_ops, wp_st, wp_in);
+		const VR::WorldProjection::VisitPlan& wp_plan = wp_out.plan;
+		const VR::OneCopyVisit::Overlays wp_ov = VR::OneCopyVisit::Run::OverlaysOf(wp_out);
 
 		XrCompositionLayerQuad quads[5] = {{XR_TYPE_COMPOSITION_LAYER_QUAD}, {XR_TYPE_COMPOSITION_LAYER_QUAD},
 			{XR_TYPE_COMPOSITION_LAYER_QUAD}, {XR_TYPE_COMPOSITION_LAYER_QUAD}, {XR_TYPE_COMPOSITION_LAYER_QUAD}};
@@ -3235,35 +4058,108 @@ namespace VR::XRCompositor
 		ScreenProjector::Cylinder proj_cyls[5];
 		u32 proj_count = 0;
 		bool wp_layer_declared = false;
-		if (!force_zero_layers)
+		u32 wp_screen_layers = 0;
+		if (wp_ov.screens)
 		{
-			const float distance = sp.distance;
+			const bool frame_curved_geometry = curved || projector;
+			const bool split_p1_chose_curved = (setting.shape == ScreenCurve::Shape::Curved);
+			VR::SplitTier::Inputs split_tier_in;
+			split_tier_in.seat = 1;
+			split_tier_in.split_active = split_snap.split_active;
+			split_tier_in.player1_chose_curved = split_p1_chose_curved;
+			split_tier_in.seat_can_curve = frame_curved_geometry;
+			const sk_tier split_tier = VR::SplitTier::Choose(split_tier_in);
+			{
+				static VR::SplitTier::ChangeLog s_split_tier_log;
+				if (!split_snap.split_active)
+					s_split_tier_log.Reset();
+				else if (s_split_tier_log.Changed(1, split_tier, split_p1_chose_curved))
+					Console.WriteLn("%s", VR::SplitTier::Line(1, split_tier, split_p1_chose_curved).c_str());
+			}
+			const bool curved_geometry =
+				split_snap.split_active ? VR::SplitTier::DrawsCurved(split_tier) : frame_curved_geometry;
+			ScreenCurve::ScreenSizes sizes;
+			sizes.curved_distance_m = sp.distance;
+			sizes.curved_arc_deg = sp.arc_deg;
+			sizes.flat_distance_m = sp.flat_distance;
+			sizes.flat_height_m = sp.height;
+			const ScreenCurve::ShownSize shown_size = ScreenCurve::SizeOfShape(curved_geometry, curved_arc_deg, sizes);
+			const float distance = shown_size.distance_m;
 			const float voffset = sp.voffset;
 			const float aspect = ComputeAspect(projector ? s.proj_frame_w : s.swapchain_width,
 				projector ? s.proj_frame_h : s.swapchain_height, sp.follow_patch_aspect);
-			const bool curved_geometry = curved || projector;
-			DisplayFit::Screen ref_screen;
-			ref_screen.curved = curved_geometry;
-			ref_screen.arc_deg = sp.arc_deg;
-			ref_screen.height_m = sp.height;
-			ref_screen.distance_m = distance;
-			ref_screen.aspect = aspect;
-			const DisplayFit::Fit fit = DisplayFit::Compute(s.display_vfov_deg, ref_screen, sp.fit_fill);
-			const DisplayFit::Screen fitted = DisplayFit::Apply(ref_screen, fit);
+			DisplayFit::ScreenPair ref_pair;
+			ref_pair.flat.curved = false;
+			ref_pair.flat.arc_deg = curved_arc_deg;
+			ref_pair.flat.height_m = sp.height;
+			ref_pair.flat.distance_m = sp.flat_distance;
+			ref_pair.flat.aspect = aspect;
+			const float play_arc = (sp.arc_deg >= ScreenCurve::kCurveThresholdDeg) ? sp.arc_deg : ScreenCurve::kCurveThresholdDeg;
+			ref_pair.curved = ref_pair.flat;
+			ref_pair.curved.curved = true;
+			ref_pair.curved.distance_m = sp.distance;
+			ref_pair.curved.arc_deg = play_arc;
+			ref_pair.drawn_curved_arc_deg = curved_arc_deg;
+			const int whole_code = (profile_packed >> 24) & 3;
+			const std::optional<ScreenCurve::Shape> profile_whole = (whole_code == 0) ? std::nullopt :
+				std::optional<ScreenCurve::Shape>(whole_code == 2 ? ScreenCurve::Shape::Curved : ScreenCurve::Shape::Flat);
+			const bool whole_game_curved =
+				ScreenCurve::ResolveShapeSetting(sp.game_shape, profile_whole, sp.global_shape).shape == ScreenCurve::Shape::Curved;
+			const bool cylinder_drawable = ScreenCurve::Decide(play_arc, shape_in.has_cylinder_ext, shape_in.fallback, shape_in.force,
+			                                   shape_in.facets_available).mode != ScreenCurve::Mode::Flat;
+			const bool play_curved = split_snap.split_active ?
+			                             curved_geometry :
+			                             DisplayFit::PlayCurved(driving.configured, whole_game_curved, cylinder_drawable);
+			const DisplayFit::FrameFit frame_fit =
+				DisplayFit::FrameFitOf(s.display_vfov_deg, ref_pair, sp.fit_fill, curved_geometry, play_curved);
+			const DisplayFit::Screen& ref_screen = frame_fit.drawn_reference;
+			const DisplayFit::Fit& fit = frame_fit.drawn_fit;
+			const DisplayFit::Screen& fitted = frame_fit.drawn_fitted;
 			const float height = fitted.height_m;
 			const float arc_deg = fitted.arc_deg;
-			DisplayFit::Publish(fit);
-			if (fit.yaw_scale != s.fit_logged.yaw_scale || fit.pitch_scale != s.fit_logged.pitch_scale)
+			DisplayFit::Publish(frame_fit.head);
+			DisplayFit::WorldTarget world_target{};
+			static bool s_glasses_route = false;
+			const bool glasses_launch = DisplayFit::GlassesRouteOf(DisplayFit::LaunchedAsGlasses(), frame_fit.head);
+			if (glasses_launch || s_glasses_route)
 			{
-				if (fit.IsIdentity())
+				if (glasses_launch && sp.glasses_world_fit && !split_snap.split_active)
+					world_target = DisplayFit::WorldTargetOf(frame_fit, play_curved);
+				DisplayFit::PublishWorldTarget(world_target);
+				s_glasses_route = world_target.On();
+			}
+			const bool glasses_route = world_target.On();
+			if (frame_fit.head.yaw_scale != s.fit_logged.yaw_scale || frame_fit.head.pitch_scale != s.fit_logged.pitch_scale)
+			{
+				const DisplayFit::Screen play_fitted = DisplayFit::Apply(frame_fit.play_reference, frame_fit.head);
+				if (frame_fit.head.IsIdentity())
 					Console.WriteLn("(VR) Display fit: none (the screen fits this display as set).");
 				else
 					Console.WriteLn("(VR) Display fit: screen %.1f x %.1f deg -> %.1f x %.1f deg (%.0f%% of a %.1f deg tall "
 									"display); head angles x%.2f yaw, x%.2f pitch into the profile.",
-						DisplayFit::HorizontalDeg(ref_screen), DisplayFit::VerticalDeg(ref_screen),
-						DisplayFit::HorizontalDeg(fitted), DisplayFit::VerticalDeg(fitted), sp.fit_fill * 100.0f,
-						s.display_vfov_deg, 1.0f / fit.yaw_scale, 1.0f / fit.pitch_scale);
-				s.fit_logged = fit;
+						DisplayFit::HorizontalDeg(frame_fit.play_reference), DisplayFit::VerticalDeg(frame_fit.play_reference),
+						DisplayFit::HorizontalDeg(play_fitted), DisplayFit::VerticalDeg(play_fitted), sp.fit_fill * 100.0f,
+						s.display_vfov_deg, 1.0f / frame_fit.head.yaw_scale, 1.0f / frame_fit.head.pitch_scale);
+				s.fit_logged = frame_fit.head;
+			}
+			if (smooth.event == ScreenCurve::SmoothEvent::Taken || smooth.event == ScreenCurve::SmoothEvent::TakenAtOnce)
+			{
+				s.blend_tall_min_deg = 1.0e9f;
+				s.blend_tall_max_deg = -1.0e9f;
+			}
+			if (ScreenCurve::ChangeEnded(smooth) && !split_snap.split_active)
+			{
+				const float flat_tall = DisplayFit::VerticalDeg(frame_fit.flat_shown);
+				const float curved_tall = DisplayFit::VerticalDeg(frame_fit.curved_shown);
+				const float lo = std::min({s.blend_tall_min_deg, flat_tall, curved_tall});
+				const float hi = std::max({s.blend_tall_max_deg, flat_tall, curved_tall});
+				Console.WriteLn("(VR) Screen change: %s to %s, drawn %.1f to %.1f deg tall through the blend (settled flat %.1f, "
+								"curved %.1f; display %.1f deg tall)%s.",
+					smooth.committed_curved ? "flat" : "curved", smooth.committed_curved ? "curved" : "flat", lo, hi, flat_tall,
+					curved_tall, s.display_vfov_deg,
+					(hi > std::max(flat_tall, curved_tall) + 0.05f) ? "; LARGER than both settled screens" : "");
+				s.blend_tall_min_deg = 1.0e9f;
+				s.blend_tall_max_deg = -1.0e9f;
 			}
 			const auto to_projector = [&](const XrCompositionLayerCylinderKHR& cyl, XrEyeVisibility vis, int source) {
 				if (proj_count >= 5)
@@ -3273,7 +4169,7 @@ namespace VR::XRCompositor
 				pc.radius = cyl.radius;
 				pc.central_angle = cyl.centralAngle;
 				pc.aspect_ratio = cyl.aspectRatio;
-				pc.eye_mask = (vis == XR_EYE_VISIBILITY_LEFT) ? 1u : (vis == XR_EYE_VISIBILITY_RIGHT) ? 2u : 3u;
+				pc.eye_mask = VR::OneCopyVisit::Run::ProjectorEyeMask(vis);
 				pc.source = source;
 			};
 
@@ -3330,6 +4226,32 @@ namespace VR::XRCompositor
 					cyl.radius = distance;
 					cyl.centralAngle = arc_deg * (3.14159265f / 180.0f);
 					cyl.aspectRatio = aspect;
+					if (drawn.curvature < 1.0f)
+					{
+						const ScreenCurve::BlendCylinder bc = ScreenCurve::BlendedCylinder(drawn.curvature, distance, arc_deg,
+							sp.flat_distance, frame_fit.blend_flat_height_m, aspect);
+						s.blend_tall_min_deg = std::min(s.blend_tall_min_deg, ScreenCurve::BlendTallDeg(bc, aspect));
+						s.blend_tall_max_deg = std::max(s.blend_tall_max_deg, ScreenCurve::BlendTallDeg(bc, aspect));
+						cyl.radius = bc.radius_m;
+						cyl.centralAngle = bc.central_angle_rad;
+						if (follow)
+						{
+							float bx = 0.0f, by = 0.0f, bz = bc.centre_back_m;
+							if (lag_q.has_value())
+								LagMatch::Rotate(lag_q.value(), bx, by, bz);
+							cyl.pose.position = {bx, voffset + by, bz};
+						}
+						else if (s.screen_anchor_pitch != 0.0f)
+						{
+							const DisplayFit::Placement back = DisplayFit::PlaceAhead(s.screen_anchor_yaw, s.screen_anchor_pitch, bc.centre_back_m);
+							cyl.pose.position = {s.screen_anchor_x - back.dx, s.screen_anchor_y + voffset - back.dy, s.screen_anchor_z - back.dz};
+						}
+						else
+						{
+							cyl.pose.position.x += bc.centre_back_m * ayaw_sin;
+							cyl.pose.position.z += bc.centre_back_m * ayaw_cos;
+						}
+					}
 					if (projector)
 					{
 						to_projector(cyl, vis, static_cast<int>(chain_idx));
@@ -3373,44 +4295,18 @@ namespace VR::XRCompositor
 
 			cl_split = split_snap.split_active;
 
-			const bool wp_mode = VR::WorldProjection::GsActive();
-			VR::WorldProjection::Presented wp_present;
-			bool wp_declare = false;
-			int wp_eyes = 1;
-			if (wp_mode)
-			{
-				wp_present = VR::WorldProjection::LastPresent();
-				const u32 wci = s.chains[0].ever_released ? 0u : 1u;
-				VR::WorldProjection::LayerInputs wpin;
-				wpin.present_declares = wp_present.declares;
-				wpin.split = cl_split;
-				wpin.projector = projector;
-				wpin.chain_released = s.chains[wci].ever_released;
-				wpin.copied_this_visit = cl_copy[wci] == static_cast<int>(CopyResult::Copied);
-				wpin.display_vfov_deg = s.display_vfov_deg;
-				wpin.fit = fit;
-				wpin.far_shift_ndc = wp_present.far_shift_ndc;
-				wpin.layered = layered;
-				wpin.right_copied_this_visit = cl_copy[1] == static_cast<int>(CopyResult::Copied);
-				wp_eyes = VR::WorldProjection::LayerEyes(wpin);
-				wp_declare = VR::WorldProjection::LayerDeclaresStereo(wpin);
-			}
+			const bool wp_mode = wp_plan.wp_on;
+			const bool wp_declare = wp_plan.declares;
 			wp_layer_declared = wp_declare;
 
 			s_presented_hfov_deg.store(
-				cl_split ? std::numeric_limits<float>::quiet_NaN() :
-				(wp_mode && s.display_hfov_union_deg > 0.0f) ? s.display_hfov_union_deg :
-															   DisplayFit::HorizontalDeg(ref_screen),
+				DisplayFit::PresentedHfovOf(frame_fit, cl_split, wp_mode, s.display_hfov_union_deg, glasses_route),
 				std::memory_order_relaxed);
+			const VR::SplitTransition::LayerBuild split_build = VR::SplitTransition::LayerBuildOf(s, projector, ref_screen, fit);
 			const auto make_split_layer = [&](u32 chain_idx, XrEyeVisibility vis, int viewport) {
-				const s32 full_w = static_cast<s32>(projector ? s.proj_frame_w : s.swapchain_width);
-				const s32 full_h = static_cast<s32>(projector ? s.proj_frame_h : s.swapchain_height);
-				s32 rx = static_cast<s32>(split_snap.rect_x[viewport] * full_w);
-				s32 ry = static_cast<s32>(split_snap.rect_y[viewport] * full_h);
-				s32 rw = static_cast<s32>(split_snap.rect_w[viewport] * full_w);
-				s32 rh = static_cast<s32>(split_snap.rect_h[viewport] * full_h);
-				rx += 1; ry += 1; rw -= 2; rh -= 2;
-				if (rw < 2 || rh < 2)
+				const VR::SplitTransition::CropPx crop = VR::SplitTransition::SplitLayerCropOf(split_snap, viewport, split_build);
+				const s32 rx = crop.x, ry = crop.y, rw = crop.w, rh = crop.h;
+				if (!crop.ok)
 					return;
 				const XrSwapchainSubImage sub_image = {
 					s.chains[chain_idx].swapchain, {{rx, ry}, {rw, rh}}, 0};
@@ -3490,28 +4386,146 @@ namespace VR::XRCompositor
 				layer_count++;
 			};
 
-			const bool l0 = projector ? (ScreenProjector::HasSource(0) || ScreenProjector::HasSource(2)) : s.chains[0].ever_released;
-			const bool l1 = projector ? (ScreenProjector::HasSource(1) || ScreenProjector::HasSource(3)) : s.chains[1].ever_released;
-			if (wp_declare)
+			static VR::SplitTransition::Clock s_split_tx_clock;
+			static VR::SplitTransition::Choice s_split_tx_choice = VR::SplitTransition::Choose(nullptr, 0.0, 0u);
+			if (split_snap.split_active && !s_split_tx_clock.split)
 			{
-				const u32 ci = s.chains[0].ever_released ? 0u : 1u;
-				const VR::WorldProjection::Pose& wpp = wp_present.decision.stamp.pose;
-				VR::WorldProjection::EyeView eyes[2];
-				const bool per_eye = (wp_eyes == 2) && VR::WorldProjection::DeclareEyes(wpp.view, wpp.position,
-														   wp_present.far_shift_ndc, s.wp_eye_offset, eyes);
+				const std::string tx_kind = Host::GetBaseStringSettingValue("VR", VR::SplitTransition::kKindKey, "");
+				const float tx_seconds = Host::GetBaseFloatSettingValue("VR", VR::SplitTransition::kSecondsKey, 0.0f);
+				s_split_tx_choice = VR::SplitTransition::Choose(tx_kind.c_str(), tx_seconds, 0u);
+				if (!tx_kind.empty())
+					Console.WriteLn("(VR) Split transition: %s (%s), %.2f s%s.", s_split_tx_choice.sk.kind->name,
+						s_split_tx_choice.sk.reason, s_split_tx_choice.duration_s > 0.0 ? s_split_tx_choice.duration_s :
+						s_split_tx_choice.sk.kind->default_duration_s, projector ? ", the projector keeps the cut" : "");
+			}
+			const VR::SplitTransition::Frame tx_frame = VR::SplitTransition::MakeFrame(split_snap,
+				VR::SplitTransition::FrameInOf(split_build, static_cast<s64>(fs.predictedDisplayTime)));
+			VR::SplitTransition::Plan tx_plan;
+			tx_plan = VR::SplitTransition::Step(s_split_tx_clock, s_split_tx_choice, tx_frame);
+			static bool s_split_tx_card_logged = false;
+			if (!split_snap.split_active)
+				s_split_tx_card_logged = false;
+			const auto make_tx_layer = [&](u32 chain_idx, XrEyeVisibility vis, const sk_trans_layer& tl) {
+				if (tl.kind != SK_TRANS_LAYER_SCREEN)
+				{
+					if (!s_split_tx_card_logged)
+					{
+						s_split_tx_card_logged = true;
+						Console.WriteLn("(VR) Split transition: the PLAYER card is not drawn in this build.");
+					}
+					return;
+				}
+				if (tl.rect_px[2] < 2 || tl.rect_px[3] < 2 || !(tl.aspect > 0.0))
+					return;
+				const XrSwapchainSubImage sub_image = {s.chains[chain_idx].swapchain,
+					{{tl.rect_px[0], tl.rect_px[1]}, {tl.rect_px[2], tl.rect_px[3]}}, 0};
+				const float tl_aspect = static_cast<float>(tl.aspect);
+				const float dy = static_cast<float>(tl.pose_dy_m);
+				const float yaw = follow ? 0.0f : s.screen_anchor_yaw;
+				const XrQuaternionf tq = {0.0f, std::sin(yaw * 0.5f), 0.0f, std::cos(yaw * 0.5f)};
+				const float mirror_width = height * aspect;
+				if (curved_geometry)
+				{
+					XrCompositionLayerCylinderKHR& cyl = cyls[layer_count];
+					cyl.layerFlags = 0;
+					cyl.space = layer_space;
+					cyl.eyeVisibility = vis;
+					cyl.subImage = sub_image;
+					cyl.pose.orientation = tq;
+					cyl.pose.position = follow ? XrVector3f{0.0f, voffset + dy, 0.0f} :
+												 XrVector3f{s.screen_anchor_x, s.screen_anchor_y + voffset + dy, s.screen_anchor_z};
+					cyl.radius = distance;
+					cyl.centralAngle = arc_deg * (3.14159265f / 180.0f);
+					cyl.aspectRatio = tl_aspect;
+					layers[layer_count] = reinterpret_cast<const XrCompositionLayerBaseHeader*>(&cyl);
+				}
+				else
+				{
+					XrCompositionLayerQuad& quad = quads[layer_count];
+					const float ysin = std::sin(yaw);
+					const float ycos = std::cos(yaw);
+					quad.layerFlags = 0;
+					quad.space = layer_space;
+					quad.eyeVisibility = vis;
+					quad.subImage = sub_image;
+					quad.pose.orientation = tq;
+					quad.pose.position = follow ? XrVector3f{-distance * ysin, voffset + dy, -distance * ycos} :
+												  XrVector3f{s.screen_anchor_x - distance * ysin, s.screen_anchor_y + voffset + dy,
+													  s.screen_anchor_z - distance * ycos};
+					quad.size = {mirror_width, mirror_width / tl_aspect};
+					layers[layer_count] = reinterpret_cast<const XrCompositionLayerBaseHeader*>(&quad);
+				}
+				layer_count++;
+			};
+			const auto split_layer_tx = [&](u32 chain_idx, XrEyeVisibility vis, int requested_viewport) {
+				VR::SplitTransition::DrawViewport(tx_plan, split_snap, requested_viewport,
+					[&](int viewport) {
+						make_split_layer(chain_idx, vis, viewport);
+					},
+					[&] {
+						for (int i = 0; i < tx_plan.out.n_layers; i++)
+							make_tx_layer(chain_idx, vis, tx_plan.out.layer[i]);
+					});
+			};
+
+			const VR::WorldProjection::DeclaredLayer* wp_submit = wp_out.wp_submit ? &wp_out.wp_layer : nullptr;
+			const bool per_eye = wp_out.per_eye;
+			const VR::WorldProjection::Pose& wpp = wp_present.decision.stamp.pose;
+			const bool l0 = wp_out.l0;
+			const bool l1 = wp_out.l1;
+			SeatScreen::Screen cast_screen;
+			if (VR::SeatCastArmed())
+			{
+				SeatScreen::DescribeInputs di;
+				di.arc_deg = curved_arc_deg;
+				di.height_m = sp.height;
+				const ScreenCurve::Mode described_mode =
+					(split_snap.split_active && !curved_geometry) ? ScreenCurve::Mode::Flat : mode;
+				di.distance_m = ScreenCurve::SizeOfShape(described_mode != ScreenCurve::Mode::Flat, curved_arc_deg,
+					ScreenCurve::ScreenSizes{sp.distance, sp.arc_deg, sp.flat_distance, sp.height}).distance_m;
+				di.voffset_m = sp.voffset;
+				di.aspect = aspect;
+				di.follow_head = sp.follow_head;
+				di.curve_fallback = sp.curve_fallback;
+				di.force_fallback = sp.force_fallback;
+				di.primary_mode = described_mode;
+				di.primary_cylinder = XRSession::HasCylinderLayer();
+				di.curvature = split_snap.split_active ? 1.0f : drawn.curvature;
+				di.flat_distance_m = sp.flat_distance;
+				di.shown.wp_declared = wp_declare;
+				di.shown.wp_eyes = (wp_submit && wp_submit->chain[0] != wp_submit->chain[1]) ? 2 : 1;
+				di.shown.split_active = split_snap.split_active;
+				di.shown.stereo = stereo;
+				di.shown.split_stereo_on = split_snap.stereo_on;
+				di.shown.l0 = l0;
+				di.shown.l1 = l1;
+				const SeatScreen::Screen screen = SeatScreen::Describe(di);
+				cast_screen = screen;
+				const SeatScreen::Screen& sent = screen;
+				SeatCastFromFrame(current, layered, split_snap, l0 || l1, aspect, sent,
+					projector ? s.proj_frame_w : s.swapchain_width, projector ? s.proj_frame_h : s.swapchain_height);
+			}
+			if (wp_submit)
+			{
 				for (u32 v = 0; v < 2; v++)
 				{
 					XrCompositionLayerProjectionView& pv = wp_views[v];
-					const VR::WorldProjection::DeclaredView& dv = per_eye ? eyes[v].view : wpp.view;
-					const float* pos = per_eye ? eyes[v].position : wpp.position;
-					const u32 chain = per_eye ? VR::WorldProjection::EyeChain(v) : ci;
+					const VR::WorldProjection::DeclaredView& dv = wp_submit->eye[v].view;
+					const float* pos = wp_submit->eye[v].position;
+					const u32 chain = wp_submit->chain[v] & 1u;
 					pv.pose.orientation = {dv.orientation.x, dv.orientation.y, dv.orientation.z, dv.orientation.w};
 					pv.pose.position = {pos[0], pos[1], pos[2]};
 					pv.fov = {std::atan(dv.tan_left), std::atan(dv.tan_right), std::atan(dv.tan_up), std::atan(dv.tan_down)};
 					pv.subImage = {s.chains[chain].swapchain,
 						{{0, 0}, {static_cast<s32>(s.swapchain_width), static_cast<s32>(s.swapchain_height)}}, 0};
-					s.wp_st_fov[v * 2 + 0] = pv.fov.angleLeft * (180.0f / 3.14159265358979323846f);
-					s.wp_st_fov[v * 2 + 1] = pv.fov.angleRight * (180.0f / 3.14159265358979323846f);
+				}
+			}
+			if (wp_submit && wp_declare)
+			{
+				for (u32 v = 0; v < 2; v++)
+				{
+					s.wp_st_fov[v * 2 + 0] = wp_views[v].fov.angleLeft * (180.0f / 3.14159265358979323846f);
+					s.wp_st_fov[v * 2 + 1] = wp_views[v].fov.angleRight * (180.0f / 3.14159265358979323846f);
 				}
 				const float half = 0.5f * (wpp.view.tan_right - wpp.view.tan_left);
 				const float dx = s.wp_eye_offset[1][0] - s.wp_eye_offset[0][0];
@@ -3522,8 +4536,6 @@ namespace VR::XRCompositor
 				s.wp_st_shift = per_eye ? wp_present.far_shift_ndc * half : 0.0f;
 				s.wp_st_ipd_mm = ipd_m * 1000.0f;
 				s.wp_st_dphys = per_eye ? VR::WorldProjection::ConvergenceDistanceM(ipd_m, wp_present.far_shift_ndc, half) : 0.0f;
-				if (per_eye)
-					s.wp_pairs++;
 				if (per_eye && !s.wp_declared_logged)
 				{
 					s.wp_declared_logged = true;
@@ -3537,59 +4549,51 @@ namespace VR::XRCompositor
 						wp_views[1].fov.angleUp * kDeg, wp_views[1].fov.angleDown * kDeg, s.wp_eye_fov[1][0],
 						s.wp_eye_fov[1][1], s.wp_eye_fov[1][2], s.wp_eye_fov[1][3]);
 				}
+			}
+			const u32 wp_screen_from = layer_count;
+			const auto wpb_projection = [&](const VR::WorldProjection::DeclaredLayer& wp_layer_planned) {
+				if (wp_layer_planned.chain[0] != wp_layer_planned.chain[1])
+					s.wp_pairs++;
 				wp_layer.layerFlags = 0;
 				wp_layer.space = XRSession::GetSpace();
 				wp_layer.viewCount = 2;
 				wp_layer.views = wp_views;
 				layers[layer_count++] = reinterpret_cast<const XrCompositionLayerBaseHeader*>(&wp_layer);
-			}
-			else if (split_snap.split_active && (l0 || l1))
-			{
-				if (VR::SeatCastArmed() && current)
-				{
-					const int ovp = 1 - split_snap.local_view;
-					GSTexture* src = current;
-					const s32 full_w = static_cast<s32>(src->GetWidth());
-					const s32 full_h = static_cast<s32>(src->GetHeight());
-					const GSVector4i crop(
-						static_cast<int>(split_snap.rect_x[ovp] * full_w),
-						static_cast<int>(split_snap.rect_y[ovp] * full_h),
-						static_cast<int>((split_snap.rect_x[ovp] + split_snap.rect_w[ovp]) * full_w),
-						static_cast<int>((split_snap.rect_y[ovp] + split_snap.rect_h[ovp]) * full_h));
-					SeatCastReadback(src, crop, true);
-				}
-				const bool split_stereo = stereo && split_snap.stereo_on && l0 && l1;
-				for (int vp = 0; vp < 2; vp++)
-				{
-					if (split_snap.mode == 2 && vp != split_snap.local_view)
-						continue;
-					if (split_stereo)
-					{
-						make_split_layer(0, XR_EYE_VISIBILITY_LEFT, vp);
-						make_split_layer(1, XR_EYE_VISIBILITY_RIGHT, vp);
-					}
-					else
-					{
-						make_split_layer(l0 ? 0 : 1, XR_EYE_VISIBILITY_BOTH, vp);
-					}
-				}
-			}
-			else if (stereo && l0 && l1)
-			{
-				make_layer(0, XR_EYE_VISIBILITY_LEFT);
-				make_layer(1, XR_EYE_VISIBILITY_RIGHT);
-			}
-			else if (l0 || l1)
-			{
-				make_layer(l0 ? 0 : 1, XR_EYE_VISIBILITY_BOTH);
-			}
-
-			if (projector && !wp_declare)
-			{
+			};
+			const auto wpb_split_begin = [&]() {
+			};
+			const auto wpb_projector_draw = [&]() {
 				if (ScreenProjector::Present(layer_space, fs.predictedDisplayTime, proj_cyls, proj_count, s.proj_frame) &&
 					layer_count < kPlanCapacity)
 				{
 					layers[layer_count++] = reinterpret_cast<const XrCompositionLayerBaseHeader*>(&s.proj_frame.layer);
+				}
+			};
+			auto wp_sink = VR::OneCopyVisit::MakeSink(wpb_projection, make_layer, wpb_split_begin, split_layer_tx, wpb_projector_draw);
+			VR::OneCopyVisit::Run::EmitLayers(wp_out, wp_sink);
+			wp_screen_layers = VR::OneCopyVisit::Run::ScreenLayers(wp_out, wp_screen_from, layer_count);
+
+			if (VR::SeatCastArmed())
+			{
+				SeatScreen::LineFacts facts = SeatScreen::PrimaryFacts(cast_screen);
+				const float base_y = follow ? 0.0f : s.screen_anchor_y;
+				const bool p1_screen = !cl_split && !wp_declare && !wp_submit;
+				if (p1_screen && projector && proj_count > 0)
+					SeatScreen::FactsFromCylinder(facts, proj_cyls[0].radius, proj_cyls[0].central_angle,
+						proj_cyls[0].aspect_ratio, proj_cyls[0].pose.position.y - base_y);
+				else if (p1_screen && curved && !projector && wp_screen_layers > 0)
+					SeatScreen::FactsFromCylinder(facts, cyls[0].radius, cyls[0].centralAngle, cyls[0].aspectRatio,
+						cyls[0].pose.position.y - base_y);
+				else if (p1_screen && !curved && !projector && wp_screen_layers > 0)
+					SeatScreen::FactsFromQuad(facts, quads[0].size.width, quads[0].size.height,
+						quads[0].pose.position.x - (follow ? 0.0f : s.screen_anchor_x), quads[0].pose.position.y - base_y,
+						quads[0].pose.position.z - (follow ? 0.0f : s.screen_anchor_z), quads[0].pose.orientation.x,
+						quads[0].pose.orientation.y, quads[0].pose.orientation.z, quads[0].pose.orientation.w, sp.voffset);
+				std::string line = SeatScreen::FormatLine("player 1", facts);
+				if (SeatScreen::ShowsSomething(facts) && line != s.cast_screen_line)
+				{
+					Console.WriteLn("(VR) Shared screen: %s", line.c_str());
+					s.cast_screen_line = std::move(line);
 				}
 			}
 		}
@@ -3597,23 +4601,29 @@ namespace VR::XRCompositor
 		if (VR::WorldProjection::GsActive())
 		{
 			const VR::WorldProjection::Presented wpl = VR::WorldProjection::LastPresent();
-			const bool declared = wp_layer_declared;
-			(declared ? s.wp_declared : s.wp_flat)++;
-			if (declared)
+			VR::OneCopyVisit::Run::CountVisit(s.wpc, wp_out, wp_screen_layers);
+			if (wp_layer_declared)
 				s.wp_head.Add(wpl.decision.stamp.pose);
-			if (s.wp_declared + s.wp_flat >= 300)
+			if (VR::OneCopyVisit::Run::WindowFull(s.wpc))
 			{
 				Console.WriteLn("(VR) world projection: %u of the last %u presents declared (projection layer), %u on "
 								"the screen; last: src=%d age=%llu declares=%d. head check: %u of %u declared within "
 								"%.2f deg, worst %.4f deg.",
-					s.wp_declared, s.wp_declared + s.wp_flat, s.wp_flat, static_cast<int>(wpl.decision.source),
+					s.wpc.declared, s.wpc.Presents(), s.wpc.flat, static_cast<int>(wpl.decision.source),
 					static_cast<unsigned long long>(wpl.decision.age), wpl.declares ? 1 : 0, s.wp_head.within,
 					s.wp_head.checked, VR::WorldProjection::kHeadCheckToleranceDeg, s.wp_head.worst);
+				if (s.wp_head.fitted && s.wp_head.at_limit > 0)
+					Console.WriteLn("(VR) world projection glasses fit: %u presents at the game's own camera limit (the head "
+									"further than the game turns); not in the head check.", s.wp_head.at_limit);
 				Console.WriteLn("(VR) wp stereo: eyes=%d shift=%.5f fovL=[%.2f,%.2f] fovR=[%.2f,%.2f] ipd=%.1f dphys=%.3f "
 								"pairs=%u of %u cant=%.3f",
 					s.wp_st_eyes, s.wp_st_shift, s.wp_st_fov[0], s.wp_st_fov[1], s.wp_st_fov[2], s.wp_st_fov[3],
-					s.wp_st_ipd_mm, s.wp_st_dphys, s.wp_pairs, s.wp_declared, s.wp_eye_cant_deg);
-				s.wp_declared = s.wp_flat = 0;
+					s.wp_st_ipd_mm, s.wp_st_dphys, s.wp_pairs, s.wpc.declared, s.wp_eye_cant_deg);
+				Console.WriteLn("(VR) wp copies: presents=%u chains=%u ring=%u both=%u declaring=%u fresh=%u held=%u "
+								"nopicture=%u screen_on_declaring=%u primed=%u blank_world=%u screen_on_world=%u",
+					s.wpc.Presents(), s.wpc.chains, s.wpc.ring, s.wpc.both, s.wpc.declaring, s.wpc.fresh, s.wpc.held,
+					s.wpc.nopicture, s.wpc.screen_on_declaring, s.wpc.primed, s.wpc.blank_world, s.wpc.screen_on_world);
+				VR::OneCopyVisit::Run::ResetWindow(s.wpc);
 				s.wp_pairs = 0;
 				s.wp_head.Reset();
 			}
@@ -3622,7 +4632,7 @@ namespace VR::XRCompositor
 
 		bool ui_test_switch = false;
 		s.ui_imgui = !ui_test_switch;
-		const bool ui_on = !force_zero_layers;
+		const bool ui_on = wp_ov.ui;
 		u32 lever_capacity = kPlanCapacity;
 		UiPanel::LayerPlan ui_plan;
 		u32 ui_capacity = kPlanCapacity;
@@ -3637,7 +4647,7 @@ namespace VR::XRCompositor
 			ui_plan = UiPanel::PlanLayers(rq, ui_capacity);
 			lever_capacity = std::min(ui_capacity, layer_count + ui_plan.levers);
 		}
-		if (!force_zero_layers)
+		if (wp_ov.levers)
 			BuildLeverLayers(lever_quads, layers, layer_count, lever_capacity, cl_split, wait_budget);
 		u32 vrui_n = 0;
 		if (ui_on && ui_plan.member_panels > 0)
@@ -3668,7 +4678,7 @@ namespace VR::XRCompositor
 		}
 		(void)vrui_n;
 
-		if (!force_zero_layers)
+		if (wp_ov.hands)
 			BuildNearFieldLayer(&nf_layer, nf_views, layers, layer_count, kLayerCapacity, fs.predictedDisplayTime, wait_budget);
 
 		XrFrameEndInfo ei = {XR_TYPE_FRAME_END_INFO};
@@ -3676,8 +4686,18 @@ namespace VR::XRCompositor
 		ei.environmentBlendMode = XR_ENVIRONMENT_BLEND_MODE_OPAQUE;
 		ei.layerCount = layer_count;
 		ei.layers = layer_count ? layers : nullptr;
+		static VR::SnapTurnFade::LayerScale<XrCompositionLayerBaseHeader, XrCompositionLayerColorScaleBiasKHR, kLayerCapacity> s_snap_fade;
+		const float snap_fade_level = s.snap_fade_on ? VR::SnapTurnFade::SeatLevel(0, FrameStatsNowNs()) : 1.f;
+		if (s_snap_fade.Attach(layers, layer_count, snap_fade_level, XR_TYPE_COMPOSITION_LAYER_COLOR_SCALE_BIAS_KHR) > 0)
+			Console.WriteLn("(VR) SnapTurnFade: seat 1 scale=%.3f layers=%u t=%lld.", snap_fade_level, layer_count,
+				static_cast<long long>(ei.displayTime));
 
+		if (wp_out.cl_copy[0] > static_cast<int>(CopyResult::Copied) || wp_out.cl_copy[1] > static_cast<int>(CopyResult::Copied))
+			s.frame_stats.OnStale();
+		s.frame_stats.OnEndCall(FrameStatsNowNs());
 		res = xrEndFrame(session, &ei);
+		s_snap_fade.Detach();
+		s.frame_stats.OnEndReturn(FrameStatsNowNs(), layer_count);
 		RecordFrameCall(res, "xrEndFrame");
 		if (XR_FAILED(res) && !s.warned_endframe)
 		{
@@ -3691,6 +4711,7 @@ namespace VR::XRCompositor
 	{
 		if (!s.initialized)
 			return;
+		VR::SnapTurnFade::Seat(0).SetCanFade(false);
 
 		s.pacer_exit.store(true, std::memory_order_release);
 
@@ -3749,21 +4770,7 @@ namespace VR::XRCompositor
 		VrUiPanel::Runtime::Shutdown(!pacer_abandoned);
 		DestroyNearField(!pacer_abandoned);
 
-		for (auto& chain : s.chains)
-		{
-			if (chain.swapchain != XR_NULL_HANDLE)
-			{
-				if (!pacer_abandoned)
-					xrDestroySwapchain(chain.swapchain);
-				chain.swapchain = XR_NULL_HANDLE;
-			}
-			chain.images.clear();
-			chain.ever_released = false;
-		}
-		s.swapchain_width = 0;
-		s.swapchain_height = 0;
-		s.source_width = 0;
-		s.source_height = 0;
+		ShutdownChains(pacer_abandoned);
 		if (vk_alive)
 			delete s.clamp_rt;
 		s.clamp_rt = nullptr;
@@ -3814,6 +4821,40 @@ namespace VR::XRCompositor
 
 		Console.WriteLn("(VR) Compositor shut down.");
 	}
+
+	static void GameEndDrop()
+	{
+		GameEndChains();
+		DropClampTarget();
+		if (ScreenProjector::IsInitialized())
+			ScreenProjector::Shutdown();
+		s.lag_follower = LagMatch::Follower{};
+		s.shape_smoother = ScreenCurve::ShapeSmoother{};
+		s.blend_tall_min_deg = 1.0e9f;
+		s.blend_tall_max_deg = -1.0e9f;
+		Console.WriteLn("(VR) wp window: the closed game's partial window (%u presents, %u declared) is dropped; the "
+							"next game counts its own.",
+				s.wpc.Presents(), s.wpc.declared);
+		VR::OneCopyVisit::Run::ResetWindow(s.wpc);
+		s.wp_pairs = 0;
+		s.wp_head.Reset();
+		if (const std::uint32_t entered = DisplayFit::GlassesRouteEntries(); entered > 0)
+			Console.WriteLn("(VR) glasses route: entered %u times since the emulator started.", entered);
+	}
+
+
+	void DropScreenLayer()
+	{
+		if (!s.initialized)
+			return;
+		if (s.present_thread != std::thread::id{} && std::this_thread::get_id() != s.present_thread)
+		{
+			Console.Error("(VR) Game ended: the screen layer's drop ran OFF the GS thread (the thread that presents); it must "
+						  "be queued there (VMManager::Shutdown's steps).");
+			pxAssertMsg(false, "XRCompositor::DropScreenLayer off the GS thread");
+		}
+		GameEndDrop();
+	}
 #else
 	bool Initialize()
 	{
@@ -3824,14 +4865,17 @@ namespace VR::XRCompositor
 	void Shutdown() {}
 
 	void EndOfFrame(GSTexture* , u32 ) {}
+
+	void DropScreenLayer() {}
 #endif
 
 	void UpdateScreenParams(float distance_m, float height_m, float arc_deg, float vertical_offset_m,
-		bool follow_head, float fit_fill)
+		bool follow_head, float fit_fill, float flat_distance_m)
 	{
 		std::lock_guard<std::mutex> lock(s_screen_mutex);
 		s_screen_params.fit_fill = fit_fill;
 		s_screen_params.distance = distance_m;
+		s_screen_params.flat_distance = (flat_distance_m > 0.0f) ? flat_distance_m : distance_m;
 		s_screen_params.height = height_m;
 		s_screen_params.arc_deg = arc_deg;
 		s_screen_params.voffset = vertical_offset_m;
@@ -3855,10 +4899,60 @@ namespace VR::XRCompositor
 #endif
 	}
 
+	void UpdateGlassesWorldFit(bool on)
+	{
+		std::lock_guard<std::mutex> lock(s_screen_mutex);
+		s_screen_params.glasses_world_fit = on;
+	}
+
 	void UpdateScreenAspectRule(bool follow_patch_aspect)
 	{
 		std::lock_guard<std::mutex> lock(s_screen_mutex);
 		s_screen_params.follow_patch_aspect = follow_patch_aspect;
+	}
+
+	void UpdateScreenShape(std::optional<ScreenCurve::Shape> game_page, ScreenCurve::Shape global)
+	{
+		std::lock_guard<std::mutex> lock(s_screen_mutex);
+		s_screen_params.game_shape = game_page;
+		s_screen_params.global_shape = global;
+	}
+
+	void PublishProfileShape(std::optional<ScreenCurve::Shape> shape, int scene_rule, bool from_scene_entry, std::string_view scene_label,
+		std::optional<ScreenCurve::Shape> whole_game)
+	{
+		{
+			std::lock_guard<std::mutex> lock(s_screen_mutex);
+			s_screen_params.profile_scene_label.assign(scene_label.data(), scene_label.size());
+		}
+		const s32 code = !shape.has_value() ? 0xFF : (shape.value() == ScreenCurve::Shape::Curved ? 1 : 0);
+		const s32 rule = (std::min(std::max(scene_rule, -1), 0xFFFE) + 1) << 8;
+		const s32 whole = !whole_game.has_value() ? 0 : (whole_game.value() == ScreenCurve::Shape::Curved ? 2 : 1);
+		s_profile_shape.store(code | rule | (whole << 24) | ((shape.has_value() && from_scene_entry) ? (1 << 30) : 0),
+			std::memory_order_release);
+	}
+
+	void UpdateShapeHold(std::optional<int> profile_hold_ms)
+	{
+		const int ms = profile_hold_ms.has_value() ? std::clamp(profile_hold_ms.value(), 0, ScreenCurve::kShapeHoldMsMax) :
+		                                             ScreenCurve::kShapeHoldMsDefault;
+		const s32 v = ms | (profile_hold_ms.has_value() ? (1 << 16) : 0);
+		static std::atomic<bool> s_hold_logged{false};
+		if (s_shape_hold.exchange(v, std::memory_order_acq_rel) != v || !s_hold_logged.exchange(true))
+			Console.WriteLn("(VR) Screen shape hold: %d ms (%s); blend %d ms.", ms,
+				profile_hold_ms.has_value() ? "the profile's screen.shapeHoldMs" : "the default", ScreenCurve::kShapeBlendMsDefault);
+	}
+
+	void PublishProjectionShape(std::optional<ScreenCurve::Shape> fallback, int override_index, ScreenCurve::Shape override_shape)
+	{
+		s32 v = 0;
+		if (fallback.has_value())
+		{
+			v = (fallback.value() == ScreenCurve::Shape::Curved) ? 2 : 1;
+			if (override_index >= 0)
+				v |= ((override_shape == ScreenCurve::Shape::Curved) ? 4 : 0) | ((std::min(override_index, 0xFFFE) + 1) << 8);
+		}
+		s_projection_shape.store(v, std::memory_order_release);
 	}
 
 	void UpdateScreenCurve(ScreenCurve::Fallback fallback, ScreenCurve::Force force, float projector_supersample,
@@ -3873,6 +4967,12 @@ namespace VR::XRCompositor
 
 	void RequestScreenReanchor()
 	{
+		s_reanchor_requested.store(true, std::memory_order_release);
+	}
+
+	void RequestScreenReanchorBy(int asker)
+	{
+		s_reanchor_asker.store(asker, std::memory_order_release);
 		s_reanchor_requested.store(true, std::memory_order_release);
 	}
 
@@ -3896,10 +4996,6 @@ namespace VR::XRCompositor
 		return s_reanchor_requested.load(std::memory_order_acquire);
 	}
 
-	void ClearReanchorRequestForTest()
-	{
-		s_reanchor_requested.store(false, std::memory_order_release);
-	}
 
 	void ReanchorHead(HeadPose::Snapshot* head, bool* position_valid)
 	{

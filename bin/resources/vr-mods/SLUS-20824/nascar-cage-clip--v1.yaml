@@ -10,15 +10,9 @@ SLUS-20824:
     version: "1"
     crcs: [0x612542D0]
     enabled: true
-    # It changes only this machine's picture, so it may run in a networked match.
     netplay:
-      effect: local
+      effect: screen_only
       runs_in: [offline, lan, online]
-    # The cockpit cage is drawn by VU1 entry 0x1158 of program 0x0036C260, which never clips:
-    # geometry behind the eye comes out mirrored once the view turns (head look, or any camera
-    # inside the cabin). CAGE (155 instructions at micro 0x3738, unused by the game) builds the same
-    # strip with the game's own routines and hands the triangles that cross the eye plane or the
-    # guard box to the game's own clipper (0x2D50). Straight ahead it draws exactly what 0x1158 draws.
     guards:
       - { address: 0x0022733C, equals: 0x3C020038, width: 4 }
       - { address: 0x00227344, equals: 0x24424C28, width: 4 }
@@ -79,7 +73,6 @@ SLUS-20824:
           0x38020000, 0x000002FF, 0x5A000FE7, 0x000002FF, 0x80024A75, 0x000002FF, 0x800A4A74, 0x000002FF,
           0x800800F2, 0x000002FF, 0x40000629, 0x000002FF, 0x8000033C, 0x000002FF]
     ee:
-      # the cockpit pass-1 entry table 0x00384C28 (types 0-2 and 4-6): 0x1158 -> CAGE
       - { address: 0x00384C28, value: 0x00003738, original: 0x00001158 }
       - { address: 0x00384C2C, value: 0x00003738, original: 0x00001158 }
       - { address: 0x00384C30, value: 0x00003738, original: 0x00001158 }

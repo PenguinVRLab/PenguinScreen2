@@ -1,9 +1,11 @@
 <#
 PenguinScreen2 - Windows VR session launcher.
 
-Starts the VR build (pcsx2-qt-vr.exe, beside this script) with VR ARMED
+Starts pscreen2-qt.exe (beside this script; VR is built into it) with VR ARMED
 EXPLICITLY for this one launch (--vr). Nothing else arms VR: no environment
-variable, no setting. The flat pcsx2-qt.exe is never touched by this script.
+variable, no setting. Started any other way, pscreen2-qt.exe plays on a monitor
+with VR off. (A pscreen2-qt-vr.exe beside this script, from an older build, is
+started instead when present.)
 
 SteamVR is the only supported OpenXR runtime on Windows. The emulator speaks
 OpenXR, so the loader binds whatever runtime is active: XR_RUNTIME_JSON when
@@ -11,7 +13,7 @@ that variable is set, otherwise HKLM\SOFTWARE\Khronos\OpenXR\1\ActiveRuntime
 (64-bit view). This script reads the same thing the loader will, names the
 runtime it finds, and WARNS - it does not refuse - when it is not SteamVR, so
 an unsupported runtime is a visible choice rather than a silent surprise. To
-make SteamVR the active runtime: SteamVR -> Settings -> Developer -> "Set
+make SteamVR the active runtime: SteamVR, then Settings, then Developer, then "Set
 SteamVR as OpenXR runtime".
 
     launch-vr-session.ps1 [game path] [emulator arguments...]
@@ -35,13 +37,14 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-$VrExe = 'pcsx2-qt-vr.exe'
+$VrExe = 'pscreen2-qt-vr.exe'
+if (-not (Test-Path -LiteralPath (Join-Path $PSScriptRoot $VrExe)) -and
+    (Test-Path -LiteralPath (Join-Path $PSScriptRoot 'pscreen2-qt.exe'))) {
+    $VrExe = 'pscreen2-qt.exe'
+}
 $RegSubKey = 'SOFTWARE\Khronos\OpenXR\1'
 
 function Get-OpenXrRuntimeName {
-    # The manifest's own runtime.name when the file is readable; otherwise the
-    # best guess the path allows. Known vendors are named so the warning says
-    # what was found, not just "not SteamVR".
     param([string]$Path)
     if ($Path -and (Test-Path -LiteralPath $Path)) {
         try {
@@ -61,7 +64,6 @@ function Get-OpenXrRuntimeName {
 }
 
 function Test-OpenXrRuntime {
-    # Kind: steamvr | other | none. The decision the warning hangs on.
     param([string]$Path)
     if (-not $Path) {
         return [pscustomobject]@{ Kind = 'none'; Name = ''; Path = '' }
@@ -73,10 +75,6 @@ function Test-OpenXrRuntime {
 }
 
 function Read-ActiveRuntime {
-    # What the OpenXR loader will bind, in the loader's own order: the
-    # XR_RUNTIME_JSON override first, then the 64-bit registry view. The
-    # explicit Registry64 view matters: a 32-bit PowerShell is otherwise
-    # redirected to WOW6432Node, where no runtime registers itself.
     if ($env:XR_RUNTIME_JSON) {
         return [pscustomobject]@{ Path = [string]$env:XR_RUNTIME_JSON
                                   Source = 'XR_RUNTIME_JSON (environment; the loader obeys it before the registry)' }
@@ -97,8 +95,6 @@ function Read-ActiveRuntime {
 }
 
 function Format-CommandArg {
-    # One argument, quoted the way the Windows command line expects when it
-    # carries spaces or quotes; untouched otherwise.
     param([string]$Arg)
     if ($Arg -match '[\s"]') { return '"' + ($Arg -replace '"', '\"') + '"' }
     return $Arg
@@ -110,8 +106,6 @@ function Wait-ForEnter {
     try { [void](Read-Host "$Why Press Enter to close") } catch { }
 }
 
-# Test hook: classify a manifest path and exit. Lets the decision be checked
-# without a registry, a headset, or SteamVR installed.
 if ($PSBoundParameters.ContainsKey('Probe')) {
     $r = Test-OpenXrRuntime -Path $Probe
     Write-Output ("KIND={0} NAME={1}" -f $r.Kind, $r.Name)
@@ -120,8 +114,8 @@ if ($PSBoundParameters.ContainsKey('Probe')) {
 
 $exe = if ($Exe) { $Exe } else { Join-Path $PSScriptRoot $VrExe }
 if (-not (Test-Path -LiteralPath $exe)) {
-    Write-Host "!! $VrExe not found beside this script ($PSScriptRoot)."
-    Write-Host "!! This launcher starts the VR build only; it does not run pcsx2-qt.exe."
+    Write-Host "!! $(if ($Exe) { $Exe } else { 'pscreen2-qt.exe' }) not found beside this script ($PSScriptRoot)."
+    Write-Host "!! This launcher needs pscreen2-qt.exe, the program in the PenguinScreen2 Windows download, beside it."
     Wait-ForEnter -Why 'Nothing was launched.'
     exit 1
 }
@@ -137,23 +131,19 @@ switch ($runtime.Kind) {
         Write-Host "!! WARNING: the active OpenXR runtime is '$($runtime.Name)'"
         Write-Host "!!          ($($runtime.Path)), read from $($active.Source)."
         Write-Host "!! SteamVR is the only supported runtime for this build. Other runtimes may"
-        Write-Host "!! start. To switch: SteamVR -> Settings ->"
-        Write-Host "!! Developer -> 'Set SteamVR as OpenXR runtime'. Continuing anyway."
+        Write-Host "!! start. To switch: in SteamVR open Settings, then"
+        Write-Host "!! Developer, then 'Set SteamVR as OpenXR runtime'. Continuing anyway."
     }
     'none' {
         Write-Host "!! WARNING: no active OpenXR runtime is registered"
         Write-Host "!!          ($($active.Source) is missing)."
-        Write-Host "!! Install SteamVR and set it as the OpenXR runtime (SteamVR -> Settings ->"
+        Write-Host "!! Install SteamVR and set it as the OpenXR runtime (in SteamVR: Settings, then"
         Write-Host "!! Developer). Without a runtime the game runs flat. Continuing anyway."
     }
 }
 
 if ($CheckOnly) { exit 0 }
 
-# --vr is the one and only thing that arms VR, per launch. Everything the
-# user passed follows it, quoted per argument. The emulator is a GUI process,
-# so a plain call would return at once with no exit code: wait for it and
-# hand its exit code back to the .bat / the caller.
 $extra = @()
 if ($GameArgs) { $extra = @($GameArgs) }
 $argLine = (@('--vr') + $extra | ForEach-Object { Format-CommandArg -Arg $_ }) -join ' '

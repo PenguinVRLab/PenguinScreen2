@@ -1,0 +1,69 @@
+# SPDX-FileCopyrightText: 2026 Patrick Carey <patrickfcarey@gmail.com>
+# SPDX-License-Identifier: CC-BY-NC-4.0
+# Original vr-mods DATA (not GPL program code; not derived from PCSX2 or any game). Non-commercial
+# use/share/adapt with attribution; COMMERCIAL RIGHTS RESERVED. See vr-mods/LICENSE.md.
+# About, not of (vr-mods/LICENSE.md, "Not ours"): the 60 fps behaviour is the [60 FPS] section of
+# SLUS-20552_248E6126.pnach by Snake356, in the community patches archive that ships with the emulator
+# (resources/patches.zip; see patches.LICENSE.txt beside it). This entry switches that section on and carries
+# none of its words; without patches.zip it does not apply.
+SLUS-20552:
+  - name: "60 fps"
+    description: "Runs the game at 60 frames per second, with its clock at normal speed."
+    origin: PenguinVR
+    kind: fix
+    version: "4"
+    crcs: [0x248E6126]
+    enabled: true
+    patches: ["60 FPS"]
+    settings:
+      eeCycleRate: 1
+    netplay:
+      effect: respecting
+      runs_in: [offline]
+    guards:
+      - { address: 0x002A3950, equals: 0x44050800, width: 4 }
+      - { address: 0x002A3954, equals: 0x10000008, width: 4 }
+      - { address: 0x002A39E8, equals: 0x44050800, width: 4 }
+      - { address: 0x002A39EC, equals: 0x10000008, width: 4 }
+      - { address: 0x002A391C, equals: 0x3C034890, width: 4 }
+    ee:
+      - { address: 0x002A394C, value: 0x0803C900, original: 0x46000864 }
+      - { address: 0x002A39E4, value: 0x0803C920, original: 0x46000864 }
+      - { address: 0x000F2400, value: 0x3C08000F, original: 0x00000000 }
+      - { address: 0x000F2404, value: 0x8D092500, original: 0x00000000 }
+      - { address: 0x000F2408, value: 0x15200008, original: 0x00000000 }
+      - { address: 0x000F240C, value: 0x00000000, original: 0x00000000 }
+      - { address: 0x000F2410, value: 0xE5012504, original: 0x00000000 }
+      - { address: 0x000F2414, value: 0x46000824, original: 0x00000000 }
+      - { address: 0x000F2418, value: 0x44050000, original: 0x00000000 }
+      - { address: 0x000F241C, value: 0xAD052508, original: 0x00000000 }
+      - { address: 0x000F2420, value: 0x24090001, original: 0x00000000 }
+      - { address: 0x000F2424, value: 0x080A8E55, original: 0x00000000 }
+      - { address: 0x000F2428, value: 0xAD092500, original: 0x00000000 }
+      - { address: 0x000F242C, value: 0xC5002504, original: 0x00000000 }
+      - { address: 0x000F2430, value: 0x46010000, original: 0x00000000 }
+      - { address: 0x000F2434, value: 0x46000024, original: 0x00000000 }
+      - { address: 0x000F2438, value: 0x44050000, original: 0x00000000 }
+      - { address: 0x000F243C, value: 0x8D092508, original: 0x00000000 }
+      - { address: 0x000F2440, value: 0xAD002500, original: 0x00000000 }
+      - { address: 0x000F2444, value: 0x080A8E55, original: 0x00000000 }
+      - { address: 0x000F2448, value: 0x00A92823, original: 0x00000000 }
+      - { address: 0x000F2480, value: 0x3C08000F, original: 0x00000000 }
+      - { address: 0x000F2484, value: 0x8D092510, original: 0x00000000 }
+      - { address: 0x000F2488, value: 0x15200008, original: 0x00000000 }
+      - { address: 0x000F248C, value: 0x00000000, original: 0x00000000 }
+      - { address: 0x000F2490, value: 0xE5012514, original: 0x00000000 }
+      - { address: 0x000F2494, value: 0x46000824, original: 0x00000000 }
+      - { address: 0x000F2498, value: 0x44050000, original: 0x00000000 }
+      - { address: 0x000F249C, value: 0xAD052518, original: 0x00000000 }
+      - { address: 0x000F24A0, value: 0x24090001, original: 0x00000000 }
+      - { address: 0x000F24A4, value: 0x080A8E7B, original: 0x00000000 }
+      - { address: 0x000F24A8, value: 0xAD092510, original: 0x00000000 }
+      - { address: 0x000F24AC, value: 0xC5002514, original: 0x00000000 }
+      - { address: 0x000F24B0, value: 0x46010000, original: 0x00000000 }
+      - { address: 0x000F24B4, value: 0x46000024, original: 0x00000000 }
+      - { address: 0x000F24B8, value: 0x44050000, original: 0x00000000 }
+      - { address: 0x000F24BC, value: 0x8D092518, original: 0x00000000 }
+      - { address: 0x000F24C0, value: 0xAD002510, original: 0x00000000 }
+      - { address: 0x000F24C4, value: 0x080A8E7B, original: 0x00000000 }
+      - { address: 0x000F24C8, value: 0x00A92823, original: 0x00000000 }

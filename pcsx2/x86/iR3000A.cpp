@@ -285,6 +285,7 @@ static void iopRecError(int err)
 			break;
 	}
 
+	VMManager::NoteCpuFault(fmt::format("R3000A: {} (PC 0x{:08x})", err == 0 ? "jump to unmapped recLUT page" : "jump to unaligned address", psxRegs.pc).c_str());
 	VMManager::SetPaused(true);
 	Cpu->ExitExecution();
 }
@@ -858,6 +859,15 @@ static DynamicHeapArray<BASEBLOCK, 4096> recLutReserve;
 static DynamicHeapArray<BASEBLOCK, 4096> recLutUnmapped;
 static size_t recLutEntries;
 static bool extraRam = false;
+
+bool recIOPPcIsMapped(u32 pc)
+{
+	if (recLutUnmapped.empty())
+		return true;
+	const BASEBLOCK* block = PSX_GETBLOCK(pc);
+	const BASEBLOCK* lo = recLutUnmapped.data();
+	return !(block >= lo && block < lo + recLutUnmapped.size());
+}
 
 static void recReserveRAM()
 {

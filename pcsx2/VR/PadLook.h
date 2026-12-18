@@ -12,5 +12,4 @@ namespace VR::PadLook
 	u8 ApplyRx(u8 real);
 
 
-	void UpdateRecenterChord(bool l1, bool r1, bool l3, bool r3);
 }

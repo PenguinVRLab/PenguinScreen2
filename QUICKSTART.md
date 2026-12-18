@@ -253,6 +253,16 @@ reopening the headset app is the actual fix, and it takes ten seconds.
   or the headset's floor level shifted). Default: hold **L1+R1+L3+R3** on
   your controller - any controller, it reads the virtual pad, no setup. A
   keyboard binding also lives in **Settings, then Hotkeys, then VR**.
+- **The pause menu** opens with your controller's **home button** (PS,
+  Guide or Home), and the same button closes it. The game pauses while it
+  is open. In VR it opens in front of you and on the computer's screen at
+  the same time. The button can be changed in **Settings, then Hotkeys**
+  ("Open Pause Menu"). The home button no longer switches the controller's
+  analog mode.
+- **The VR quick menu** opens in front of you during a game: hold **Select
+  and D-pad Down together for one second**; the same hold closes it. On a
+  **Steam Deck**, hold **View and D-pad Down**: its Steam button belongs to
+  Steam. The pause menu's **VR Quick Menu** entry opens it too.
 - **Comfort:** if a game feels like too much depth or objects "double" up
   close, that's the per-game stereo tuning - the shipped launch games are
   tuned; see §6 for adjusting others.
@@ -261,17 +271,24 @@ reopening the headset app is the actual fix, and it takes ten seconds.
 
 ## 6. Per-game profiles - what "tuned" means
 
-PenguinScreen2 renders games at one of three tiers, chosen by the game's
-**profile**:
+PenguinScreen2 shows each game in one of four views. Each game's **profile**
+names the views it offers, and the game starts in the highest one it names:
 
-- **Screen** - a head-tracked flat virtual screen. **Every game gets this**,
+- **Screen**: a head-tracked flat virtual screen. **Every game gets this**,
   no profile needed.
-- **Stereo** - real per-eye geometric depth on that screen. Needs a tuned
+- **Screen with depth**: real per-eye geometric depth on that screen. Needs a
+  tuned profile.
+- **Screen with head look**: the screen, with your head turning the camera
+  inside the game. Needs a deeply tuned profile.
+- **World projection**: each picture shown at the angle the game drew it, so
+  the game's world stays in place as you turn your head. Needs a deeply tuned
   profile.
-- **Immersive** - head-driven in-game camera. Needs a deeply tuned profile.
 
-**This release ships tuned profiles for its launch games.** Other games run
-at the universal Screen tier out of the box.
+The VR menu in the headset lists the views the game's profile names, marks the
+one in use, and lets you pick another. Your pick is kept for that game.
+
+**This release ships tuned profiles for its launch games.** Other games show
+the Screen view out of the box.
 
 **Profiles are plain files you can edit and add:**
 - Shipped profiles live in the install's `resources/vr-profiles/` (read-only).

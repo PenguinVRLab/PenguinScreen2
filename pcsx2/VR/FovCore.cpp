@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 
 namespace VR
 {
@@ -28,6 +29,82 @@ namespace VR
 		m_effective_deg = 0.0f;
 		m_ramp_left = 0;
 		m_ramp_total = 0;
+	}
+
+	int FovCore::HandBackHold(Hold& h, MemoryInterface& mem)
+	{
+		if (!h.has)
+			return 0;
+		int n = 0;
+		const std::optional<float> guest = GuestRam::DecodeGuestValue(mem, h.address, h.encoding);
+		if (guest.has_value() && guest.value() == h.last_written)
+		{
+			GuestRam::EncodeAndWrite(mem, h.address, h.game_value, h.encoding);
+			h.saved = true;
+			h.saved_readback = GuestRam::DecodeGuestValue(mem, h.address, h.encoding).value_or(h.game_value);
+			n++;
+		}
+		for (Hold::Rate& r : h.rates)
+		{
+			if (r.address == 0)
+				continue;
+			const std::optional<float> g = GuestRam::DecodeGuestValue(mem, r.address, ProfileDB::CameraEncoding::F32);
+			if (g.has_value() && g.value() == r.last_written)
+			{
+				GuestRam::EncodeAndWrite(mem, r.address, r.stock, ProfileDB::CameraEncoding::F32);
+				r.saved = true;
+				n++;
+			}
+		}
+		return n;
+	}
+
+	int FovCore::ReapplyHold(Hold& h, MemoryInterface& mem)
+	{
+		int n = 0;
+		if (h.saved)
+		{
+			h.saved = false;
+			const std::optional<float> guest = GuestRam::DecodeGuestValue(mem, h.address, h.encoding);
+			if (guest.has_value() && guest.value() == h.saved_readback)
+			{
+				GuestRam::EncodeAndWrite(mem, h.address, h.last_written, h.encoding);
+				n++;
+			}
+		}
+		for (Hold::Rate& r : h.rates)
+		{
+			if (!r.saved)
+				continue;
+			r.saved = false;
+			const std::optional<float> g = GuestRam::DecodeGuestValue(mem, r.address, ProfileDB::CameraEncoding::F32);
+			if (g.has_value() && g.value() == r.stock)
+			{
+				GuestRam::EncodeAndWrite(mem, r.address, r.last_written, ProfileDB::CameraEncoding::F32);
+				n++;
+			}
+		}
+		return n;
+	}
+
+	int FovCore::HandBackForSave(MemoryInterface& mem)
+	{
+		int n = 0;
+		for (Hold& h : m_holds)
+			n += HandBackHold(h, mem);
+		for (Hold& h : m_orphans)
+			n += HandBackHold(h, mem);
+		return n;
+	}
+
+	int FovCore::ReapplyAfterSave(MemoryInterface& mem)
+	{
+		int n = 0;
+		for (Hold& h : m_holds)
+			n += ReapplyHold(h, mem);
+		for (Hold& h : m_orphans)
+			n += ReapplyHold(h, mem);
+		return n;
 	}
 
 	std::optional<u32> FovCore::ResolveLever(const ProfileDB::FovLever& lever, MemoryInterface& mem) const
@@ -63,6 +140,15 @@ namespace VR
 			GuestRam::EncodeAndWrite(mem, h.address, h.game_value, h.encoding);
 			st.restored = true;
 		}
+		for (const Hold::Rate& r : h.rates)
+		{
+			if (r.address == 0)
+				continue;
+			const std::optional<float> g = GuestRam::DecodeGuestValue(mem, r.address, ProfileDB::CameraEncoding::F32);
+			if (g.has_value() && g.value() == r.last_written)
+				GuestRam::EncodeAndWrite(mem, r.address, r.stock, ProfileDB::CameraEncoding::F32);
+		}
+		h.rates.clear();
 	}
 
 	void FovCore::RestoreLever(size_t index, MemoryInterface& mem, bool vm_running, Status& st)
@@ -76,6 +162,7 @@ namespace VR
 		else
 			m_orphans.push_back(h);
 		h.has = false;
+		h.rates.clear();
 	}
 
 	void FovCore::DrainOrphans(MemoryInterface& mem, Status& st)
@@ -89,9 +176,7 @@ namespace VR
 	{
 		for (size_t i = 0; i < m_holds.size(); i++)
 			RestoreLever(i, mem, vm_running, st);
-#ifndef VR_FOV_PLANTED_PUBLISH_NOT_CLEARED
 		m_effective_deg = 0.0f;
-#endif
 		m_ramp_left = 0;
 	}
 
@@ -147,9 +232,7 @@ namespace VR
 			if (GuestRam::GuardListPass(mem, fov.scenes[i].when))
 			{
 				match = static_cast<int>(i);
-#ifndef VR_FOV_PLANTED_LAST_MATCH_WINS
 				break;
-#endif
 			}
 		}
 
@@ -165,27 +248,22 @@ namespace VR
 				m_pending = match;
 				m_pending_count = 0;
 			}
-#ifdef VR_FOV_PLANTED_NO_DEBOUNCE
-				if (++m_pending_count >= 1)
-#else
 			if (++m_pending_count >= kDebounceVsyncs)
-#endif
 			{
 				if (m_published >= 0 && static_cast<size_t>(m_published) < fov.scenes.size())
 				{
 					const size_t old_lever = fov.scenes[m_published].lever;
 					const bool same_lever = (match >= 0 && static_cast<size_t>(match) < fov.scenes.size() &&
 											 fov.scenes[match].lever == old_lever);
-#ifdef VR_FOV_PLANTED_KEEP_OLD_LEVER
-						if (false)
-#else
 					if (!same_lever)
-#endif
 						RestoreLever(old_lever, mem, in.vm_running, st);
 				}
 				m_published = match;
 				m_pending_count = 0;
 				st.scene_changed = true;
+				for (Hold& h : m_holds)
+					for (Hold::Rate& r : h.rates)
+						r.skipped = false;
 				m_ramp_left = 0;
 			}
 		}
@@ -207,16 +285,10 @@ namespace VR
 		st.label = scene.label;
 		st.lever = static_cast<int>(lever_index);
 
-#ifdef VR_FOV_PLANTED_GAME_TARGET_WRITES
-		if (false)
-#else
 		if (scene.target.kind == ProfileDB::FovTargetKind::Game)
-#endif
 		{
 			RestoreLever(lever_index, mem, in.vm_running, st);
-#ifndef VR_FOV_PLANTED_PUBLISH_NOT_CLEARED
 			m_effective_deg = 0.0f;
-#endif
 			m_ramp_left = 0;
 			return st;
 		}
@@ -260,19 +332,13 @@ namespace VR
 		}
 		else if (guest.value() != hold.last_written)
 		{
-#ifndef VR_FOV_PLANTED_WIDEN_STALE_BASE
 			hold.game_value = guest.value();
-#endif
 			st.game_wrote = true;
 		}
 
 		float want_constant = 0.0f;
 		float want_deg = 0.0f;
-#ifdef VR_FOV_PLANTED_VALUE_AS_DEGREES
-		constexpr bool kRawValueAllowed = false;
-#else
 		constexpr bool kRawValueAllowed = true;
-#endif
 		const bool by_degrees = !(scene.target.kind == ProfileDB::FovTargetKind::Value && kRawValueAllowed);
 
 		if (scene.target.kind == ProfileDB::FovTargetKind::Value && kRawValueAllowed)
@@ -307,6 +373,8 @@ namespace VR
 					break;
 			}
 
+			want_deg = FovMath::ClampToMeasuredDeg(cal, want_deg);
+
 			if (in.override_deg.has_value())
 				want_deg = in.override_deg.value();
 
@@ -318,18 +386,10 @@ namespace VR
 		float apply_deg = want_deg;
 		if (by_degrees)
 		{
-#ifdef VR_FOV_PLANTED_RAMP_FIXED_60HZ
-			const float ramp_hz = 60.0f;
-#else
 			const float ramp_hz = in.vsync_hz;
-#endif
 			u32 ramp_vsyncs = (scene.ramp_seconds > 0.0f && ramp_hz > 0.0f)
 								? static_cast<u32>(std::lround(scene.ramp_seconds * ramp_hz))
 								: 0u;
-#ifdef VR_FOV_PLANTED_RAMP_ALWAYS
-			if (ramp_vsyncs == 0)
-				ramp_vsyncs = 10;
-#endif
 			const bool have_current = (m_effective_deg > 0.0f);
 			if (ramp_vsyncs > 0 && have_current && std::fabs(m_effective_deg - want_deg) > 0.01f &&
 				(m_ramp_left == 0 || std::fabs(m_ramp_to_deg - want_deg) > 0.01f))
@@ -345,11 +405,7 @@ namespace VR
 				m_ramp_left--;
 				const float t = (m_ramp_total == 0) ? 1.0f
 												    : 1.0f - (static_cast<float>(m_ramp_left) / static_cast<float>(m_ramp_total));
-#ifdef VR_FOV_PLANTED_RAMP_LINEAR_DEG
-				apply_deg = m_ramp_from_deg + (m_ramp_to_deg - m_ramp_from_deg) * t;
-#else
 				apply_deg = FovMath::LerpDeg(m_ramp_from_deg, m_ramp_to_deg, t);
-#endif
 				st.ramping = (m_ramp_left > 0);
 				if (!Finite(apply_deg))
 					apply_deg = want_deg;
@@ -358,20 +414,62 @@ namespace VR
 			want_constant = FovMath::ConstantFromDeg(lever.calibration.value(), apply_deg);
 			if (!Finite(want_constant))
 				return st;
+			if (!in.override_deg.has_value())
+				want_constant = FovMath::ClampToMeasuredConstant(lever.calibration.value(), want_constant);
 		}
 
 		GuestRam::EncodeAndWrite(mem, address.value(), want_constant, lever.encoding);
 		const std::optional<float> written = GuestRam::DecodeGuestValue(mem, address.value(), lever.encoding);
 		hold.last_written = written.value_or(want_constant);
 
+		const float lever_value = hold.last_written;
+		if (!lever.rates.empty() && Finite(lever_value) && lever_value > 0.0f)
+		{
+			hold.rates.resize(lever.rates.size());
+			for (size_t i = 0; i < lever.rates.size(); i++)
+			{
+				const ProfileDB::FovRate& r = lever.rates[i];
+				Hold::Rate& slot = hold.rates[i];
+				const float v = r.stock * (r.reference / lever_value);
+				if (!Finite(v))
+					continue;
+				const std::optional<float> cur = GuestRam::DecodeGuestValue(mem, r.address, ProfileDB::CameraEncoding::F32);
+				const bool ours = !slot.skipped && cur.has_value() &&
+				                  (cur.value() == r.stock || (slot.address != 0 && cur.value() == slot.last_written) ||
+				                   std::fabs(cur.value() - v) <= 1e-6f * std::fabs(v));
+				if (!ours)
+				{
+					const bool earlier = slot.skipped;
+					slot = Hold::Rate{};
+					slot.skipped = true;
+					if (st.rates_skipped++ == 0)
+					{
+						st.rate_skipped_address = r.address;
+						st.rate_skipped_value = cur.value_or(std::numeric_limits<float>::quiet_NaN());
+						st.rate_skipped_earlier = earlier;
+					}
+					continue;
+				}
+				GuestRam::EncodeAndWrite(mem, r.address, v, ProfileDB::CameraEncoding::F32);
+				const std::optional<float> rb = GuestRam::DecodeGuestValue(mem, r.address, ProfileDB::CameraEncoding::F32);
+				slot = Hold::Rate{r.address, r.stock, rb.value_or(v)};
+				const float scale = r.reference / lever_value;
+				if (st.rates_written == 0)
+				{
+					st.rate_scale = scale;
+					st.rate_scale_min = scale;
+					st.rate_scale_max = scale;
+				}
+				st.rate_scale_min = std::min(st.rate_scale_min, scale);
+				st.rate_scale_max = std::max(st.rate_scale_max, scale);
+				st.rates_written++;
+			}
+		}
+
 		m_effective_deg = by_degrees ? apply_deg : 0.0f;
 		st.wrote = true;
 		st.constant = want_constant;
-#ifdef VR_FOV_PLANTED_PUBLISH_TARGET
-		st.effective_deg = by_degrees ? want_deg : 0.0f;
-#else
 		st.effective_deg = m_effective_deg;
-#endif
 		return st;
 	}
 }

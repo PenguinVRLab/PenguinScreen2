@@ -17,6 +17,8 @@ namespace VR::OptionsReadout
 				return "this game's settings";
 			case Source::Profile:
 				return "this game's profile";
+			case Source::YourChoice:
+				return "your choice for this game";
 			case Source::Default:
 				return "default";
 			case Source::NotAvailable:
@@ -105,9 +107,24 @@ namespace VR::OptionsReadout
 					(f.stereo_separation.from_game || f.stereo_convergence.from_game) ? Source::GameSettings : Source::Global);
 		}
 
-		r.gated("Head camera", f.has_profile && f.p_camera, "no camera profile", f.head_camera);
-		r.gated("Game field of view", f.has_profile && f.p_fov, "no field-of-view profile", f.game_fov);
-		r.gated("World projection", f.has_profile && f.p_projection, "no world projection profile", f.world_projection);
+		const bool view_no_head_look = f.has_view && !ViewTier::TurnsHeadLook(f.view.in_use);
+		const Source view_source = (f.has_view && f.view.source == ViewTier::Source::Picked) ? Source::YourChoice : Source::Profile;
+		if (f.has_profile && f.p_camera && f.head_camera.value && view_no_head_look)
+			r.add("Head camera", "off: the view in use has no head look", view_source);
+		else
+			r.gated("Head camera", f.has_profile && f.p_camera, "no camera profile", f.head_camera);
+		if (f.has_profile && f.p_fov && f.game_fov.value && view_no_head_look)
+			r.add("Game field of view", "off: the view in use has no head look", view_source);
+		else
+			r.gated("Game field of view", f.has_profile && f.p_fov, "no field-of-view profile", f.game_fov);
+		if (!f.has_profile || !f.has_view)
+			r.add("View", ViewTier::MenuWords(ViewTier::Tier::Screen), Source::Default);
+		else
+		{
+			std::string value = ViewTier::MenuWords(f.view.in_use);
+			Source src = view_source;
+			r.add("View", std::move(value), src);
+		}
 
 		r.metres("Screen distance", f.has_profile ? f.p_screen_distance : std::nullopt, f.screen_distance, 1, "m");
 		r.metres("Screen height", f.has_profile ? f.p_screen_height : std::nullopt, f.screen_height, 1, "m");

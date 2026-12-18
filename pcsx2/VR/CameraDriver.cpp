@@ -8,10 +8,13 @@
 #include "VR/PadLook.h"
 #include "VR/VRManager.h"
 #include "VR/SplitState.h"
+#include "VR/HeadLookGate.h"
 #include "VR/GuestRam.h"
 #include "VR/GuestPatch.h"
 #include "VR/VRProfileDB.h"
 #include "VR/WorldProjection.h"
+#include "VR/PadXRSnapTurn.h"
+#include "VR/UiPanel.h"
 
 #include "Config.h"
 #include "Host.h"
@@ -28,6 +31,7 @@
 #include <cstring>
 #include <limits>
 #include <optional>
+#include <utility>
 #include <vector>
 
 namespace VR::CameraDriver
@@ -196,11 +200,19 @@ namespace VR::CameraDriver
 		std::vector<float> s_delta_total;
 		std::vector<float> s_delta_written;
 		std::vector<bool> s_delta_written_has;
+		VR::PadXR::SnapTurn::CameraVsync s_snap;
+		float s_snap_deg = VR::PadXR::SnapTurn::kStepDeg;
+		bool s_ctrl_moved = false;
+		std::vector<HeadHold> s_head_hold;
+		std::vector<bool> s_level_due;
+		bool s_level_recentred = false;
+		int s_snap_refused_logged = 0;
 		u32 s_base_now = 0;
 		u64 s_base_now_vsync = 0;
 		void ResetDeltaTotals()
 		{
 			std::fill(s_delta_total.begin(), s_delta_total.end(), 0.0f);
+			std::fill(s_head_hold.begin(), s_head_hold.end(), HeadHold{});
 		}
 
 		struct AnchorState
@@ -318,6 +330,21 @@ namespace VR::CameraDriver
 				{
 					s_delta_prev[op_index] = src;
 					s_delta_has[op_index] = true;
+					const bool recentred = op_index < s_level_due.size() && s_level_due[op_index];
+					if (recentred)
+						s_level_due[op_index] = false;
+					if (const std::optional<float> level = LevelOnRebase(op, recentred))
+					{
+						const std::optional<float> was = DecodeGuestValue(address, op.encoding);
+						if (was.has_value())
+						{
+							EncodeAndWrite(address, level.value(), op.encoding);
+							s_delta_written[op_index] = DecodeGuestValue(address, op.encoding).value_or(level.value());
+							s_delta_written_has[op_index] = true;
+							Console.WriteLn("(VR) CameraDriver: recentre levelled the horizon: pitch word %.2f -> %.2f.",
+								static_cast<double>(was.value()), static_cast<double>(level.value()));
+						}
+					}
 					return;
 				}
 				float d = src - s_delta_prev[op_index];
@@ -328,12 +355,24 @@ namespace VR::CameraDriver
 				{
 					d = std::remainder(d, 2.0f * PI_F);
 				}
+				const HeadPlan plan = op_index < s_head_hold.size() ? PlanHeadDelta(s_ctrl_moved, d * op.axis_sign * op.scale,
+					s_head_hold[op_index]) : HeadPlan{true, d * op.axis_sign * op.scale, 0.0f, false};
+				s_delta_total[op_index] += plan.book;
+				if (plan.restart_from_game)
+					s_delta_written_has[op_index] = false;
+				if (!plan.write)
+					return;
 				const std::optional<float> game = DecodeGuestValue(address, op.encoding);
 				if (!game.has_value())
 					return;
 				const bool hold = op.head_only_projected && s_delta_written_has[op_index] && VR::WorldProjection::EeEnabled();
+				const int snap_steps = s_snap.TakeFor(static_cast<int>(op_index));
+				const float snap = snap_steps ? VR::PadXR::SnapTurn::StepWordUnits(op, snap_steps, s_snap_deg) : 0.0f;
 				const DeltaStep step = ComposeDelta(game.value(), hold ? &s_delta_written[op_index] : nullptr,
-					d * op.axis_sign * op.scale, op.wrap == ProfileDB::CameraWrap::Deg360, op.clamp_min, op.clamp_max);
+					plan.d, op.wrap == ProfileDB::CameraWrap::Deg360, op.clamp_min, op.clamp_max, snap);
+				if (snap_steps)
+					Console.WriteLn("(VR) CameraDriver: snap turn %+d step(s): yaw word %.2f -> %.2f (step %+.2f).", snap_steps,
+						static_cast<double>(game.value()), static_cast<double>(step.value), static_cast<double>(snap));
 				s_delta_total[op_index] += step.applied;
 				s_delta_written[op_index] = step.value;
 				s_delta_written_has[op_index] = true;
@@ -414,6 +453,10 @@ namespace VR::CameraDriver
 		ResolvedBase s_base;
 		u64 s_vsync_counter = 0;
 		u32 s_base_unresolved_vsyncs = 0;
+
+		u32 s_scene_logged = UINT32_MAX;
+		std::vector<u32> s_scene_base_logged;
+		u32 s_scene_unresolved_vsyncs = 0;
 
 		std::optional<u32> ScanForBase(const ProfileDB::CameraBase& spec)
 		{
@@ -579,6 +622,12 @@ namespace VR::CameraDriver
 			return std::nullopt;
 		}
 
+		std::optional<u32> ResolveSceneBase(const ProfileDB::CameraBase& spec)
+		{
+			EEMemoryInterface ee;
+			return GuestRam::ResolveCameraBase(ee, spec);
+		}
+
 		bool GuardListPass(const std::vector<ProfileDB::CameraGuard>& guards)
 		{
 			EEMemoryInterface ee;
@@ -657,8 +706,18 @@ namespace VR::CameraDriver
 		bool s_armed_logged = false;
 
 		std::atomic_bool s_recenter_requested{false};
+		std::atomic<u8> s_driving{0};
+		constexpr u8 kDrivingHeadLook = 1u << 0;
+		constexpr u8 kDrivingLever = 1u << 1;
+		constexpr u8 kDrivingConfigured = 1u << 2;
+		struct DrivingPublish
+		{
+			u8 bits = 0;
+			~DrivingPublish() { s_driving.store(bits, std::memory_order_release); }
+		};
 		bool s_has_reference = false;
 		float s_head_rel[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+		float s_head_gain = 1.0f;
 		u64 s_head_rel_sample = 0;
 		u32 s_reference_crc = 0;
 		float s_ref_x = 0.0f, s_ref_y = 0.0f, s_ref_z = 0.0f, s_ref_w = 1.0f;
@@ -893,9 +952,21 @@ namespace VR::CameraDriver
 	void Apply()
 	{
 		s_vsync_counter++;
+		s_snap.Begin(VR::PadXR::SnapTurn::Take());
+		s_ctrl_moved = VR::PadXR::SnapTurn::TakeOverride() && !VR::UiPanel::OwnsInput();
+		DrivingPublish driving;
 
+		const bool headlook_mode_allows = HeadLook::AllowedNow(1);
 		const bool switched_on = EffectiveVREnabled(EmuConfig.VR.Enable) && EmuConfig.VR.HeadCamera &&
-		                         !SplitState::Active();
+		                         !SplitState::Active() && headlook_mode_allows;
+		static bool s_mode_hold_logged = false;
+		if (!headlook_mode_allows != s_mode_hold_logged)
+		{
+			s_mode_hold_logged = !headlook_mode_allows;
+			if (s_mode_hold_logged)
+				Console.WriteLn(Color_StrongOrange, "(VR) CameraDriver: HELD by the session mode — %s.",
+					HeadLook::HeldReason(HeadLook::SessionModeNow(), 1));
+		}
 
 		const VMState vm_state = VMManager::GetState();
 		const bool vm_live = (vm_state == VMState::Running || vm_state == VMState::Paused);
@@ -936,12 +1007,28 @@ namespace VR::CameraDriver
 			return;
 		}
 		const ProfileDB::CameraProfile& cam = profile->camera.value();
+		if (switched_on && VR::ViewTier::TurnsHeadLook(VR::WorldProjection::TierInUse()))
+			driving.bits |= kDrivingConfigured;
 
 		const HeadPose::Snapshot pose = VsyncHead();
 
-		const bool projection_ok = cam.ArmsWithWorldProjection(VR::WorldProjection::EeEnabled());
-		const bool armed =
-			switched_on && (vm_state == VMState::Running) && pose.valid && projection_ok && GuardsPass(cam);
+		const char* held_by = headlook_mode_allows ?
+		                          VR::WorldProjection::CameraGateInUse(switched_on, vm_state == VMState::Running, pose.valid) :
+		                          HeadLook::HeldReason(HeadLook::SessionModeNow(), 1);
+		const bool armed = (held_by == nullptr) && GuardsPass(cam);
+		s_snap.Arm(armed, VR::UiPanel::OwnsInput(), VR::PadXR::SnapTurn::TargetOp(cam));
+		if (s_snap.steps != 0)
+		{
+			const int chosen = VR::PadXR::SnapTurn::AngleNow();
+			const VR::PadXR::SnapTurn::AngleChoice a = VR::PadXR::SnapTurn::AngleFor(cam, chosen);
+			s_snap_deg = a.deg;
+			if (a.refused && s_snap_refused_logged != chosen)
+				Console.WriteLn("(VR) CameraDriver: snap turn angle %d degrees refused: this game's camera clamps the yaw "
+								"to a narrower window, so each step is %.0f degrees.", chosen, static_cast<double>(a.deg));
+			s_snap_refused_logged = a.refused ? chosen : 0;
+		}
+		if (armed && (!cam.writes.empty() || !cam.matrix_writes.empty() || !cam.code_hooks.empty()))
+			driving.bits |= kDrivingHeadLook;
 
 		if (armed != s_armed_logged)
 		{
@@ -951,15 +1038,11 @@ namespace VR::CameraDriver
 					crc, cam.writes.size(), cam.matrix_writes.size());
 			else
 			{
-				const char* reason =
-					!switched_on                   ? "VR/HeadCamera switch off" :
-					(vm_state != VMState::Running) ? "VM not Running (paused)" :
-					!pose.valid                    ? "no valid head pose published" :
-					!projection_ok                 ? "world projection off (camera.requiresWorldProjection)" :
-													 "profile guard failed";
+				const char* reason = held_by ? held_by : "profile guard failed";
 				Console.WriteLn(Color_StrongOrange, "(VR) CameraDriver: DISARMED (CRC %08X) — %s.", crc, reason);
 			}
 			s_armed_logged = armed;
+			s_scene_logged = UINT32_MAX;
 		}
 
 		if (!armed)
@@ -1008,10 +1091,49 @@ namespace VR::CameraDriver
 		BuildHookList(cam);
 		s_patches.Arm(patch_mem, cam.silence, s_hook_list, s_vsync_counter);
 
-		const std::optional<u32> base = GetBase(cam, crc);
+		const u32 scene = ProfileDB::ActiveCameraScene(cam,
+			[](const std::vector<ProfileDB::CameraGuard>& g, void*) { return GuardListPass(g); }, nullptr);
+		if (scene != s_scene_logged && !cam.scenes.empty())
+		{
+			if (scene == 0)
+				Console.WriteLn("(VR) CameraDriver: camera scene now the camera block's own (CRC %08X).", crc);
+			else
+				Console.WriteLn("(VR) CameraDriver: camera scene now '%s' (CRC %08X).", cam.scenes[scene - 1].label.c_str(), crc);
+			s_scene_logged = scene;
+			s_scene_unresolved_vsyncs = 0;
+		}
+		if (s_scene_base_logged.size() != cam.scenes.size())
+			s_scene_base_logged.assign(cam.scenes.size(), 0);
+		std::optional<u32> scene_base;
+		if (scene != 0 && cam.scenes[scene - 1].base.has_value())
+		{
+			const ProfileDB::CameraBase& sb = cam.scenes[scene - 1].base.value();
+			scene_base = ResolveSceneBase(sb);
+			if (scene_base.has_value() && scene_base.value() != s_scene_base_logged[scene - 1])
+			{
+				Console.WriteLn("(VR) CameraDriver: camera scene '%s' base resolved at 0x%08X.",
+					cam.scenes[scene - 1].label.c_str(), scene_base.value());
+				s_scene_base_logged[scene - 1] = scene_base.value();
+			}
+			if (!scene_base.has_value())
+			{
+				s_scene_unresolved_vsyncs++;
+				if (s_scene_unresolved_vsyncs == 300 || (s_scene_unresolved_vsyncs > 300 && (s_scene_unresolved_vsyncs - 300) % 1800 == 0))
+					Console.Warning("(VR) CameraDriver: camera scene '%s' base UNRESOLVED for %u s while armed (CRC %08X) — its relative op(s) are sitting out; root 0x%08X reads 0x%08X.",
+						cam.scenes[scene - 1].label.c_str(), s_scene_unresolved_vsyncs / 60, crc,
+						sb.is_pointer ? sb.pointer_addr : sb.index_addr, memRead32(sb.is_pointer ? sb.pointer_addr : sb.index_addr));
+			}
+			else
+				s_scene_unresolved_vsyncs = 0;
+		}
+		bool block_base_needed = (scene == 0);
+		for (const ProfileDB::CameraMatrixOp& m : cam.matrix_writes)
+			block_base_needed = block_base_needed || m.relative;
+		const std::optional<u32> block_base = block_base_needed ? GetBase(cam, crc) : std::nullopt;
+		const std::optional<u32> base = (scene == 0) ? block_base : scene_base;
 		s_base_now = base.value_or(0);
 		s_base_now_vsync = base.has_value() ? s_vsync_counter : 0;
-		if (cam.base.has_value() && !base.has_value())
+		if (scene == 0 && cam.base.has_value() && !base.has_value())
 		{
 			s_base_unresolved_vsyncs++;
 			if (s_base_unresolved_vsyncs == 300 || (s_base_unresolved_vsyncs > 300 && (s_base_unresolved_vsyncs - 300) % 1800 == 0))
@@ -1027,9 +1149,10 @@ namespace VR::CameraDriver
 		else
 			s_base_unresolved_vsyncs = 0;
 
-		if (s_recenter_requested.exchange(false, std::memory_order_acq_rel) || !s_has_reference ||
-			s_reference_crc != crc)
+		const bool recentre_asked = s_recenter_requested.exchange(false, std::memory_order_acq_rel);
+		if (recentre_asked || !s_has_reference || s_reference_crc != crc)
 		{
+			s_level_recentred = s_level_recentred || recentre_asked;
 			s_ref_x = pose.orientation_x;
 			s_ref_y = pose.orientation_y;
 			s_ref_z = pose.orientation_z;
@@ -1053,9 +1176,17 @@ namespace VR::CameraDriver
 			s_delta_total.assign(cam.writes.size(), 0.0f);
 			s_delta_written.assign(cam.writes.size(), 0.0f);
 			s_delta_written_has.assign(cam.writes.size(), false);
+			s_head_hold.assign(cam.writes.size(), HeadHold{});
+			s_level_due.assign(cam.writes.size(), false);
+			s_snap_refused_logged = 0;
 			for (AnchorState& a : s_anchor)
 				RestoreAnchoredScalar(a);
 			s_anchor.assign(cam.writes.size(), AnchorState{});
+		}
+		if (s_level_recentred)
+		{
+			std::fill(s_level_due.begin(), s_level_due.end(), true);
+			s_level_recentred = false;
 		}
 		if (s_mat_crc != crc || s_mat_prev.size() != cam.matrix_writes.size())
 		{
@@ -1073,13 +1204,43 @@ namespace VR::CameraDriver
 		s_head_rel_sample++;
 
 		EulerAngles euler = QuaternionToEulerYXZ(qx, qy, qz, qw);
+		if (DisplayFit::GetWorldTarget().On())
+		{
+			s_head_gain = VR::WorldProjection::HeadGainInUse();
+			DisplayFit::HeadForWorld(euler.yaw, euler.pitch, s_head_gain);
+		}
 		const float head_yaw_rad = euler.yaw, head_pitch_rad = euler.pitch;
 		const EulerAngles raw_euler = euler;
-		const DisplayFit::Fit display_fit = DisplayFit::Get();
+		DisplayFit::Fit display_fit = VR::WorldProjection::HeadFitInUse();
+		{
+			static float s_ops_yaw_scale = 0.0f, s_ops_pitch_scale = 0.0f;
+			static const char* s_ops_reason = nullptr;
+			const DisplayFit::Fit published = DisplayFit::Get();
+			const char* reason = display_fit.IsIdentity() && !published.IsIdentity() ? "world projection: the head's own angles" :
+			                     display_fit.IsIdentity()                            ? "no display fit" :
+			                                                                           "the display fit";
+			if (display_fit.yaw_scale != s_ops_yaw_scale || display_fit.pitch_scale != s_ops_pitch_scale || reason != s_ops_reason)
+			{
+				s_ops_yaw_scale = display_fit.yaw_scale;
+				s_ops_pitch_scale = display_fit.pitch_scale;
+				s_ops_reason = reason;
+				Console.WriteLn("(VR) CameraDriver: the ops' head angle scale: yaw x%.2f, pitch x%.2f (%s).",
+					display_fit.IsIdentity() ? 1.0f : 1.0f / display_fit.yaw_scale,
+					display_fit.IsIdentity() ? 1.0f : 1.0f / display_fit.pitch_scale, reason);
+			}
+		}
 		DisplayFit::HeadToReference(euler.yaw, euler.pitch, display_fit);
 
-		for (size_t i = 0; i < cam.writes.size(); i++)
+		for (const ProfileDB::CameraOpStep& step : ProfileDB::CameraScenePlan(cam, scene))
 		{
+			const size_t i = step.index;
+			if (!step.run)
+			{
+				s_delta_has[i] = false;
+				if (i < s_anchor.size())
+					RestoreAnchoredScalar(s_anchor[i]);
+				continue;
+			}
 			const ProfileDB::CameraWriteOp& op = cam.writes[i];
 			u32 address = op.ee_address;
 			if (op.relative)
@@ -1110,6 +1271,7 @@ namespace VR::CameraDriver
 			DisplayFit::HeadForOp(op_euler.yaw, op_euler.pitch, display_fit, op.fitted_angles);
 			EvaluateAndWrite(op, i, address, op_euler, pose);
 		}
+		EndLevelVsync(s_level_due);
 
 		for (size_t i = 0; i < cam.matrix_writes.size(); i++)
 		{
@@ -1118,13 +1280,13 @@ namespace VR::CameraDriver
 			u32 taddress = op.transpose_address;
 			if (op.relative)
 			{
-				if (!base.has_value())
+				if (!block_base.has_value())
 				{
 					s_mat_prev[i].OnGap();
 					continue;
 				}
-				address += base.value();
-				taddress += base.value();
+				address += block_base.value();
+				taddress += block_base.value();
 			}
 			if (!op.when.empty() && !GuardListPass(op.when))
 			{
@@ -1165,6 +1327,9 @@ namespace VR::CameraDriver
 			DirectLookRelease();
 		}
 
+		if (LeverDrives(cam.direct_look.has_value(), direct, cam.pad_look.has_value()))
+			driving.bits |= kDrivingLever;
+
 		if (direct)
 		{
 			s_padlook = PadLookState{};
@@ -1187,6 +1352,22 @@ namespace VR::CameraDriver
 		ResetDeltaState();
 		ResetDeltaTotals();
 		s_patches.OnStateLoaded();
+	}
+
+	bool LeverDrives(bool has_direct_look, bool direct_look_drove, bool has_pad_look)
+	{
+		(void)has_direct_look;
+		return direct_look_drove || has_pad_look;
+	}
+
+	Driving DrivingNow()
+	{
+		const u8 bits = s_driving.load(std::memory_order_acquire);
+		Driving d;
+		d.head_look = (bits & kDrivingHeadLook) != 0;
+		d.lever = (bits & kDrivingLever) != 0;
+		d.configured = (bits & kDrivingConfigured) != 0;
+		return d;
 	}
 
 	void RequestRecenter()
@@ -1271,19 +1452,61 @@ namespace VR::CameraDriver
 		return true;
 	}
 
-	DeltaStep ComposeDelta(float game, const float* hold, float d, bool wrap360, float clamp_min, float clamp_max)
+	HeadPlan PlanHeadDelta(bool moved, float d, HeadHold& h)
+	{
+		HeadPlan p;
+		if (!std::isfinite(d))
+			d = 0.0f;
+		if (moved)
+		{
+			h.active = true;
+			p.write = false;
+			if (kPictureFollowsHeadWhileHeld)
+				p.book = d;
+			else
+				h.held += d;
+			return p;
+		}
+		p.d = d;
+		if (h.active)
+		{
+			p.book = h.held;
+			p.restart_from_game = true;
+			h = {};
+		}
+		return p;
+	}
+
+	std::optional<float> LevelOnRebase(const ProfileDB::CameraWriteOp& op, bool recentred)
+	{
+		if (!recentred || !op.level.has_value() || op.compose != ProfileDB::CameraCompose::Delta ||
+			op.source != ProfileDB::CameraSource::HeadPitch)
+			return std::nullopt;
+		return op.level;
+	}
+
+	void EndLevelVsync(std::vector<bool>& due)
+	{
+		std::fill(due.begin(), due.end(), false);
+	}
+
+	DeltaStep ComposeDelta(float game, const float* hold, float d, bool wrap360, float clamp_min, float clamp_max,
+		float snap)
 	{
 		const float start = hold ? *hold : game;
 		DeltaStep s;
-		s.value = start + d;
+		s.value = start + d + snap;
 		if (wrap360)
 			s.value = Wrap360(s.value);
 		s.value = std::clamp(s.value, clamp_min, clamp_max);
-#if defined(VR_CAMERA_PLANTED_TOTAL_UNCLAMPED)
-		s.applied = d;
-#else
 		s.applied = wrap360 ? std::remainder(s.value - start, 360.0f) : s.value - start;
-#endif
+		if (snap != 0.0f)
+		{
+			const float unclamped = wrap360 ? Wrap360(start + d + snap) : start + d + snap;
+			const bool clipped = unclamped < clamp_min || unclamped > clamp_max;
+			s.applied = clipped ? ComposeDelta(game, hold, d, wrap360, clamp_min, clamp_max, 0.0f).applied :
+								  (wrap360 ? std::remainder(s.applied - snap, 360.0f) : s.applied - snap);
+		}
 		return s;
 	}
 
@@ -1309,6 +1532,17 @@ namespace VR::CameraDriver
 			return false;
 		*base = s_anchor[op_index].base;
 		return true;
+	}
+
+	float HeadGain()
+	{
+		return s_head_gain;
+	}
+
+	void ForgetHeadGain()
+	{
+		DisplayFit::EnterGlassesRoute();
+		s_head_gain = 1.0f;
 	}
 
 	bool HeadRelative(float orientation[4], u64* sample)

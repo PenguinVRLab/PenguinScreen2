@@ -4,6 +4,7 @@
 #include "VR/PadXRBindings.h"
 
 #include <algorithm>
+#include <cctype>
 
 namespace VR::PadXRBindings
 {
@@ -204,10 +205,6 @@ namespace VR::PadXRBindings
 						report.rejected.push_back(key + "=" + *value + ": not a binding list");
 						continue;
 					}
-#ifdef VR_PADXR_PLANTED_BINDINGS_ACCEPT_ANY
-					m_slots[key] = *paths;
-					report.overridden++;
-#else
 					std::string why;
 					if (!SetPaths(p.path, a, h, *paths, &why))
 					{
@@ -215,7 +212,6 @@ namespace VR::PadXRBindings
 						continue;
 					}
 					report.overridden++;
-#endif
 				}
 			}
 		}
@@ -231,6 +227,287 @@ namespace VR::PadXRBindings
 				set(key, std::nullopt);
 			else
 				set(key, Encode(paths));
+		}
+	}
+
+	namespace PadMotionMap
+	{
+		namespace
+		{
+			struct InputInfo
+			{
+				const char* value;
+				const char* name;
+			};
+			constexpr InputInfo kInputs[M::kMapInputCount] = {
+				{"a", "A button"},
+				{"b", "B button"},
+				{"x", "X button"},
+				{"y", "Y button"},
+				{"leftGrip", "Left grip"},
+				{"rightGrip", "Right grip"},
+				{"leftTrigger", "Left trigger"},
+				{"rightTrigger", "Right trigger"},
+				{"leftStickClick", "Left stick click"},
+				{"rightStickClick", "Right stick click"},
+				{"leftStick", "Left stick"},
+				{"rightStick", "Right stick"},
+				{"xy", "X + Y together"},
+				{"ab", "A + B together"},
+			};
+
+			struct TargetInfo
+			{
+				s8 target;
+				const char* value;
+				const char* name;
+			};
+			constexpr TargetInfo kTargets[] = {
+				{M::Bit::Cross, "cross", "Cross"},
+				{M::Bit::Circle, "circle", "Circle"},
+				{M::Bit::Square, "square", "Square"},
+				{M::Bit::Triangle, "triangle", "Triangle"},
+				{M::Bit::L1, "l1", "L1"},
+				{M::Bit::R1, "r1", "R1"},
+				{M::Bit::L2, "l2", "L2"},
+				{M::Bit::R2, "r2", "R2"},
+				{M::Bit::L3, "l3", "L3"},
+				{M::Bit::R3, "r3", "R3"},
+				{M::Bit::Start, "start", "Start"},
+				{M::Bit::Select, "select", "Select"},
+				{M::Bit::Up, "up", "D-pad up"},
+				{M::Bit::Down, "down", "D-pad down"},
+				{M::Bit::Left, "left", "D-pad left"},
+				{M::Bit::Right, "right", "D-pad right"},
+				{M::kToLeftStick, "leftStick", "Left stick"},
+				{M::kToRightStick, "rightStick", "Right stick"},
+				{M::kToNothing, "none", "Nothing"},
+			};
+
+			const TargetInfo* FindTarget(s8 target)
+			{
+				for (const TargetInfo& t : kTargets)
+				{
+					if (t.target == target)
+						return &t;
+				}
+				return nullptr;
+			}
+
+			bool EqualNoCase(std::string_view a, std::string_view b)
+			{
+				if (a.size() != b.size())
+					return false;
+				for (size_t i = 0; i < a.size(); i++)
+				{
+					if (std::tolower(static_cast<unsigned char>(a[i])) != std::tolower(static_cast<unsigned char>(b[i])))
+						return false;
+				}
+				return true;
+			}
+
+			std::string_view Trim(std::string_view v)
+			{
+				while (!v.empty() && std::isspace(static_cast<unsigned char>(v.front())))
+					v.remove_prefix(1);
+				while (!v.empty() && std::isspace(static_cast<unsigned char>(v.back())))
+					v.remove_suffix(1);
+				return v;
+			}
+
+			std::optional<int> InputOfKey(std::string_view key)
+			{
+				const std::string_view prefix = kKeyPrefix;
+				if (key.size() < prefix.size() || !EqualNoCase(key.substr(0, prefix.size()), prefix))
+					return std::nullopt;
+				const std::string_view name = Trim(key.substr(prefix.size()));
+				for (int i = 0; i < M::kMapInputCount; i++)
+				{
+					if (EqualNoCase(name, kInputs[i].value))
+						return i;
+				}
+				return -1;
+			}
+
+			s8 SharedStick(const M::PadMap& map)
+			{
+				const s8 l = map[static_cast<size_t>(M::MapInput::LeftStick)];
+				const s8 r = map[static_cast<size_t>(M::MapInput::RightStick)];
+				return (l != M::kToNothing && l == r) ? l : M::kToNothing;
+			}
+		}
+
+		const char* InputValue(M::MapInput in)
+		{
+			const size_t i = static_cast<size_t>(in);
+			return i < static_cast<size_t>(M::kMapInputCount) ? kInputs[i].value : "";
+		}
+
+		std::string Key(M::MapInput in)
+		{
+			return std::string(kKeyPrefix) + InputValue(in);
+		}
+
+		std::string InputName(M::MapInput in)
+		{
+			const size_t i = static_cast<size_t>(in);
+			return i < static_cast<size_t>(M::kMapInputCount) ? kInputs[i].name : "";
+		}
+
+		const char* TargetValue(s8 target)
+		{
+			const TargetInfo* t = FindTarget(target);
+			return t ? t->value : "";
+		}
+
+		std::string TargetName(s8 target)
+		{
+			const TargetInfo* t = FindTarget(target);
+			return t ? t->name : "";
+		}
+
+		std::optional<s8> ParseTarget(std::string_view value)
+		{
+			value = Trim(value);
+			for (const TargetInfo& t : kTargets)
+			{
+				if (EqualNoCase(value, t.value))
+					return t.target;
+			}
+			return std::nullopt;
+		}
+
+		std::vector<s8> Choices(M::MapInput in)
+		{
+			std::vector<s8> out;
+			const s8 def = M::DefaultPadMap()[static_cast<size_t>(in)];
+			out.push_back(def);
+			for (const TargetInfo& t : kTargets)
+			{
+				if (t.target != def && M::TargetFits(in, t.target))
+					out.push_back(t.target);
+			}
+			return out;
+		}
+
+		M::PadMap ApplyLayer(const M::PadMap& below, const KeyValues& kv, Report* report)
+		{
+			Report local;
+			Report& rep = report ? *report : local;
+			M::PadMap map = below;
+			std::array<bool, M::kMapInputCount> from_layer{};
+			for (const auto& [key, value] : kv)
+			{
+				const std::optional<int> in = InputOfKey(key);
+				if (!in)
+					continue;
+				if (*in < 0)
+				{
+					rep.refused.push_back(key + "=" + value + ": not a controller input padMotion maps");
+					continue;
+				}
+				const std::optional<s8> target = ParseTarget(value);
+				if (!target)
+				{
+					rep.refused.push_back(key + "=" + value + ": not a pad button, a stick or none");
+					continue;
+				}
+				if (!M::TargetFits(static_cast<M::MapInput>(*in), *target))
+				{
+					rep.refused.push_back(key + "=" + value + ": " +
+										  (M::IsStickInput(static_cast<M::MapInput>(*in)) ? "a stick takes a stick or none" :
+																							"a button takes a pad button or none"));
+					continue;
+				}
+				map[static_cast<size_t>(*in)] = *target;
+				from_layer[static_cast<size_t>(*in)] = true;
+			}
+			if (SharedStick(map) != M::kToNothing)
+			{
+				for (const M::MapInput in : {M::MapInput::LeftStick, M::MapInput::RightStick})
+				{
+					const size_t i = static_cast<size_t>(in);
+					if (!from_layer[i])
+						continue;
+					rep.refused.push_back(Key(in) + "=" + TargetValue(map[i]) + ": the other stick already drives " +
+										  TargetName(map[i]) + " (one input per game stick)");
+					map[i] = below[i];
+					from_layer[i] = false;
+				}
+			}
+			for (const bool b : from_layer)
+				rep.taken += b ? 1 : 0;
+			return map;
+		}
+
+		Resolved Resolve(const KeyValues& global, const KeyValues* game)
+		{
+			Resolved r;
+			r.global = ApplyLayer(M::DefaultPadMap(), global, &r.global_report);
+			r.map = game ? ApplyLayer(r.global, *game, &r.game_report) : r.global;
+			return r;
+		}
+
+		std::string Check(const M::PadMap& map)
+		{
+			for (int i = 0; i < M::kMapInputCount; i++)
+			{
+				const M::MapInput in = static_cast<M::MapInput>(i);
+				if (!M::TargetFits(in, map[static_cast<size_t>(i)]))
+					return InputName(in) + " cannot drive that target";
+			}
+			if (const s8 st = SharedStick(map); st != M::kToNothing)
+				return "both sticks drive the " + TargetName(st);
+			return {};
+		}
+
+		bool Assign(M::PadMap& map, M::MapInput in, s8 target, std::string* error)
+		{
+			const size_t i = static_cast<size_t>(in);
+			if (i >= static_cast<size_t>(M::kMapInputCount) || !M::TargetFits(in, target))
+			{
+				if (error)
+					*error = InputName(in) + " cannot drive " + TargetName(target);
+				return false;
+			}
+			if (M::IsStickInput(in) && target != M::kToNothing)
+			{
+				const size_t other = static_cast<size_t>(in == M::MapInput::LeftStick ? M::MapInput::RightStick : M::MapInput::LeftStick);
+				if (map[other] == target)
+					map[other] = map[i];
+			}
+			map[i] = target;
+			return true;
+		}
+
+		void Save(const M::PadMap& map, const M::PadMap& below, const Model::Setter& set)
+		{
+			for (int i = 0; i < M::kMapInputCount; i++)
+			{
+				const std::string key = Key(static_cast<M::MapInput>(i));
+				if (map[static_cast<size_t>(i)] == below[static_cast<size_t>(i)])
+					set(key, std::nullopt);
+				else
+					set(key, std::string(TargetValue(map[static_cast<size_t>(i)])));
+			}
+		}
+
+		const M::PadMap& Cache::Get(const KeyValues& global, const KeyValues* game, bool* changed, Resolved* fresh)
+		{
+			const bool same = m_have && m_global == global && m_has_game == (game != nullptr) && (!game || m_game == *game);
+			if (changed)
+				*changed = !same;
+			if (same)
+				return m_map;
+			m_have = true;
+			m_global = global;
+			m_has_game = game != nullptr;
+			m_game = game ? *game : KeyValues{};
+			Resolved r = Resolve(global, game);
+			m_map = r.map;
+			if (fresh)
+				*fresh = std::move(r);
+			return m_map;
 		}
 	}
 }

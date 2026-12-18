@@ -13,6 +13,7 @@
 #include "INISettingsInterface.h"
 #include "ImGui/FullscreenUI.h"
 #include "ImGui/FullscreenUI_Internal.h"
+#include "ImGui/ImGuiDrawnModal.h"
 #include "ImGui/ImGuiFullscreen.h"
 #include "ImGui/ImGuiManager.h"
 #include "ImGui/ImGuiOverlays.h"
@@ -27,11 +28,16 @@
 #include "VR/XRCompositor.h"
 #include "VR/HandCapture.h"
 #include "VR/NearField.h"
+#include "VR/VRBigPicture.h"
 #include "VR/VRManager.h"
 #include "VR/VRMods.h"
 #include "VR/VRModsMenu.h"
+#include "VR/QuickMenuPad.h"
+#include "VR/PadXRSettingsModel.h"
+#include "VR/PadXR.h"
 #include "VR/VRRelaunch.h"
 #include "VR/VROptionsReadout.h"
+#include "VR/WorldProjection.h"
 #include "VR/VRProfileDB.h"
 #include "common/Timer.h"
 #endif
@@ -63,6 +69,7 @@ namespace FullscreenUI
 	{
 		Main,
 		Mods,
+		View,
 	};
 	enum class VRQuickClose
 	{
@@ -72,21 +79,33 @@ namespace FullscreenUI
 	};
 	static VRQuickPage s_vr_quick_page = VRQuickPage::Main;
 	static std::vector<VR::OptionsReadout::Row> s_vr_readout;
+	static std::vector<VR::ViewTier::MenuRow> s_vr_view_rows;
+	static VR::ViewTier::EntryRow s_vr_view_entry;
+	static bool s_vr_view_picked = false;
 	static bool s_vr_readout_ready = false;
 	static u32 s_vr_snapshot_seq = 0;
 	static bool s_vr_snapshot_pending = false;
 	static Common::Timer::Value s_vr_snapshot_time = 0;
 	static bool s_vr_dialog_open = false;
+	static VR::QuickMenuPad::Entry s_vr_quick_entry = VR::QuickMenuPad::Entry::Direct;
 
 	static void RequestVRMenuSnapshot();
 	static void RequestVRQuickMenuClose(VRQuickClose via);
 	static void DrawVRModsPage(bool just_focused);
+	static void DrawVRViewPage(bool just_focused);
 	static void ResetVRQuickMenuState();
 	static void ReportVRRestartRefused(std::string text);
+	static void OpenVRQuickMenuFromPauseMenu(VR::QuickMenuPad::Entry entry);
+	static void VRQuickMenuBackToPauseMenu();
 	static void VRArmRestartAfterGameCloses();
 	static void VRDisarmRestartAfterGameCloses();
 }
 #endif
+
+namespace FullscreenUI
+{
+	static void OpenPauseMenuOnGSThread();
+}
 
 TinyString FullscreenUI::TimeToPrintableString(time_t t)
 {
@@ -521,19 +540,94 @@ void FullscreenUI::OpenPauseMenu()
 		if (!ImGuiManager::InitializeFullscreenUI() || s_current_main_window != MainWindowType::None)
 			return;
 
-		PauseForMenuOpen(true);
-		ForceKeyNavEnabled();
-		s_current_main_window = MainWindowType::PauseMenu;
-		s_current_pause_submenu = PauseSubMenu::None;
-		QueueResetFocus(FocusResetType::WindowChanged);
+		OpenPauseMenuOnGSThread();
 	});
 }
+
+void FullscreenUI::OpenPauseMenuOnGSThread()
+{
+	PauseForMenuOpen(true);
+	ForceKeyNavEnabled();
+	s_current_main_window = MainWindowType::PauseMenu;
+	s_current_pause_submenu = PauseSubMenu::None;
+	QueueResetFocus(FocusResetType::WindowChanged);
+}
+
+#ifdef ENABLE_VR
+namespace FullscreenUI
+{
+static VR::QuickMenuPad::PauseHotkeyOver VRPauseHotkeyOver()
+{
+	using Over = VR::QuickMenuPad::PauseHotkeyOver;
+	switch (s_current_main_window)
+	{
+		case MainWindowType::None: return Over::Nothing;
+		case MainWindowType::PauseMenu: return Over::PauseMenu;
+		case MainWindowType::VRQuickMenu: return Over::QuickMenu;
+		case MainWindowType::Settings: return Over::Settings;
+		default: return Over::OtherWindow;
+	}
+}
+
+static bool VRPauseHotkeyDialogOpen()
+{
+	return FullscreenUI::AreAnyDialogsOpen() || ImGuiFullscreen::IsMessageBoxDialogOpen() ||
+		   ImGuiFullscreen::IsInputDialogOpen() || s_vr_dialog_open ||
+		   ImGuiDrawnModal::AnyDrawnModalOpen() || s_achievements_login_open;
+}
+}
+
+void FullscreenUI::OpenOrClosePauseMenu(std::function<bool()> can_open)
+{
+	if (!VMManager::HasValidVM())
+		return;
+
+	if (SaveStateSelectorUI::IsOpen())
+	{
+		SaveStateSelectorUI::Close();
+		return;
+	}
+
+	MTGS::RunOnGSThread([can_open = std::move(can_open)]() {
+		if (!ImGuiManager::InitializeFullscreenUI())
+			return;
+		const VR::QuickMenuPad::PausePress press =
+			VR::QuickMenuPad::DecidePausePress(VRPauseHotkeyOver(), VRPauseHotkeyDialogOpen());
+		if (VR::QuickMenuPad::PausePressNeedsCanPause(press) && !can_open())
+		{
+			Console.WriteLn("(VR) Pause menu hotkey: open refused (the online lock or the hardcore cooldown).");
+			return;
+		}
+		switch (press)
+		{
+			case VR::QuickMenuPad::PausePress::Open:
+				Console.WriteLn("(VR) Pause menu hotkey: open.");
+				OpenPauseMenuOnGSThread();
+				break;
+			case VR::QuickMenuPad::PausePress::Close:
+				if (s_current_main_window == MainWindowType::Settings)
+					Console.WriteLn("(VR) Pause menu hotkey: closing the settings window to the game.");
+				else
+					Console.WriteLn("(VR) Pause menu hotkey: close.");
+				ClosePauseMenu();
+				break;
+			case VR::QuickMenuPad::PausePress::CloseQuickMenu:
+				Console.WriteLn("(VR) Pause menu hotkey: closing the quick menu to the game.");
+				RequestVRQuickMenuClose(VRQuickClose::Resume);
+				break;
+			case VR::QuickMenuPad::PausePress::Ignore:
+				Console.WriteLn("(VR) Pause menu hotkey: ignored (another menu or a dialog is open).");
+				break;
+		}
+	});
+}
+#endif
 
 void FullscreenUI::OpenVRQuickMenu()
 {
 	if (!VMManager::HasValidVM() || !ImGuiManager::InitializeFullscreenUI() || s_current_main_window != MainWindowType::None)
 		return;
-	const bool online = EmuConfig.DEV9.EthEnable || VMManager::IsOnlineLocked();
+	const bool online = VMManager::IsNetworkAdapterOnForGame() || VMManager::IsOnlineLocked();
 	if (!online)
 		PauseForMenuOpen(true);
 	else
@@ -662,6 +756,82 @@ void FullscreenUI::Shutdown(bool clear_state)
 	s_tried_to_initialize = false;
 }
 
+#ifdef ENABLE_VR
+static void NotePageShown(FullscreenUI::MainWindowType w)
+{
+	const char* shown = nullptr;
+	switch (w)
+	{
+		case FullscreenUI::MainWindowType::Landing: shown = "the landing page"; break;
+		case FullscreenUI::MainWindowType::GameList: shown = "the game list"; break;
+		case FullscreenUI::MainWindowType::StartGame: shown = "the start game page"; break;
+		case FullscreenUI::MainWindowType::Exit: shown = "the exit page"; break;
+		case FullscreenUI::MainWindowType::GameListSettings: shown = "the game list settings"; break;
+		case FullscreenUI::MainWindowType::Settings: shown = "the settings"; break;
+		case FullscreenUI::MainWindowType::Achievements: shown = VMManager::HasValidVM() ? nullptr : "the achievements"; break;
+		case FullscreenUI::MainWindowType::Leaderboards: shown = VMManager::HasValidVM() ? nullptr : "the leaderboards"; break;
+		default: break;
+	}
+	if (VMManager::HasValidVM() && w == FullscreenUI::MainWindowType::Settings)
+		shown = nullptr;
+	static const char* s_page_last = nullptr;
+	if (const char* line = VR::BigPicture::PageLine(VR::LaunchRequestedVR(), s_page_last, shown))
+		Console.WriteLn("(VR) Big Picture page: %s.", line);
+}
+#endif
+
+#ifdef ENABLE_VR
+namespace FullscreenUI
+{
+	static void ApplyGameHandsRow(bool game_hands)
+	{
+		VR::HandCapture::Global().SetEnabled(game_hands);
+		if (game_hands)
+			VR::NearField::SetProfileHands(VR::NearField::Hands::Game);
+		const std::string path = VMManager::GetCurrentGameSettingsPath();
+		if (!Pcsx2Config::VROptions::SaveGameHandsToGameSettings(path, game_hands))
+			Console.Warning("(VR) Game Hands: the game's settings file could not be written; the choice lasts this session.");
+		Host::RunOnCPUThread([]() { VMManager::ReloadGameSettings(); });
+	}
+
+	static void DrawPadMotionRow(SettingsInterface* bsi, float height)
+	{
+		namespace PS = VR::PadXRSettings;
+		bool on = PS::ReadPadMotion([bsi](const char* section, const char* key, bool def) { return bsi->GetBoolValue(section, key, def); });
+		const PS::QuickRow row = PS::QuickMenuRow(on);
+		const std::string title = fmt::format("{} {}", ICON_FA_GAMEPAD, row.title);
+		if (ImGuiFullscreen::ToggleButton(title.c_str(), row.summary.c_str(), &on, true, height))
+		{
+			PS::WritePadMotion([bsi](const char* section, const char* key, bool value) { bsi->SetBoolValue(section, key, value); }, on);
+			SetSettingsChanged(bsi);
+		}
+	}
+
+	static void DrawPadTurnRows(SettingsInterface* bsi, float height)
+	{
+		namespace PS = VR::PadXRSettings;
+		const bool in_effect = VR::PadXR::SnapTurnWantedNow();
+		const auto pad = PS::ReadGamepadTurn([bsi](const char* section, const char* key, const char* def) { return bsi->GetStringValue(section, key, def); });
+		const PS::QuickRow style = PS::GamepadTurnRow(pad, in_effect);
+		if (MenuButton(fmt::format("{} {}##padxr-gamepad-turn", ICON_FA_GAMEPAD, style.title).c_str(), style.summary.c_str(), true, height))
+		{
+			PS::WriteGamepadTurn([bsi](const char* section, const char* key, const char* value) { bsi->SetStringValue(section, key, value); },
+				PS::NextGamepadTurn(pad));
+			SetSettingsChanged(bsi);
+		}
+		const int deg = PS::ReadSnapDegrees([bsi](const char* section, const char* key, int def) { return bsi->GetIntValue(section, key, def); });
+		const PS::QuickRow angle = PS::SnapAngleRow(deg, in_effect);
+		if (MenuButton(fmt::format("{} {}##padxr-snap-angle", ICON_FA_ARROWS_ROTATE, angle.title).c_str(), angle.summary.c_str(), true, height))
+		{
+			PS::WriteSnapDegrees([bsi](const char* section, const char* key, int value) { bsi->SetIntValue(section, key, value); },
+				PS::NextSnapDegrees(deg));
+			SetSettingsChanged(bsi);
+		}
+	}
+
+}
+#endif
+
 void FullscreenUI::Render()
 {
 	if (!s_initialized)
@@ -700,6 +870,9 @@ void FullscreenUI::Render()
 	if (s_current_main_window == MainWindowType::None && (EmuConfig.Achievements.Overlays || EmuConfig.Achievements.LBOverlays))
 		Achievements::DrawGameOverlays();
 
+#ifdef ENABLE_VR
+	NotePageShown(s_current_main_window);
+#endif
 	switch (s_current_main_window)
 	{
 		case MainWindowType::Landing:
@@ -838,7 +1011,8 @@ void FullscreenUI::ReturnToMainWindow()
 		return;
 	}
 
-	if (ShouldDefaultToGameList())
+	const bool game_list = ShouldDefaultToGameList();
+	if (game_list)
 		SwitchToGameList();
 	else
 		SwitchToLanding();
@@ -1135,7 +1309,13 @@ void FullscreenUI::ConfirmShutdownIfMemcardBusy(std::function<void(bool)> callba
 
 bool FullscreenUI::ShouldDefaultToGameList()
 {
-	return Host::GetBaseBoolSettingValue("UI", "FullscreenUIDefaultToGameList", false);
+	const bool ini = Host::GetBaseBoolSettingValue("UI", "FullscreenUIDefaultToGameList", false);
+#ifdef ENABLE_VR
+	const bool list = VR::BigPicture::FirstPageIsGameList(VR::LaunchRequestedVR(), VR::GetLaunchSeat(), ini);
+	return list;
+#else
+	return ini;
+#endif
 }
 
 void FullscreenUI::LoadCustomBackground()
@@ -1623,16 +1803,23 @@ static void DrawShadowedText(
 #ifdef ENABLE_VR
 static void DrawVRWrappedRow(const std::string& text, const char* id, float min_height)
 {
-	const float width = std::max(1.0f, ImGui::GetContentRegionAvail().x - ImGui::GetStyle().FramePadding.x * 2.0f);
-	const float text_h = g_large_font.first->CalcTextSizeA(g_large_font.second, FLT_MAX, width, text.c_str()).y;
+	const float bar_w = LayoutScale(3.0f);
+	const float bar_gap = LayoutScale(8.0f);
+	const float width = std::max(1.0f, ImGui::GetContentRegionAvail().x - ImGui::GetStyle().FramePadding.x * 2.0f - bar_w - bar_gap);
+	const float text_h = g_medium_font.first->CalcTextSizeA(g_medium_font.second, FLT_MAX, width, text.c_str()).y;
 	ImVec2 min, max;
 	bool visible, hovered;
-	MenuButtonFrame(id, true, std::max(min_height, ImGuiFullscreen::LayoutUnscale(text_h)), &visible, &hovered, &min, &max);
+	MenuButtonFrame(id, true, std::max(min_height, ImGuiFullscreen::LayoutUnscale(text_h)), &visible, &hovered, &min, &max, 0,
+		0.0f);
 	if (!visible)
 		return;
-	const ImVec4 clip(min.x, min.y, max.x, max.y);
-	ImGuiFullscreen::AddTextWithShadow(ImGui::GetWindowDrawList(), g_large_font, min, ImGui::GetColorU32(ImGuiCol_Text), text.c_str(),
-		nullptr, width, &clip);
+	ImDrawList* dl = ImGui::GetWindowDrawList();
+	if (hovered)
+		dl->AddRectFilled(min, ImVec2(min.x + bar_w, max.y), ImGui::GetColorU32(ImGuiCol_ButtonHovered));
+	const ImVec2 text_pos(min.x + bar_w + bar_gap, min.y);
+	const ImVec4 clip(text_pos.x, min.y, max.x, max.y);
+	ImGuiFullscreen::AddTextWithShadow(dl, g_medium_font, text_pos, ImGui::GetColorU32(ImGuiCol_TextDisabled), text.c_str(), nullptr,
+		width, &clip);
 }
 
 static bool DrawVRModLine(const char* id, const VR::ModsMenu::LineText& t, bool on, bool enabled, float min_height)
@@ -1684,7 +1871,89 @@ static bool DrawVRModLine(const char* id, const VR::ModsMenu::LineText& t, bool 
 	dl->AddCircleFilled(ImVec2(toggle_pos.x + radius + tv * (toggle_width - radius * 2.0f), toggle_pos.y + radius), radius - 1.5f, col_knob, 32);
 	return pressed;
 }
+
+static bool DrawVRViewLine(const char* id, const VR::ViewTier::MenuRow& row, float min_height)
+{
+	const float row_gap = LayoutScale(4.0f);
+	const float text_w = std::max(1.0f, ImGui::GetContentRegionAvail().x - ImGui::GetStyle().FramePadding.x * 2.0f);
+	const std::string name = row.in_use ? fmt::format("{} {}", ICON_FA_CHECK, row.text) : row.text;
+	const auto height_of = [text_w](const std::pair<ImFont*, float>& font, const std::string& s) {
+		return s.empty() ? 0.0f : font.first->CalcTextSizeA(font.second, FLT_MAX, text_w, s.c_str()).y;
+	};
+	const std::string* lines[] = {&row.description, &row.display_line, &row.note};
+	float content = height_of(g_large_font, name);
+	for (const std::string* l : lines)
+		content += l->empty() ? 0.0f : row_gap + height_of(g_medium_font, *l);
+	ImVec2 min, max;
+	bool visible, hovered;
+	const bool pressed = MenuButtonFrame(id, row.selectable, std::max(min_height, ImGuiFullscreen::LayoutUnscale(content)), &visible,
+		&hovered, &min, &max, ImGuiButtonFlags_PressedOnClick);
+	if (!visible)
+		return false;
+	ImDrawList* dl = ImGui::GetWindowDrawList();
+	const ImVec4 clip(min.x, min.y, min.x + text_w, max.y);
+	const ImVec4 text_col = ImGui::GetStyleColorVec4(row.selectable ? ImGuiCol_Text : ImGuiCol_TextDisabled);
+	float y = min.y;
+	ImGuiFullscreen::AddTextWithShadow(dl, g_large_font, ImVec2(min.x, y), ImGui::GetColorU32(text_col), name.c_str(), nullptr, text_w, &clip);
+	y += height_of(g_large_font, name);
+	const float alphas[] = {0.85f, 0.85f, 1.0f};
+	for (size_t i = 0; i < std::size(lines); i++)
+	{
+		if (lines[i]->empty())
+			continue;
+		y += row_gap;
+		ImGuiFullscreen::AddTextWithShadow(dl, g_medium_font, ImVec2(min.x, y), ImGui::GetColorU32(MulAlpha(text_col, alphas[i])),
+			lines[i]->c_str(), nullptr, text_w, &clip);
+		y += height_of(g_medium_font, *lines[i]);
+	}
+	return pressed;
+}
 #endif
+
+static bool VRGameShapeCurved(SettingsInterface* bsi, bool game_running)
+{
+	auto lock = Host::GetSettingsLock();
+	const SettingsInterface* game = game_running ? Host::Internal::GetGameSettingsLayer() : nullptr;
+	const SettingsInterface* from = (game && game->ContainsValue("VR", "ScreenShape")) ? game : bsi;
+	return from->GetSmallStringValue("VR", "ScreenShape", "flat") == "curved";
+}
+
+static void DrawVRHeadCameraRow(SettingsInterface* bsi, u32 disc_crc, bool shape_curved, float h)
+{
+	const Pcsx2Config::VROptions::QuickMenuHeadCameraRowState hc_state =
+		Pcsx2Config::VROptions::QuickMenuHeadCameraRow(disc_crc, shape_curved ? "curved" : "flat");
+	const bool hc_enabled = (hc_state == Pcsx2Config::VROptions::QuickMenuHeadCameraRowState::Curved);
+	bool head_camera;
+	{
+		auto lock = Host::GetSettingsLock();
+		const SettingsInterface* game = (disc_crc != 0) ? Host::Internal::GetGameSettingsLayer() : nullptr;
+		const SettingsInterface* from = (game && game->ContainsValue("VR", "HeadCamera")) ? game : bsi;
+		head_camera = from->GetBoolValue("VR", "HeadCamera", true);
+	}
+	const std::string_view hc_reason =
+		(hc_state == Pcsx2Config::VROptions::QuickMenuHeadCameraRowState::NoGame) ?
+			FSUI_VSTR("No game is running: this row sets the running game's head camera.") :
+			(hc_state == Pcsx2Config::VROptions::QuickMenuHeadCameraRowState::Flat) ?
+			FSUI_VSTR("The screen is flat: choose Curved under Screen Shape to set head-look for this game.") :
+			std::string_view();
+	const std::string hc_summary = hc_reason.empty() ?
+		std::string(Pcsx2Config::VROptions::QuickMenuRowLabel("HeadCamera")) :
+		fmt::format("{}. {}", Pcsx2Config::VROptions::QuickMenuRowLabel("HeadCamera"), hc_reason);
+	if (ImGuiFullscreen::ToggleButton(FSUI_ICONSTR(ICON_FA_VIDEO, "Head Camera"), hc_summary.c_str(), &head_camera,
+			hc_enabled, h) && hc_enabled)
+	{
+		const std::string path = VMManager::GetCurrentGameSettingsPath();
+		if (!Pcsx2Config::VROptions::SaveHeadCameraToGameSettings(path, head_camera))
+			Console.Warning("(VR) Head Camera: the game's settings file could not be written.");
+		Host::RunOnCPUThread([]() { VMManager::ReloadGameSettings(); });
+	}
+}
+
+static void DrawVRStereoRow(SettingsInterface* bsi, float h)
+{
+	FullscreenUI::DrawToggleSetting(bsi, FSUI_ICONSTR(ICON_FA_GLASSES, "Stereo"), Pcsx2Config::VROptions::QuickMenuRowLabel("StereoMode"),
+		"VR", "StereoMode", true, true, false, h);
+}
 
 void FullscreenUI::DrawVRQuickMenu()
 {
@@ -1698,8 +1967,11 @@ void FullscreenUI::DrawVRQuickMenu()
 	if (BeginFullscreenWindow(window_pos, window_size, "vr_quick_menu", ImVec4(0.0f, 0.0f, 0.0f, 0.0f), 0.0f,
 			ImVec2(10.0f, 10.0f), ImGuiWindowFlags_NoBackground))
 	{
+		const bool reset_was_queued = ImGuiFullscreen::IsFocusResetQueued();
 		const bool just_focused = ResetFocusHere();
 #ifdef ENABLE_VR
+		if (reset_was_queued && !ImGuiFullscreen::IsFocusResetQueued())
+			ImGui::SetScrollY(0.0f);
 		if (s_vr_quick_page == VRQuickPage::Mods)
 		{
 			DrawVRModsPage(just_focused);
@@ -1709,6 +1981,12 @@ void FullscreenUI::DrawVRQuickMenu()
 		if (!s_vr_snapshot_pending &&
 			Common::Timer::ConvertValueToSeconds(Common::Timer::GetCurrentValue() - s_vr_snapshot_time) >= 1.0)
 			RequestVRMenuSnapshot();
+		if (s_vr_quick_page == VRQuickPage::View)
+		{
+			DrawVRViewPage(just_focused);
+			EndFullscreenWindow();
+			return;
+		}
 		BeginMenuButtons(0, 0.0f, ImGuiFullscreen::LAYOUT_MENU_BUTTON_X_PADDING, ImGuiFullscreen::LAYOUT_MENU_BUTTON_Y_PADDING,
 			ImGuiFullscreen::LAYOUT_MENU_BUTTON_HEIGHT_NO_SUMMARY);
 #else
@@ -1716,12 +1994,43 @@ void FullscreenUI::DrawVRQuickMenu()
 			ImGuiFullscreen::LAYOUT_MENU_BUTTON_HEIGHT_NO_SUMMARY);
 #endif
 
+#ifdef ENABLE_VR
+		const bool to_pause_menu = (VR::QuickMenuPad::BackFrom(s_vr_quick_entry, false) == VR::QuickMenuPad::Back::PauseMenu);
+		const bool resume_runs_the_game = (VMManager::GetState() == VMState::Paused) && !s_was_paused_on_quick_menu_open;
+		const std::string resume_title = (s_vr_view_picked && resume_runs_the_game) ?
+											 std::string(FSUI_ICONSTR(ICON_FA_PLAY, "Resume to see it")) :
+											 std::string(FSUI_ICONSTR(ICON_FA_PLAY, "Resume"));
+		if (just_focused)
+			ImGui::SetFocusID(ImGui::GetID((to_pause_menu && !s_vr_view_picked) ? FSUI_ICONSTR(ICON_PF_BACKWARD, "Back To Pause Menu") :
+																				resume_title.c_str()),
+				ImGui::GetCurrentWindow());
+		if (to_pause_menu && ActiveButton(FSUI_ICONSTR(ICON_PF_BACKWARD, "Back To Pause Menu"), false))
+		{
+			EndMenuButtons();
+			EndFullscreenWindow();
+			VRQuickMenuBackToPauseMenu();
+			return;
+		}
+#else
 		if (just_focused)
 			ImGui::SetFocusID(ImGui::GetID(FSUI_ICONSTR(ICON_FA_PLAY, "Resume")), ImGui::GetCurrentWindow());
+#endif
 
-		if (ActiveButton(FSUI_ICONSTR(ICON_FA_PLAY, "Resume"), false) || WantsToCloseMenu())
+#ifdef ENABLE_VR
+		const bool resume_pressed = ActiveButton(resume_title.c_str(), false);
+#else
+		const bool resume_pressed = ActiveButton(FSUI_ICONSTR(ICON_FA_PLAY, "Resume"), false);
+#endif
+		if (resume_pressed || WantsToCloseMenu())
 		{
 #ifdef ENABLE_VR
+			if (!resume_pressed && to_pause_menu)
+			{
+				EndMenuButtons();
+				EndFullscreenWindow();
+				VRQuickMenuBackToPauseMenu();
+				return;
+			}
 			RequestVRQuickMenuClose(VRQuickClose::Resume);
 			EndMenuButtons();
 			EndFullscreenWindow();
@@ -1734,41 +2043,83 @@ void FullscreenUI::DrawVRQuickMenu()
 #ifdef ENABLE_VR
 		if (VR::WantsVR() && ActiveButton(FSUI_ICONSTR(ICON_FA_ARROWS_ROTATE, "Recenter"), false))
 			VR::XRCompositor::RequestUiRecentre();
-#endif
-
-		SettingsInterface* bsi = GetEditingSettingsInterface(false);
-		const float h = ImGuiFullscreen::LAYOUT_MENU_BUTTON_HEIGHT_NO_SUMMARY;
-		DrawFloatRangeSetting(bsi, FSUI_ICONSTR(ICON_FA_TV, "Screen Distance"), nullptr, "VR", "ScreenDistance", 2.0f, 0.5f,
-			10.0f, "%.1f m", 1.0f, true, h);
-		DrawFloatRangeSetting(bsi, FSUI_ICONSTR(ICON_FA_TV, "Screen Height"), nullptr, "VR", "ScreenHeight", 1.4f, 0.3f, 6.0f,
-			"%.1f m", 1.0f, true, h);
-		DrawFloatRangeSetting(bsi, FSUI_ICONSTR(ICON_FA_ARROWS_UP_DOWN, "Screen Vertical Offset"), nullptr, "VR",
-			"ScreenVerticalOffset", 0.0f, -1.0f, 1.0f, "%.2f m", 1.0f, true, h);
-		DrawFloatRangeSetting(bsi, FSUI_ICONSTR(ICON_FA_TV, "Screen Curve"), nullptr, "VR", "ScreenArcDeg", 100.0f, 0.0f, 270.0f,
-			"%.0f deg", 1.0f, true, h);
-		DrawToggleSetting(bsi, FSUI_ICONSTR(ICON_FA_GLASSES, "Stereo"), nullptr, "VR", "StereoMode", true, true, false, h);
-		DrawToggleSetting(bsi, FSUI_ICONSTR(ICON_FA_VIDEO, "Head Camera"), nullptr, "VR", "HeadCamera", true, true, false, h);
-#ifdef ENABLE_VR
-		if (VR::HandCapture::Global().HasRecipe() && !s_current_disc_serial.empty() && s_current_disc_crc != 0)
+		if (!s_vr_view_rows.empty() && !s_current_disc_serial.empty() && s_current_disc_crc != 0)
 		{
-			bool game_hands = VR::HandCapture::Global().Enabled();
-			if (ImGuiFullscreen::ToggleButton(FSUI_ICONSTR(ICON_FA_GAMEPAD, "Game Hands"), nullptr, &game_hands, true, h))
+			const std::string value = fmt::format("{} {}", s_vr_view_entry.value, ICON_FA_CHEVRON_RIGHT);
+			if (MenuButtonWithValue(FSUI_ICONSTR(ICON_FA_EYE, "View"), s_vr_view_entry.summary.c_str(), value.c_str(), true,
+					ImGuiFullscreen::LAYOUT_MENU_BUTTON_HEIGHT))
 			{
-				VR::HandCapture::Global().SetEnabled(game_hands);
-				if (game_hands)
-					VR::NearField::SetProfileHands(VR::NearField::Hands::Game);
-				INISettingsInterface gsi(VMManager::GetGameSettingsPath(s_current_disc_serial, s_current_disc_crc));
-				gsi.Load();
-				gsi.SetBoolValue("VR", "GameHands", game_hands);
-				if (!gsi.Save())
-					Console.Warning("(VR) Game Hands: the game's settings file could not be written; the choice lasts this session.");
-				Host::RunOnCPUThread([]() { VMManager::ReloadGameSettings(); });
+				s_vr_quick_page = VRQuickPage::View;
+				QueueResetFocus(FocusResetType::WindowChanged);
 			}
 		}
 #endif
 
+		SettingsInterface* bsi = GetEditingSettingsInterface(false);
+		const float h = ImGuiFullscreen::LAYOUT_MENU_BUTTON_HEIGHT_NO_SUMMARY;
+		if (Pcsx2Config::VROptions::PinFlatScreenDistance(*bsi))
+			SetSettingsChanged(bsi);
+		DrawFloatRangeSetting(bsi, FSUI_ICONSTR(ICON_FA_TV, "Flat Screen Distance"), Pcsx2Config::VROptions::QuickMenuRowLabel("FlatScreenDistance"),
+			"VR", "FlatScreenDistance", 2.0f, 0.5f, 10.0f, "%.1f m", 1.0f, true, h);
+		DrawFloatRangeSetting(bsi, FSUI_ICONSTR(ICON_FA_TV, "Flat Screen Height"), Pcsx2Config::VROptions::QuickMenuRowLabel("ScreenHeight"), "VR", "ScreenHeight",
+			1.4f, 0.3f, 6.0f, "%.1f m", 1.0f, true, h);
+		DrawFloatRangeSetting(bsi, FSUI_ICONSTR(ICON_FA_TV, "Curved Screen Distance"), Pcsx2Config::VROptions::QuickMenuRowLabel("ScreenDistance"),
+			"VR", "ScreenDistance", 2.0f, 0.5f, 10.0f, "%.1f m", 1.0f, true, h);
+		DrawFloatRangeSetting(bsi, FSUI_ICONSTR(ICON_FA_ARROWS_UP_DOWN, "Screen Vertical Offset"),
+			Pcsx2Config::VROptions::QuickMenuRowLabel("ScreenVerticalOffset"), "VR", "ScreenVerticalOffset", 0.0f, -1.0f, 1.0f, "%.2f m", 1.0f, true, h);
+		{
+			const bool shape_row_enabled = (s_current_disc_crc != 0);
+			const std::string shape_summary = fmt::format("{}. {}", Pcsx2Config::VROptions::QuickMenuRowLabel("ScreenShape"),
+				shape_row_enabled ?
+					FSUI_VSTR("Flat turns head-look off, Curved turns it on. For games whose profile does not set a shape.") :
+					FSUI_VSTR("No game is running: this row sets the running game's shape. The global shape is on the VR settings page."));
+			const bool shape_curved = VRGameShapeCurved(bsi, shape_row_enabled);
+			if (MenuButtonWithValue(FSUI_ICONSTR(ICON_FA_TV, "Screen Shape"), shape_summary.c_str(),
+					shape_curved ? FSUI_CSTR("Curved") : FSUI_CSTR("Flat"), shape_row_enabled, h))
+			{
+				ImGuiFullscreen::ChoiceDialogOptions cd_options;
+				cd_options.emplace_back(FSUI_STR("Flat (turns head-look off)"), !shape_curved);
+				cd_options.emplace_back(FSUI_STR("Curved (turns head-look on)"), shape_curved);
+				OpenChoiceDialog(FSUI_ICONSTR(ICON_FA_TV, "Screen Shape"), false, std::move(cd_options),
+					[](s32 index, const std::string& title, bool checked) {
+						const std::string path = VMManager::GetCurrentGameSettingsPath();
+						if ((index == 0 || index == 1) && !path.empty())
+						{
+							const char* value = (index == 1) ? "curved" : "flat";
+							if (!Pcsx2Config::VROptions::SaveShapeToGameSettings(path, value))
+								Console.Warning("(VR) Screen Shape: the game's settings file could not be written.");
+							Host::RunOnCPUThread([]() { VMManager::ReloadGameSettings(); });
+						}
+						CloseChoiceDialog();
+					});
+			}
+			DrawFloatRangeSetting(bsi, FSUI_ICONSTR(ICON_FA_TV, "Screen Curve"), Pcsx2Config::VROptions::QuickMenuRowLabel("ScreenArcDeg"),
+				"VR", "ScreenArcDeg", 100.0f, 0.0f, 270.0f, "%.0f deg", 1.0f, true, h);
+			DrawVRStereoRow(bsi, h);
+			DrawVRHeadCameraRow(bsi, s_current_disc_crc, shape_curved, h);
+		}
+#ifdef ENABLE_VR
+		if (VR::HandCapture::Global().HasRecipe() && !s_current_disc_serial.empty() && s_current_disc_crc != 0)
+		{
+			bool game_hands = VR::HandCapture::Global().Enabled();
+			if (ImGuiFullscreen::ToggleButton(FSUI_ICONSTR(ICON_FA_GAMEPAD, "Game Hands"),
+					Pcsx2Config::VROptions::QuickMenuRowLabel("GameHands"), &game_hands, true, h))
+				ApplyGameHandsRow(game_hands);
+		}
+#endif
+
+#ifdef ENABLE_VR
+		DrawPadMotionRow(bsi, h);
+		DrawPadTurnRows(bsi, h);
+#endif
+
 		const bool paused = (VMManager::GetState() == VMState::Paused);
-		if (ActiveButton(paused ? FSUI_ICONSTR(ICON_FA_PLAY, "Unpause Game") : FSUI_ICONSTR(ICON_FA_PAUSE, "Pause Game"), false))
+		const VMManager::ResumeRow resume_row = VMManager::GetResumeRow(paused);
+		if (resume_row == VMManager::ResumeRow::Crashed)
+		{
+			ActiveButton(FSUI_ICONSTR(ICON_FA_TRIANGLE_EXCLAMATION, "The game has crashed: Close Game, or load a state"), false, false);
+		}
+		else if (ActiveButton(resume_row == VMManager::ResumeRow::Unpause ? FSUI_ICONSTR(ICON_FA_PLAY, "Unpause Game") : FSUI_ICONSTR(ICON_FA_PAUSE, "Pause Game"), false))
 		{
 			s_was_paused_on_quick_menu_open = !paused;
 			Host::RunOnCPUThread([pause = !paused]() { VMManager::SetPaused(pause); });
@@ -1813,8 +2164,12 @@ void FullscreenUI::DrawVRQuickMenu()
 void FullscreenUI::ResetVRQuickMenuState()
 {
 	s_vr_quick_page = VRQuickPage::Main;
+	s_vr_quick_entry = VR::QuickMenuPad::Entry::Direct;
 	s_vr_mods_model.Discard();
 	s_vr_readout.clear();
+	s_vr_view_rows.clear();
+	s_vr_view_entry = {};
+	s_vr_view_picked = false;
 	s_vr_readout_ready = false;
 	s_vr_snapshot_seq++;
 	s_vr_snapshot_pending = false;
@@ -1840,7 +2195,6 @@ static VR::OptionsReadout::Facts GatherVRMenuFacts()
 		f.stereo_use_profile = {c.StereoUseProfile, in_game("StereoUseProfile")};
 		f.head_camera = {c.HeadCamera, in_game("HeadCamera")};
 		f.game_fov = {c.GameFov, in_game("GameFov")};
-		f.world_projection = {c.WorldProjection, in_game("WorldProjection")};
 		f.follows_patch_aspect = {c.ScreenFollowsPatchAspect, in_game("ScreenFollowsPatchAspect")};
 		f.stereo_separation = {c.StereoSeparation, in_game("StereoSeparation")};
 		f.stereo_convergence = {c.StereoConvergence, in_game("StereoConvergence")};
@@ -1870,9 +2224,7 @@ static VR::OptionsReadout::Facts GatherVRMenuFacts()
 		f.p_camera = p->camera.has_value();
 		f.p_fov = p->fov.has_value();
 		f.p_projection = p->projection.has_value();
-		f.p_screen_distance = p->screen_distance;
-		f.p_screen_height = p->screen_height;
-		f.p_screen_arc_deg = p->screen_arc_deg;
+		f.has_view = VR::WorldProjection::LastDecision(&f.view, &f.view_offered);
 		f.p_follow_head = p->screen_follow_head;
 		if (p->screen_curve_fallback.has_value())
 			f.p_curve_fallback = std::string(VR::ScreenCurve::FallbackName(p->screen_curve_fallback.value()));
@@ -1895,13 +2247,25 @@ void FullscreenUI::RequestVRMenuSnapshot()
 		VR::Mods::EnsureLoaded();
 		std::vector<VR::Mods::Line> lines = VR::Mods::Lines();
 		std::vector<VR::Mods::Mod> mods = VR::Mods::ModsOf(VMManager::GetDiscSerial());
-		std::vector<VR::OptionsReadout::Row> rows = VR::OptionsReadout::Describe(GatherVRMenuFacts());
-		MTGS::RunOnGSThread([seq, lines = std::move(lines), mods = std::move(mods), rows = std::move(rows)]() {
+		const VR::OptionsReadout::Facts facts = GatherVRMenuFacts();
+		std::vector<VR::OptionsReadout::Row> rows = VR::OptionsReadout::Describe(facts);
+		std::vector<VR::ViewTier::MenuRow> views;
+		VR::ViewTier::EntryRow entry;
+		if (facts.running && facts.has_profile && facts.has_view)
+		{
+			const bool narrow = VR::DisplayFit::Get().tight;
+			views = VR::ViewTier::MenuRows(facts.view, facts.view_offered, narrow);
+			entry = VR::ViewTier::Entry(facts.view, facts.view_offered, narrow);
+		}
+		MTGS::RunOnGSThread([seq, lines = std::move(lines), mods = std::move(mods), rows = std::move(rows), views = std::move(views),
+								entry = std::move(entry)]() {
 			if (!IsInitialized() || seq != s_vr_snapshot_seq)
 				return;
 			s_vr_mods_model.SetMods(mods);
 			s_vr_mods_model.SetLines(lines);
 			s_vr_readout = rows;
+			s_vr_view_rows = views;
+			s_vr_view_entry = entry;
 			s_vr_readout_ready = true;
 			s_vr_snapshot_pending = false;
 		});
@@ -2034,6 +2398,60 @@ void FullscreenUI::RequestVRQuickMenuClose(VRQuickClose via)
 		Console.WriteLn("(VR) UiPanel: %s closed (system button).", "quick menu");
 }
 
+void FullscreenUI::DrawVRViewPage(bool just_focused)
+{
+	const float h = ImGuiFullscreen::LAYOUT_MENU_BUTTON_HEIGHT_NO_SUMMARY;
+	BeginMenuButtons(0, 0.0f, ImGuiFullscreen::LAYOUT_MENU_BUTTON_X_PADDING, ImGuiFullscreen::LAYOUT_MENU_BUTTON_Y_PADDING,
+		ImGuiFullscreen::LAYOUT_MENU_BUTTON_HEIGHT_NO_SUMMARY);
+	if (just_focused)
+	{
+		size_t at = 0;
+		for (size_t i = 0; i < s_vr_view_rows.size(); i++)
+			at = s_vr_view_rows[i].in_use ? i : at;
+		const std::string focus_id = s_vr_view_rows.empty() ? std::string(FSUI_ICONSTR(ICON_FA_ARROW_LEFT, "Back")) :
+															  fmt::format("##vr-view-{}", at);
+		ImGui::SetFocusID(ImGui::GetID(focus_id.c_str()), ImGui::GetCurrentWindow());
+	}
+	if (ActiveButton(FSUI_ICONSTR(ICON_FA_ARROW_LEFT, "Back"), false) || WantsToCloseMenu())
+	{
+		s_vr_quick_page = VRQuickPage::Main;
+		QueueResetFocus(FocusResetType::WindowChanged);
+	}
+	MenuHeading("View for this game");
+	const bool have_game = !s_current_disc_serial.empty() && s_current_disc_crc != 0;
+	if (s_vr_view_rows.empty() || !have_game)
+		ActiveButton("Reading this game's views...", false, false, h);
+	for (size_t i = 0; have_game && i < s_vr_view_rows.size(); i++)
+	{
+		const VR::ViewTier::MenuRow& row = s_vr_view_rows[i];
+		const std::string id = fmt::format("##vr-view-{}", i);
+		if (DrawVRViewLine(id.c_str(), row, h) && row.selectable && !row.in_use)
+		{
+			const std::string path = VMManager::GetCurrentGameSettingsPath();
+			INISettingsInterface gsi(path);
+			gsi.Load();
+			VR::ViewTier::WritePick(&gsi, row.tier);
+			if (path.empty() || !gsi.Save())
+				Console.Warning("(VR) View: the game's settings file could not be written; the choice lasts this session.");
+			Console.WriteLnFmt("(VR) View: the player picked {} for this game.", VR::ViewTier::Name(row.tier));
+			Host::RunOnCPUThread([tier = row.tier]() {
+				VMManager::ReloadGameSettings();
+				VR::WorldProjection::ApplyMenuPick(tier);
+			});
+			RequestVRMenuSnapshot();
+			s_vr_view_picked = true;
+			s_vr_quick_page = VRQuickPage::Main;
+			QueueResetFocus(FocusResetType::WindowChanged);
+			break;
+		}
+	}
+	MenuHeading("What this view uses");
+	SettingsInterface* bsi = GetEditingSettingsInterface(false);
+	DrawVRStereoRow(bsi, h);
+	DrawVRHeadCameraRow(bsi, s_current_disc_crc, VRGameShapeCurved(bsi, s_current_disc_crc != 0), h);
+	EndMenuButtons();
+}
+
 void FullscreenUI::DrawVRModsPage(bool just_focused)
 {
 	const float h = ImGuiFullscreen::LAYOUT_MENU_BUTTON_HEIGHT;
@@ -2043,6 +2461,12 @@ void FullscreenUI::DrawVRModsPage(bool just_focused)
 		ImGui::SetFocusID(ImGui::GetID(FSUI_ICONSTR(ICON_FA_ARROW_LEFT, "Back")), ImGui::GetCurrentWindow());
 	if (ActiveButton(FSUI_ICONSTR(ICON_FA_ARROW_LEFT, "Back"), false) || WantsToCloseMenu())
 	{
+		if (VR::QuickMenuPad::BackFrom(s_vr_quick_entry, true) == VR::QuickMenuPad::Back::PauseMenu)
+		{
+			EndMenuButtons();
+			VRQuickMenuBackToPauseMenu();
+			return;
+		}
 		s_vr_quick_page = VRQuickPage::Main;
 		QueueResetFocus(FocusResetType::WindowChanged);
 	}
@@ -2101,6 +2525,29 @@ void FullscreenUI::VRArmRestartAfterGameCloses()
 void FullscreenUI::VRDisarmRestartAfterGameCloses()
 {
 	VR::Relaunch::CancelRestartAfterGameCloses();
+}
+
+void FullscreenUI::OpenVRQuickMenuFromPauseMenu(VR::QuickMenuPad::Entry entry)
+{
+	if (!VMManager::HasValidVM() || s_current_main_window != MainWindowType::PauseMenu)
+		return;
+	ForceKeyNavEnabled();
+	s_current_main_window = MainWindowType::VRQuickMenu;
+	s_current_pause_submenu = PauseSubMenu::None;
+	ResetVRQuickMenuState();
+	s_vr_quick_entry = entry;
+	s_vr_quick_page = (entry == VR::QuickMenuPad::Entry::PauseMenuMods) ? VRQuickPage::Mods : VRQuickPage::Main;
+	QueueResetFocus(FocusResetType::WindowChanged);
+	RequestVRMenuSnapshot();
+	Console.WriteLn("(VR) UiPanel: quick menu open (from the pause menu, %s page).",
+		(entry == VR::QuickMenuPad::Entry::PauseMenuMods) ? "Mods" : "main");
+}
+
+void FullscreenUI::VRQuickMenuBackToPauseMenu()
+{
+	OpenPauseSubMenu(PauseSubMenu::None);
+	if (s_current_main_window == MainWindowType::PauseMenu)
+		Console.WriteLn("(VR) UiPanel: quick menu: back to the pause menu.");
 }
 
 bool FullscreenUI::VRQuickMenuBlocksLeave()
@@ -2228,7 +2675,11 @@ void FullscreenUI::DrawPauseMenu(MainWindowType type)
 			ImVec2(10.0f, 10.0f), ImGuiWindowFlags_NoBackground))
 	{
 		static constexpr u32 submenu_item_count[] = {
+#ifdef ENABLE_VR
+			13,
+#else
 			11,
+#endif
 			4,
 			3,
 		};
@@ -2289,6 +2740,14 @@ void FullscreenUI::DrawPauseMenu(MainWindowType type)
 
 				if (ActiveButton(FSUI_ICONSTR(ICON_FA_PLAY, "Resume Game"), false) || WantsToCloseMenu())
 					ClosePauseMenu();
+
+#ifdef ENABLE_VR
+				if (ActiveButton(FSUI_ICONSTR(ICON_FA_GLASSES, "VR Quick Menu"), false))
+					OpenVRQuickMenuFromPauseMenu(VR::QuickMenuPad::Entry::PauseMenuMain);
+
+				if (ActiveButton(FSUI_ICONSTR(ICON_FA_PUZZLE_PIECE, "Mods"), false))
+					OpenVRQuickMenuFromPauseMenu(VR::QuickMenuPad::Entry::PauseMenuMods);
+#endif
 
 				if (ActiveButton(FSUI_ICONSTR(ICON_FA_FORWARD_FAST, "Toggle Frame Limit"), false))
 				{

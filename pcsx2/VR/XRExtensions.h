@@ -3,6 +3,8 @@
 
 #pragma once
 
+#include "VR/PredictGuard.h"
+
 #include <openxr/openxr.h>
 
 #include <vector>
@@ -12,6 +14,7 @@ namespace VR::XRExtensions
 	inline constexpr const char* kVulkanEnable2 = "XR_KHR_vulkan_enable2";
 	inline constexpr const char* kVulkanEnable = "XR_KHR_vulkan_enable";
 	inline constexpr const char* kFrameController = "XR_VALVE_frame_controller_interaction";
+	inline constexpr const char* kRuntimeClock = PredictGuard::kClockExtension;
 
 	struct Offered
 	{
@@ -20,6 +23,8 @@ namespace VR::XRExtensions
 		bool hand_tracking = false;
 		bool frame_controller = false;
 		bool hand_interaction = false;
+		bool runtime_clock = false;
+		bool color_scale_bias = false;
 	};
 
 	inline std::vector<const char*> ToEnable(const Offered& o)
@@ -32,14 +37,12 @@ namespace VR::XRExtensions
 			out.push_back(XR_EXT_HAND_TRACKING_EXTENSION_NAME);
 		if (o.frame_controller)
 			out.push_back(kFrameController);
-#ifndef VR_XRSESSION_PLANTED_HAND_INTERACTION_DROPPED
 		if (o.hand_interaction)
 			out.push_back(XR_EXT_HAND_INTERACTION_EXTENSION_NAME);
-#endif
-#ifdef VR_XRSESSION_PLANTED_FOUR_SLOTS
-		if (out.size() > 4)
-			out.resize(4);
-#endif
+		if (o.runtime_clock)
+			out.push_back(kRuntimeClock);
+		if (o.color_scale_bias)
+			out.push_back(XR_KHR_COMPOSITION_LAYER_COLOR_SCALE_BIAS_EXTENSION_NAME);
 		return out;
 	}
 }

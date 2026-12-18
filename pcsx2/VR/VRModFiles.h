@@ -28,7 +28,6 @@ namespace VR::ModFiles
 		u32 version = 0;
 	};
 	const std::vector<Feature>& Features();
-	void SetFeaturesForTest(std::vector<Feature> features);
 	std::optional<u32> FeatureVersion(std::string_view slug);
 
 	struct Name
@@ -56,6 +55,17 @@ namespace VR::ModFiles
 	std::vector<File> ScanAll();
 
 	std::vector<File> Scan(std::vector<std::string>* notes);
+
+	inline constexpr char kGameFileName[] = "game.yaml";
+	struct GameFile
+	{
+		std::string serial;
+		std::string path;
+		bool user = false;
+		bool no_network = false;
+	};
+	std::vector<GameFile> ScanGames(std::vector<std::string>* issues);
+	std::optional<GameFile> GameFileOf(std::string_view serial);
 
 	struct Comparator
 	{
@@ -93,7 +103,6 @@ namespace VR::ModFiles
 	};
 
 	std::optional<Entry> CheckEntry(const ryml::ConstNodeRef& root, const Name& name, std::string* why);
-
 
 	ryml::ConstNodeRef EntryNode(const ryml::ConstNodeRef& root, const Entry& entry);
 

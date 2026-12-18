@@ -17,27 +17,7 @@ has them, including around any edits made to wire this module in.
 
 ## Covered files
 
-### `pcsx2/VR/` — VR module (original)
-- `CameraDriver.cpp` / `.h`
-- `ControlQuads.cpp` / `.h`
-- `HandCapture.cpp` / `.h`
-- `HeadPose.cpp` / `.h`
-- `PadLook.cpp` / `.h`
-- `SeatCast.cpp` / `.h`
-- `SeatSession.cpp` / `.h`
-- `SpatialControls.cpp` / `.h`
-- `SplitState.cpp` / `.h`
-- `StereoState.cpp` / `.h`
-- `VRInput.cpp` / `.h`
-- `VRInputState.h`
-- `VRInternal.h`
-- `VRManager.cpp` / `.h`
-- `VRProfileDB.cpp` / `.h`
-- `VRVulkanBridge.cpp` / `.h`
-- `XRCompositor.cpp` / `.h`
-- `XRSession.cpp` / `.h`
+Every file under `pcsx2/VR/` whose header names Patrick Carey, except `pcsx2/VR/seatkit/`, which is SeatKit's
+own code under the MIT license (see `pcsx2/VR/seatkit/LICENSE`).
 
-That is every source file in this directory. The development tooling written for
-this module is likewise original work of the same author and carries its own note.
-
-_Last updated 2026-11-06._
+_Last updated 2026-12-10._

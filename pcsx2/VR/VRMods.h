@@ -7,6 +7,7 @@
 #include "common/YAML.h"
 
 #include <array>
+#include <functional>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -107,6 +108,8 @@ namespace VR::Mods
 		u8 runs_in = RUNS_OFFLINE;
 		bool runs_in_stated = false;
 		std::string effect;
+		bool effect_old_spelling = false;
+		bool game_no_network = false;
 		std::optional<NetGate> gate;
 		u8 roles = 0;
 		std::optional<bool> both_must_run;
@@ -120,6 +123,8 @@ namespace VR::Mods
 		std::vector<Vu1Patch> vu1;
 		std::vector<EeWord> ee;
 		std::optional<Find> find;
+		std::optional<int> ee_cycle_rate;
+		std::vector<std::string> patch_sections;
 	};
 
 	int FindSearch(const Mod& m, const u8* ram, u32 ram_size, u32* at);
@@ -205,6 +210,17 @@ namespace VR::Mods
 	};
 	LineState StateOf(const LiveFacts& f, std::string* why);
 	std::string NotHereReason(const Mod& m, u32 crc, NetMode mode);
+	bool HeldByAdapter(const Mod& m, u32 crc, NetMode mode);
+	std::string AdapterHeldNotice(const Mod& m, bool in_memory);
+	class NoticeOnce
+	{
+	public:
+		bool First(const std::string& key);
+		void Clear();
+
+	private:
+		std::vector<std::string> m_said;
+	};
 	std::vector<Line> Lines(std::string_view serial, u32 crc);
 	std::vector<Line> Lines();
 	bool IsOn(std::string_view serial, std::string_view slug);
@@ -228,6 +244,7 @@ namespace VR::Mods
 	bool NeedsRoleWord(const Mod& m);
 	bool NeedsBothMustRun(const Mod& m);
 	bool NeedsOnlineApproval(const Mod& m);
+	bool RunsInMode(const Mod& m, NetMode mode);
 	std::string RunsInText(const Mod& m);
 	inline constexpr char kOriginOurs[] = "PenguinVR";
 	inline constexpr char kOriginRefusal[] =
@@ -245,4 +262,81 @@ namespace VR::Mods
 	void OnVsync();
 	void OnVU1Upload(u32 addr, const void* data, u32 size_bytes);
 	void OnStateLoaded();
+
+	extern const bool kShippedOverclockOnlyWhileOn;
+	struct ShippedRate
+	{
+		int rate = 0;
+		std::string name;
+		std::string source;
+	};
+	std::optional<ShippedRate> ShippedOverclock(std::string_view serial, u32 crc, NetMode mode = NetMode::Offline,
+		const std::vector<std::string>& patches_off = {});
+	int ResolveEECycleRate(std::optional<int> per_game, std::optional<int> shipped, int current);
+	std::string AsShippedLabel(std::string_view serial, u32 crc, std::string_view as_shipped, int option_offset,
+		size_t option_count, const std::function<std::string(size_t)>& option_text);
+
+	struct PatchSwitch
+	{
+		std::string section;
+		std::string name;
+		std::string source;
+	};
+	std::vector<PatchSwitch> PatchSwitches(std::string_view serial, u32 crc, NetMode mode = NetMode::Offline);
+	inline NetMode NetModeOf(bool eth_enabled) { return eth_enabled ? NetMode::Networked : NetMode::Offline; }
+	bool NoNetworkPlay(std::string_view serial);
+	NetMode NetModeFor(std::string_view serial, bool eth_enabled);
+	inline bool BoundNoNetwork(std::string_view serial, bool eth_enabled)
+	{
+		return eth_enabled && NetModeFor(serial, eth_enabled) == NetMode::Offline;
+	}
+	inline constexpr char kNoNetworkPlayNote[] = "this game has no network play, so the network adapter does not turn it off";
+
+	enum class PatchRowState
+	{
+		Off,
+		On,
+		OnByEntry,
+		OffByPlayer,
+	};
+	PatchRowState PatchRowStateOf(std::string_view section, bool switched, const std::vector<std::string>& enable,
+		const std::vector<std::string>& disable);
+	enum class PatchRowChoice
+	{
+		ByEntry,
+		PlayerOn,
+		PlayerOff,
+	};
+	bool ApplyPatchRowChoice(std::string_view section, PatchRowChoice choice, std::vector<std::string>& enable,
+		std::vector<std::string>& disable);
+
+	u32 FilesGeneration();
+	void NoteFilesChanged();
+	class AsShippedCache
+	{
+	public:
+		const std::string& Get(std::string_view serial, u32 crc, const std::function<std::string()>& compute);
+		void Invalidate() { m_valid = false; }
+		size_t Computes() const { return m_computes; }
+
+	private:
+		bool m_valid = false;
+		std::string m_serial;
+		u32 m_crc = 0;
+		u32 m_generation = 0;
+		std::string m_label;
+		size_t m_computes = 0;
+	};
+
+	std::vector<std::pair<u32, u32>> WordsToRestore(const Mod& m, const std::function<u32(u32)>& read);
+	void OnPatchListsChanged();
+	struct PatchMerge
+	{
+		std::vector<std::string> enabled;
+		std::vector<PatchSwitch> switched_on;
+		std::vector<PatchSwitch> kept_off;
+	};
+	PatchMerge MergePatchSwitches(const std::vector<std::string>& enable, const std::vector<std::string>& disable,
+		const std::vector<PatchSwitch>& switches);
+	std::vector<std::string> MissingPatchSections(const Mod& m, const std::vector<std::string>& active);
 }

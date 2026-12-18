@@ -8,12 +8,14 @@
 #include "USB/usb-pad/usb-pad-sdl-ff.h"
 #include "USB/USB.h"
 #include "Host.h"
+#include "Input/PortClaims.h"
 #include "StateWrapper.h"
 
 #include "common/Console.h"
 
 namespace usb_pad
 {
+
 	static const USBDescStrings df_desc_strings = {
 		"",
 		"Logitech Driving Force",
@@ -203,8 +205,10 @@ namespace usb_pad
 
 	PadState::~PadState() = default;
 
-	void PadState::UpdateSettings(SettingsInterface& si, const char* devname)
+	void PadState::UpdateSettings(SettingsInterface& player_si, const char* devname)
 	{
+		SettingsInterface& si = PortClaims::IsUSBPortClaimed(port) ? PortClaims::NoSettings() : player_si;
+
 		const s32 smoothing_percent = USB::GetConfigInt(si, port, devname, "SteeringSmoothing", 0);
 		if (smoothing_percent <= 0)
 		{
@@ -240,10 +244,27 @@ namespace usb_pad
 	{
 		data.steering = steering_range;
 		mFFstate = {};
+		StopFFEffects();
+	}
+
+	void PadState::StopFFEffects()
+	{
+		if (!mFFdev)
+			return;
+
+		for (const EffectID effect : {EFF_CONSTANT, EFF_SPRING, EFF_DAMPER, EFF_FRICTION})
+			mFFdev->DisableForce(effect);
+
+		if (m_ff_autocenter_sent)
+		{
+			mFFdev->SetAutoCenter(0);
+			m_ff_autocenter_sent = false;
+		}
 	}
 
 	int PadState::TokenIn(u8* buf, int len)
 	{
+		RunPendingFFReplay();
 
 		struct wheel_lohi
 		{
@@ -372,6 +393,7 @@ namespace usb_pad
 
 	int PadState::TokenOut(const u8* data, int len)
 	{
+		RunPendingFFReplay();
 		const ff_data* ffdata = reinterpret_cast<const ff_data*>(data);
 		bool hires = (type == WT_DRIVING_FORCE_PRO || type == WT_DRIVING_FORCE_PRO_1102);
 		ParseFFData(ffdata, hires);
@@ -585,6 +607,7 @@ namespace usb_pad
 			data.hatswitch = 8;
 	}
 
+
 	bool PadState::HasFF() const
 	{
 		return (type <= WT_GT_FORCE);
@@ -596,6 +619,8 @@ namespace usb_pad
 			return;
 
 		mFFdev.reset();
+		m_ff_autocenter_sent = false;
+		m_ff_replay_pending = true;
 		mFFdev = SDLFFDevice::Create(mFFdevName);
 	}
 
@@ -808,6 +833,11 @@ namespace usb_pad
 
 		sw.Do(&s->data.last_steering);
 		sw.DoPOD(&s->mFFstate);
+		if (sw.IsReading())
+		{
+			s->StopFFEffects();
+			s->m_ff_replay_pending = true;
+		}
 		return true;
 	}
 

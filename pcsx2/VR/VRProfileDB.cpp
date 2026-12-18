@@ -5,6 +5,11 @@
 #include "VR/VRModFiles.h"
 #include "VR/FovMath.h"
 #include "VR/NearField.h"
+#include "VR/SceneMachine.h"
+#include "VR/PadXRSeatMap.h"
+#include "seatkit/sk_layout.h"
+#include "VR/PadXRSnapTurn.h"
+#include "VR/PadXRGestureMembers.h"
 
 #include "Config.h"
 
@@ -18,9 +23,11 @@
 
 #include "fmt/format.h"
 
+#include <charconv>
 #include <algorithm>
 #include <cmath>
 #include <cstdlib>
+#include <cstring>
 #include <limits>
 #include <mutex>
 #include <optional>
@@ -42,6 +49,9 @@ static constexpr char VRPROFILES_DIR_NAME[] = "vr-profiles";
 static constexpr char VRPROFILES_MODDB_FILE_NAME[] = "mod-db.yaml";
 static constexpr char VRPROFILES_SEED_FILE_NAME[] = "SLUS-20851.yaml";
 static constexpr char VRPROFILES_SEED_MARKER[] = "# seeded-from-shipped-sig: ";
+static constexpr char VRPROFILES_EXAMPLE_FILE_NAME[] = "SLUS-20851.yaml.example";
+static constexpr char VRPROFILES_EXAMPLE_MARKER[] = "# example-from-shipped-sig: ";
+static constexpr char VRPROFILES_RETIRED_SEED_SUFFIX[] = ".old-seed";
 
 static std::unordered_map<std::string, std::vector<VR::ProfileDB::Profile>> s_profiles;
 static std::vector<VR::ProfileDB::LoadIssue> s_load_issues;
@@ -93,22 +103,16 @@ static std::optional<float> parseWholeFloat(std::string_view text, const std::st
 	const std::optional<float> v = StringUtil::FromChars<float>(text, &rest);
 	if (!v.has_value())
 		return std::nullopt;
-#ifndef VR_PROFILE_FLOAT_PLANTED_ACCEPT
 	if (!rest.empty())
 	{
 		Console.WarningFmt("(VR) ProfileDB: refused {} = '{}' (not a number)", key, text);
 		return std::nullopt;
 	}
-#else
-	(void)key;
-#endif
-#ifndef VR_PROFILE_FLOAT_PLANTED_ACCEPT_NONFINITE
 	if (!std::isfinite(v.value()))
 	{
 		Console.WarningFmt("(VR) ProfileDB: refused {} = '{}' (not finite)", key, text);
 		return std::nullopt;
 	}
-#endif
 	return v;
 }
 
@@ -154,7 +158,6 @@ static constexpr float kRadToArcmin = 60.0f * 180.0f / kProfilePi;
 static constexpr float kRefIpdMetres [[maybe_unused]] = 0.06336f;
 static constexpr float kNarrowIpdMetres = 0.053f;
 static constexpr float kShipScreenDistanceM = 2.0f;
-static constexpr float kShipScreenArcDeg = 100.0f;
 
 static constexpr float kDivergenceToleranceArcmin = 51.0f;
 
@@ -192,11 +195,6 @@ namespace
 
 	std::string firstUnknownKey(const ryml::ConstNodeRef& node, std::initializer_list<const char*> known)
 	{
-#ifdef VR_HANDCAP_PLANTED_PARSE_LENIENT
-		(void)node;
-		(void)known;
-		return {};
-#else
 		for (const ryml::ConstNodeRef& c : node.children())
 		{
 			if (!c.has_key())
@@ -209,7 +207,6 @@ namespace
 				return std::string(k);
 		}
 		return {};
-#endif
 	}
 
 	void needMap(std::string& err, const ryml::ConstNodeRef& node, const char* where, std::initializer_list<const char*> known)
@@ -311,15 +308,11 @@ namespace
 	u32 pixelsToLog2(std::string& err, const ryml::ConstNodeRef& node, const char* what)
 	{
 		const u32 px = scalarU32(err, node, what);
-#ifdef VR_HANDCAP_PLANTED_TW_AS_LOG2
-		return px;
-#else
 		for (u32 l = 0; l <= 10; l++)
 			if (px == (1u << l))
 				return l;
 		failGH(err, fmt::format("{} = {} is not a texture size in pixels (a power of two up to 1024)", what, px));
 		return 0;
-#endif
 	}
 }
 
@@ -331,7 +324,7 @@ static std::optional<VR::HandCapture::Recipe> parseGameHands(const std::string_v
 	std::string err;
 	{
 		needMap(err, node, "gameHands", {"version", "route", "capture", "selector", "gate", "stable_frames", "max_wait_s",
-										"max_frame_step", "max_motion_px", "fingerprint", "projection", "side", "trim_box", "fingers", "rest_fix", "other_side",
+										"max_frame_step", "max_motion_px", "fingerprint", "projection", "side", "trim_box", "cuff_ring", "fingers", "rest_fix", "other_side",
 										"hide", "texture", "notes"});
 		const u32 version = scalarU32(err, needChild(err, node, "version", "gameHands"), "version");
 		if (version != 2)
@@ -468,6 +461,26 @@ static std::optional<VR::HandCapture::Recipe> parseGameHands(const std::string_v
 		}
 		else if (nodeVal(trim) != "none")
 			failGH(err, "trim_box is neither [x0, y0, z0, x1, y1, z1] nor none");
+
+		if (node.has_child("cuff_ring"))
+		{
+			static constexpr const char* kCuffSide[2] = {"left", "right"};
+			const ryml::ConstNodeRef cr = node["cuff_ring"];
+			needMap(err, cr, "cuff_ring", {"left", "right"});
+			for (int s = 0; s < 2 && cr.is_map(); s++)
+			{
+				if (!cr.has_child(ryml::to_csubstr(kCuffSide[s])))
+					continue;
+				const ryml::ConstNodeRef list = cr[ryml::to_csubstr(kCuffSide[s])];
+				if (!list.is_seq() || list.num_children() == 0)
+				{
+					failGH(err, fmt::format("cuff_ring.{} wants a list of [ua, va, ub, vb, uc, vc] faces", kCuffSide[s]));
+					continue;
+				}
+				for (const ryml::ConstNodeRef& f : list.children())
+					r.cuff_ring[s].push_back(seqDoubles<6>(err, f, "a cuff_ring face"));
+			}
+		}
 
 		const std::string other = scalarWord(err, needChild(err, node, "other_side", "gameHands"), "other_side", {"capture", "mirror", "glove"});
 		r.other_side = other == "capture" ? OtherSide::Capture : other == "mirror" ? OtherSide::Mirror : OtherSide::Glove;
@@ -651,13 +664,7 @@ float VR::ProfileDB::EvalDisparity(const StereoResolvedMap& map, float separatio
 	const float d = EvalBand(map, SelectBand(map, q), q);
 	if (map.crossed_limit > 0.0f && d < 0.0f)
 	{
-#if defined(VR_CROSSED_PLANTED_SIGN)
-		return map.crossed_limit * std::tanh(std::min(map.crossed_gain * (-d) / map.crossed_limit, 9.0f));
-#elif defined(VR_CROSSED_PLANTED_NOLIMIT)
-		return map.crossed_gain * d;
-#else
 		return -map.crossed_limit * std::tanh(std::min(map.crossed_gain * (-d) / map.crossed_limit, 9.0f));
-#endif
 	}
 	return std::max(0.0f, d);
 }
@@ -722,9 +729,9 @@ static void railProfile(const std::string_view serial, const VR::ProfileDB::Prof
 		return;
 	const VR::ProfileDB::StereoParams& st = p.stereo.value();
 
-	const float arc_deg = p.screen_arc_deg.value_or(kShipScreenArcDeg);
-	const float dist_m = p.screen_distance.value_or(kShipScreenDistanceM);
-	const float arcmin_per_ndc = arcminPerNdc(arc_deg);
+	const VR::ProfileDB::ComfortGeometry base_geo = VR::ProfileDB::ComfortGeometryForSite(p, -1);
+	const float arcmin_per_ndc = base_geo.arcmin_per_ndc;
+	const float dist_m = base_geo.distance_m;
 
 	railAtInfinity(serial, "stereo", st.resolved, st.separation, st.convergence,
 		st.resolved.map != VR::ProfileDB::StereoMap::Linear, arcmin_per_ndc, dist_m);
@@ -740,10 +747,45 @@ static void railProfile(const std::string_view serial, const VR::ProfileDB::Prof
 		if (!has_override && !r.separation.has_value() && !r.convergence.has_value())
 			continue;
 
+		const VR::ProfileDB::ComfortGeometry geo = VR::ProfileDB::ComfortGeometryForSite(p, static_cast<int>(i));
 		railAtInfinity(serial,
 			fmt::format("stereo scene[{}]{}", i, r.label.empty() ? "" : fmt::format(" ({})", r.label)),
-			m, sep, conv, true, arcmin_per_ndc, dist_m);
+			m, sep, conv, true, geo.arcmin_per_ndc, geo.distance_m);
 	}
+}
+
+VR::ProfileDB::ComfortGeometry VR::ProfileDB::ComfortGeometryForSite(const Profile& p, int scene_rule)
+{
+	ComfortGeometry g;
+	const ViewTier::Tier view = ViewTier::Highest(p.OfferedTiers());
+	ScreenCurve::ShapeInputs in;
+	const ScreenCurve::ShapeSetting setting =
+		ScreenCurve::ResolveShapeSetting(std::nullopt, ScreenShapeForScene(p, scene_rule), ScreenCurve::Shape::Flat);
+	in.setting = setting.shape;
+	in.setting_layer = setting.layer;
+	if (scene_rule >= 0 && p.stereo.has_value() && static_cast<size_t>(scene_rule) < p.stereo->scenes.size())
+	{
+		const std::string& label = p.stereo->scenes[static_cast<size_t>(scene_rule)].label;
+		for (const auto& entry : p.screen_scene_shapes)
+			in.setting_from_scene = in.setting_from_scene || (entry.first == label);
+	}
+	in.world_projection = ViewTier::TurnsProjection(view) && p.projection.has_value();
+	if (in.world_projection)
+		in.projection_fallback = p.projection->fallback;
+	const bool head_view = ViewTier::TurnsHeadLook(view) && p.camera.has_value();
+	in.head_look_armed = head_view;
+	in.lever_armed = head_view && (p.camera->pad_look.has_value() || p.camera->direct_look.has_value());
+	const ScreenCurve::ScreenSizes sizes;
+	in.arc_deg = sizes.curved_arc_deg;
+	in.has_cylinder_ext = true;
+	const ScreenCurve::ShapeDecision d = ScreenCurve::DecideShape(in);
+	g.curved = d.curved;
+	g.source = d.source;
+	const ScreenCurve::ShownSize shown = ScreenCurve::SizeOfShape(d.curved, d.arc_deg, sizes);
+	g.distance_m = shown.distance_m;
+	g.arcmin_per_ndc = d.curved ? arcminPerNdc(d.arc_deg) :
+	                              (shown.height_m * kComfortFlatAspect / shown.distance_m) * kRadToArcmin;
+	return g;
 }
 
 static bool railsApplyTo(bool user_authored)
@@ -915,16 +957,91 @@ static std::string readGateList(const std::string_view serial, const ryml::Const
 	const ryml::ConstNodeRef list = node[k];
 	if (!list.is_seq())
 		return fmt::format("`{}` is not a list of guards", key);
-#ifndef VR_PLANTED_GATE_SKIP
 	const size_t before = out.size();
 	if (!parseGuardList(serial, list, what, out))
 		return fmt::format("{} of its {} `{}` guards could not be read (a gate missing a term would act in scenes "
 						   "it is not for, menus included)",
 			list.num_children() - (out.size() - before), list.num_children(), key);
-#else
-	parseGuardList(serial, list, what, out);
-#endif
 	return {};
+}
+
+static void parsePadxrMembers(const std::string_view serial, const ryml::ConstNodeRef& px,
+	std::vector<VR::ProfileDB::PadXRMemberSpec>& out)
+{
+	if (!px.has_child("members"))
+		return;
+	const std::string up = StringUtil::toUpper(serial);
+	const ryml::ConstNodeRef ms = px["members"];
+	if (!ms.is_map())
+	{
+		advise(serial, "padxr",
+			fmt::format("(VR) ProfileDB: {} padxr.members: is not a map of member: keys — REFUSED, no gesture member is armed.", up));
+		return;
+	}
+	auto scalars = [](const ryml::ConstNodeRef& m, std::vector<std::pair<std::string, std::string>>& kv,
+					   std::string* bad) {
+		for (const ryml::ConstNodeRef c : m.children())
+		{
+			const std::string k(c.key().str, c.key().len);
+			if (!c.has_val())
+			{
+				*bad = k;
+				return false;
+			}
+			kv.emplace_back(k, std::string(nodeVal(c)));
+		}
+		return true;
+	};
+	for (const ryml::ConstNodeRef m : ms.children())
+	{
+		VR::ProfileDB::PadXRMemberSpec spec;
+		spec.kind.assign(m.key().str, m.key().len);
+		std::string why;
+		if (!m.is_map())
+			why = "not a map of keys";
+		else
+		{
+			for (const ryml::ConstNodeRef c : m.children())
+			{
+				const std::string_view k(c.key().str, c.key().len);
+				if (k == "when")
+					why = readGateList(serial, m, "when", "padxr.members gate", spec.when);
+				else if (k == "zones")
+				{
+					if (!c.is_seq() || c.num_children() == 0)
+						why = "`zones` is not a non-empty list";
+					for (const ryml::ConstNodeRef z : c.children())
+					{
+						std::vector<std::pair<std::string, std::string>> kv;
+						std::string bad;
+						if (!z.is_map() || !scalars(z, kv, &bad))
+						{
+							why = bad.empty() ? "a `zones` entry is not a map" : fmt::format("zones key `{}` is not a value", bad);
+							break;
+						}
+						spec.zones.push_back(std::move(kv));
+					}
+				}
+				else if (!c.has_val())
+					why = fmt::format("key `{}` is not a value", k);
+				else
+					spec.values.emplace_back(std::string(k), std::string(nodeVal(c)));
+				if (!why.empty())
+					break;
+			}
+			if (why.empty() && m.has_child("when") && spec.when.empty())
+				why = "`when` is empty";
+		}
+		if (why.empty())
+			why = VR::PadXR::Gestures::Validate(spec);
+		if (!why.empty())
+		{
+			advise(serial, "padxr", fmt::format("(VR) ProfileDB: {} padxr.members.{}: REFUSED — {}; that member is not armed.",
+				up, spec.kind, why));
+			continue;
+		}
+		out.push_back(std::move(spec));
+	}
 }
 
 static bool parseAuthoredDepthMap(const std::string_view serial, const char* where,
@@ -1030,6 +1147,8 @@ static std::optional<VR::ProfileDB::CameraEncoding> parseCameraEncoding(const st
 		return CameraEncoding::S16_12;
 	if (StringUtil::compareNoCase(s, "s32angle"))
 		return CameraEncoding::S32Angle;
+	if (StringUtil::compareNoCase(s, "f32hi"))
+		return CameraEncoding::F32Hi;
 	return std::nullopt;
 }
 
@@ -1105,13 +1224,11 @@ static std::optional<VR::ProfileDB::CameraClass> readCameraClass(const std::stri
 		return std::nullopt;
 	}
 	const std::string_view s = nodeVal(v);
-#ifndef VR_PROFILEDB_PLANTED_CAMERA_CLASS_UNREAD
 	for (const auto& [name, value] : kCameraClassNames)
 	{
 		if (s == name)
 			return value;
 	}
-#endif
 	for (const auto& [name, value] : kCameraClassNames)
 	{
 		if (StringUtil::compareNoCase(s, name))
@@ -1337,6 +1454,140 @@ static std::optional<VR::ProfileDB::SplitParams> parseSplit(
 			return reject(fmt::format("stereo '{}' is not on|off", v));
 	}
 
+	if (snode.has_child("layouts"))
+	{
+		const ryml::ConstNodeRef L = snode["layouts"];
+		if (!L.is_seq() || L.num_children() == 0 || L.num_children() > SK_MAX_LAYOUT_ROWS)
+			return reject(fmt::format("layouts must be a list of 1 to {} rows", SK_MAX_LAYOUT_ROWS));
+		sk_layout_rows kr;
+		std::memset(&kr, 0, sizeof(kr));
+		kr.struct_size = static_cast<uint32_t>(sizeof(kr));
+		size_t i = 0;
+		for (const ryml::ConstNodeRef& r : L.children())
+		{
+			if (!r.is_map() || !r.has_child("players"))
+				return reject(fmt::format("layouts[{}] needs a map with players", i));
+			SplitParams::LayoutRow row;
+			const std::optional<u32> n = parseHexU32(nodeVal(r["players"]));
+			if (!n.has_value() || n.value() < 2 || n.value() > SK_MAX_PLAYERS)
+				return reject(fmt::format("layouts[{}].players must be 2, 3 or 4", i));
+			row.players = static_cast<u8>(n.value());
+			row.kind = static_cast<u8>(row.players == 2 ? SK_LAYOUT_HORIZONTAL :
+			                           row.players == 4 ? SK_LAYOUT_GRID : SK_LAYOUT_GRID3);
+			if (r.has_child("layout"))
+			{
+				const std::string_view v = nodeVal(r["layout"]);
+				if (StringUtil::compareNoCase(v, "horizontal"))
+					row.kind = SK_LAYOUT_HORIZONTAL;
+				else if (StringUtil::compareNoCase(v, "vertical"))
+					row.kind = SK_LAYOUT_VERTICAL;
+				else if (StringUtil::compareNoCase(v, "grid"))
+					row.kind = SK_LAYOUT_GRID;
+				else if (StringUtil::compareNoCase(v, "grid3"))
+					row.kind = SK_LAYOUT_GRID3;
+				else
+					return reject(fmt::format("layouts[{}].layout '{}' is not horizontal|vertical|grid|grid3", i, v));
+			}
+			if (r.has_child("rects"))
+			{
+				if (!r["rects"].is_seq() || r["rects"].num_children() != row.players)
+					return reject(fmt::format("layouts[{}].rects must hold exactly {} entries (one per player)", i,
+						static_cast<unsigned>(row.players)));
+				size_t k = 0;
+				for (const ryml::ConstNodeRef& e : r["rects"].children())
+				{
+					SplitParams::Rect rect;
+					const char* keys[4] = {"x", "y", "w", "h"};
+					float* dsts[4] = {&rect.x, &rect.y, &rect.w, &rect.h};
+					for (int c = 0; c < 4; c++)
+					{
+						const ryml::csubstr ck = ryml::to_csubstr(keys[c]);
+						if (!e.is_map() || !e.has_child(ck))
+							return reject(fmt::format("layouts[{}].rects[{}] is missing '{}'", i, k, keys[c]));
+						const std::optional<float> v = parseWholeFloat(nodeVal(e[ck]), keys[c]);
+						if (!v.has_value() || !std::isfinite(v.value()))
+							return reject(fmt::format("layouts[{}].rects[{}].{} is not a finite number", i, k, keys[c]));
+						*dsts[c] = v.value();
+					}
+					row.rects[k++] = rect;
+				}
+				row.rects_explicit = true;
+			}
+			row.local_view = sp.local_view;
+			if (r.has_child("localView"))
+			{
+				const std::optional<u32> v = parseHexU32(nodeVal(r["localView"]));
+				if (!v.has_value() || v.value() > 0xFF)
+					return reject(fmt::format("layouts[{}].localView does not parse", i));
+				row.local_view = static_cast<u8>(v.value());
+			}
+			if (r.has_child("multitap"))
+			{
+				const std::string_view v = nodeVal(r["multitap"]);
+				if (StringUtil::compareNoCase(v, "none"))
+					row.multitap = SK_MULTITAP_NONE;
+				else if (StringUtil::compareNoCase(v, "port1"))
+					row.multitap = SK_MULTITAP_PORT1;
+				else
+					return reject(fmt::format("layouts[{}].multitap '{}' is not none|port1", i, v));
+			}
+			sk_layout_row& k = kr.row[i];
+			k.players = row.players;
+			k.layout_word = -1;
+			k.layout = row.kind;
+			k.has_rects = row.rects_explicit ? 1 : 0;
+			for (int v = 0; v < 4; v++)
+				k.rects[v] = sk_rect_f{row.rects[v].x, row.rects[v].y, row.rects[v].w, row.rects[v].h};
+			k.local_view = row.local_view;
+			k.local_pad_port = sp.local_pad_port;
+			for (int s = 0; s <= SK_MAX_SEATS; s++)
+				k.seat_views[s] = -1;
+			k.multitap = row.multitap;
+			k.present = (sp.mode == SplitParams::Mode::Duo)   ? SK_SPLIT_DUO :
+			            (sp.mode == SplitParams::Mode::Local)  ? SK_SPLIT_LOCAL :
+			            (sp.mode == SplitParams::Mode::Mirror) ? SK_SPLIT_MIRROR : SK_SPLIT_FOCUS;
+			k.stereo_on = sp.stereo_on ? 1 : 0;
+			k.side_scale = sp.side_scale;
+			k.side_angle_deg = sp.side_angle_deg;
+			sp.layouts.push_back(row);
+			i++;
+		}
+		kr.count = static_cast<int>(i);
+		int bad = -1;
+		sk_layout_error e = sk_layout_validate(&kr, &bad);
+		if (e != SK_LAYOUT_OK)
+			return reject(fmt::format("layouts[{}]: {}", bad, sk_layout_error_name(e)));
+		for (size_t r = 0; r < sp.layouts.size(); r++)
+			for (int v = 0; v < 4; v++)
+				sp.layouts[r].rects[v] = {kr.row[r].rects[v].x, kr.row[r].rects[v].y, kr.row[r].rects[v].w,
+					kr.row[r].rects[v].h};
+		if (!snode.has_child("players"))
+			return reject("layouts needs players: {address, width}, the game's own player-count word that picks the row");
+	}
+	if (snode.has_child("players"))
+	{
+		if (sp.layouts.empty())
+			return reject("players is only read with layouts (no rows to pick from)");
+		const ryml::ConstNodeRef a = snode["players"];
+		if (!a.is_map() || !a.has_child("address"))
+			return reject("players needs a map with an address");
+		SplitParams::Probe probe;
+		const std::optional<u32> addr = parseAddress(nodeVal(a["address"]));
+		if (!addr.has_value())
+			return reject("players.address does not parse");
+		probe.ee_address = addr.value();
+		if (a.has_child("width"))
+		{
+			const std::optional<u32> w = parseHexU32(nodeVal(a["width"]));
+			if (!w.has_value() || (w.value() != 1 && w.value() != 2 && w.value() != 4))
+				return reject("players.width must be 1, 2 or 4");
+			probe.width = static_cast<u8>(w.value());
+		}
+		if (!inMainRam(probe.ee_address, probe.width))
+			return reject(fmt::format("players.address {:#x} is outside EE main RAM", probe.ee_address));
+		sp.players = probe;
+	}
+
 	if (sp.layout == SplitParams::Layout::Vertical)
 		advise(serial, "split",
 			fmt::format("(VR) ProfileDB: {} split: vertical layout parsed, but the "
@@ -1395,17 +1646,187 @@ static bool parseAobPattern(std::string_view str, std::vector<u8>& pattern, std:
 	return !pattern.empty();
 }
 
-static std::optional<VR::ProfileDB::CameraProfile> parseCamera(const std::string_view serial, const ryml::ConstNodeRef& cnode)
+static std::optional<VR::ProfileDB::CameraBase> parseCameraBase(const std::string_view serial, const ryml::ConstNodeRef& bnode)
 {
 	using namespace VR::ProfileDB;
-	CameraProfile cam;
-
-	if (cnode.num_children() == 1 && cnode.has_child("class"))
-		return std::nullopt;
-
-	if (cnode.has_child("writes") && cnode["writes"].is_seq())
+	CameraBase base;
+	bool base_ok = false;
+	if (bnode.has_child("indexed"))
 	{
-		for (const ryml::ConstNodeRef& w : cnode["writes"].children())
+		const std::optional<u32> ib = parseAddress(nodeVal(bnode["indexed"]));
+		const std::optional<u32> ia = bnode.has_child("indexAddr") ? parseAddress(nodeVal(bnode["indexAddr"])) : std::nullopt;
+		const std::optional<s64> ao = bnode.has_child("arrayOffset") ? parseSignedOffset(nodeVal(bnode["arrayOffset"])) : std::nullopt;
+		const std::optional<u32> st = bnode.has_child("stride") ? parseHexU32(nodeVal(bnode["stride"])) : std::nullopt;
+		if (ib.has_value() && ia.has_value() && st.has_value() && st.value() != 0)
+		{
+			base.is_indexed = true;
+			base.indexed_base = ib.value();
+			base.index_addr = ia.value();
+			base.array_offset = ao.value_or(0);
+			base.stride = st.value();
+			if (bnode.has_child("indexWidth"))
+			{
+				const std::optional<u32> iw = StringUtil::FromChars<u32>(nodeVal(bnode["indexWidth"]));
+				if (iw.has_value() && (iw.value() == 1 || iw.value() == 2 || iw.value() == 4))
+					base.index_width = static_cast<u8>(iw.value());
+			}
+			base_ok = true;
+			const std::optional<u32> cnt =
+				bnode.has_child("count") ? StringUtil::FromChars<u32>(nodeVal(bnode["count"])) : std::nullopt;
+			if (!cnt.has_value() || cnt.value() == 0 || cnt.value() > 65536)
+			{
+				Console.WarningFmt("(VR) ProfileDB: Serial '{}' camera.base indexed mode needs `count:` (the number of "
+								   "elements, decimal 1..65536) so a runtime index cannot run off the array; ignoring the base.",
+					serial);
+				base_ok = false;
+			}
+			else
+			{
+				base.count = cnt.value();
+				const s64 last = static_cast<s64>(base.indexed_base) + base.array_offset +
+								 static_cast<s64>(base.count - 1) * static_cast<s64>(base.stride);
+				const s64 first = static_cast<s64>(base.indexed_base) + base.array_offset;
+				if (first < 0 || last + 4 > static_cast<s64>(EE_MAIN_RAM_BYTES))
+				{
+					Console.WarningFmt("(VR) ProfileDB: Serial '{}' camera.base indexed array (count {}, stride {:#x}) runs "
+									   "outside main RAM; ignoring the base.", serial, base.count, base.stride);
+					base_ok = false;
+				}
+			}
+		}
+		else
+			Console.WarningFmt("(VR) ProfileDB: Serial '{}' camera.base indexed mode needs indexed + indexAddr + nonzero stride; ignoring the base.", serial);
+	}
+	else if (bnode.has_child("pointer"))
+	{
+		const std::optional<u32> ptr = parseAddress(nodeVal(bnode["pointer"]));
+		if (ptr.has_value() && !inMainRam(ptr.value(), 4))
+		{
+			Console.WarningFmt("(VR) ProfileDB: Serial '{}' camera.base pointer {:#x} is outside main RAM; ignoring the base.",
+				serial, ptr.value());
+		}
+		else if (ptr.has_value())
+		{
+			base.is_pointer = true;
+			base.pointer_addr = ptr.value();
+			base_ok = true;
+			if (bnode.has_child("derefOffsets"))
+			{
+				constexpr size_t kMaxDerefHops = 5;
+				if (!bnode["derefOffsets"].is_seq())
+				{
+					Console.WarningFmt("(VR) ProfileDB: Serial '{}' camera.base derefOffsets must be a sequence "
+									   "(e.g. [0x188]); ignoring the whole base.", serial);
+					base_ok = false;
+				}
+				else
+				{
+					for (const ryml::ConstNodeRef& hn : bnode["derefOffsets"].children())
+					{
+						if (base.deref_offsets.size() >= kMaxDerefHops)
+						{
+							Console.WarningFmt("(VR) ProfileDB: Serial '{}' camera.base derefOffsets has more than {} hops; "
+											   "ignoring the whole base.", serial, kMaxDerefHops);
+							base_ok = false;
+							break;
+						}
+						const std::optional<s64> hop = parseSignedOffset(nodeVal(hn));
+						if (!hop.has_value() ||
+							hop.value() < static_cast<s64>(std::numeric_limits<s32>::min()) ||
+							hop.value() > static_cast<s64>(std::numeric_limits<s32>::max()))
+						{
+							Console.WarningFmt("(VR) ProfileDB: Serial '{}' camera.base has an invalid derefOffsets "
+											   "entry; ignoring the whole base (relative ops will not fire).", serial);
+							base_ok = false;
+							break;
+						}
+						if ((hop.value() & 3) != 0)
+						{
+							Console.WarningFmt("(VR) ProfileDB: Serial '{}' camera.base derefOffsets entry {:#x} is not "
+											   "word-aligned; ignoring the whole base.", serial, hop.value());
+							base_ok = false;
+							break;
+						}
+						base.deref_offsets.push_back(static_cast<s32>(hop.value()));
+					}
+					if (base_ok && base.deref_offsets.empty())
+					{
+						Console.WarningFmt("(VR) ProfileDB: Serial '{}' camera.base derefOffsets is empty; that is a "
+										   "plain one-hop pointer base — drop the key.", serial);
+					}
+				}
+			}
+			if (bnode.has_child("pattern"))
+				Console.WarningFmt("(VR) ProfileDB: Serial '{}' camera.base has both pointer and pattern; using the pointer.", serial);
+		}
+	}
+	else
+	{
+		base_ok = bnode.has_child("pattern") &&
+		          parseAobPattern(nodeVal(bnode["pattern"]), base.pattern, base.mask);
+	}
+	if (!base.is_pointer && bnode.has_child("derefOffsets"))
+	{
+		Console.WarningFmt("(VR) ProfileDB: Serial '{}' camera.base has derefOffsets but is not a usable pointer-mode "
+						   "base (needs a valid `pointer:`); ignoring the whole base.", serial);
+		base_ok = false;
+	}
+	if (base_ok && !base.is_pointer && bnode.has_child("range") && bnode["range"].is_seq() && bnode["range"].num_children() == 2)
+	{
+		const std::optional<u32> lo = parseHexU32(nodeVal(bnode["range"][0]));
+		const std::optional<u32> hi = parseHexU32(nodeVal(bnode["range"][1]));
+		if (lo.has_value() && hi.has_value() && lo.value() < hi.value())
+		{
+			base.scan_start = lo.value();
+			base.scan_end = hi.value();
+		}
+		else
+			base_ok = false;
+	}
+	if (base_ok && bnode.has_child("offset"))
+	{
+		const std::optional<s64> off = parseSignedOffset(nodeVal(bnode["offset"]));
+		if (off.has_value())
+			base.base_offset = off.value();
+		else
+			base_ok = false;
+	}
+	if (base_ok && bnode.has_child("validate") && bnode["validate"].is_map())
+	{
+		const ryml::ConstNodeRef vnode = bnode["validate"];
+		const std::optional<s64> voff =
+			vnode.has_child("offset") ? parseSignedOffset(nodeVal(vnode["offset"])) : std::nullopt;
+		const std::string_view veq_raw = vnode.has_child("equals") ? nodeVal(vnode["equals"]) : std::string_view{};
+		const std::optional<u32> veq = vnode.has_child("equals") ? parseHexU32(veq_raw) : std::nullopt;
+		if (voff.has_value() && veq.has_value())
+		{
+			base.has_validate = true;
+			base.validate_offset = voff.value();
+			base.validate_equals = veq.value();
+			warnHexTrap(serial, veq_raw, veq.value(), "camera.base validate.equals");
+		}
+		else
+			base_ok = false;
+	}
+	if (base_ok && base.is_pointer && !base.deref_offsets.empty() && !base.has_validate)
+	{
+		Console.WarningFmt("(VR) ProfileDB: Serial '{}' camera.base uses derefOffsets without a `validate` block; "
+						   "a pointer chain needs a guard word on the final object. Ignoring the whole base.", serial);
+		base_ok = false;
+	}
+	if (base_ok)
+		return base;
+	Console.WarningFmt("(VR) ProfileDB: Serial '{}' camera.base is malformed; ignoring it (relative ops will not fire).", serial);
+	return std::nullopt;
+}
+
+static void parseCameraWriteList(const std::string_view serial, const ryml::ConstNodeRef& owner,
+	std::vector<VR::ProfileDB::CameraWriteOp>& out)
+{
+	using namespace VR::ProfileDB;
+	if (owner.has_child("writes") && owner["writes"].is_seq())
+	{
+		for (const ryml::ConstNodeRef& w : owner["writes"].children())
 		{
 			if (!w.is_map())
 			{
@@ -1465,6 +1886,17 @@ static std::optional<VR::ProfileDB::CameraProfile> parseCamera(const std::string
 				}
 				op.head_only_projected = true;
 			}
+			if (w.has_child("level"))
+			{
+				float lv = std::numeric_limits<float>::quiet_NaN();
+				readOptionalFloat(serial, w, "level", "camera op level", lv);
+				if (const char* why = CameraLevelRefusal(op, lv))
+					advise(serial, "camera",
+						fmt::format("(VR) ProfileDB: {} camera level: REFUSED — {}; a recentre keeps today's behaviour.",
+							StringUtil::toUpper(serial), why));
+				else
+					op.level = lv;
+			}
 			if (w.has_child("anchorHead"))
 			{
 				op.anchor_head = !StringUtil::compareNoCase(nodeVal(w["anchorHead"]), "false");
@@ -1495,9 +1927,20 @@ static std::optional<VR::ProfileDB::CameraProfile> parseCamera(const std::string
 													serial, op.ee_address, why));
 				continue;
 			}
-			cam.writes.push_back(op);
+			out.push_back(op);
 		}
 	}
+}
+
+static std::optional<VR::ProfileDB::CameraProfile> parseCamera(const std::string_view serial, const ryml::ConstNodeRef& cnode)
+{
+	using namespace VR::ProfileDB;
+	CameraProfile cam;
+
+	if (cnode.num_children() == 1 && cnode.has_child("class"))
+		return std::nullopt;
+
+	parseCameraWriteList(serial, cnode, cam.writes);
 
 	if (cnode.has_child("matrixWrites") && cnode["matrixWrites"].is_seq())
 	{
@@ -1647,177 +2090,102 @@ static std::optional<VR::ProfileDB::CameraProfile> parseCamera(const std::string
 	}
 
 	if (cnode.has_child("base") && cnode["base"].is_map())
+		cam.base = parseCameraBase(serial, cnode["base"]);
+
+	if (cnode.has_child("scenes"))
 	{
-		const ryml::ConstNodeRef bnode = cnode["base"];
-		CameraBase base;
-		bool base_ok = false;
-		if (bnode.has_child("indexed"))
+		const ryml::ConstNodeRef snode = cnode["scenes"];
+		if (!snode.is_seq())
 		{
-			const std::optional<u32> ib = parseAddress(nodeVal(bnode["indexed"]));
-			const std::optional<u32> ia = bnode.has_child("indexAddr") ? parseAddress(nodeVal(bnode["indexAddr"])) : std::nullopt;
-			const std::optional<s64> ao = bnode.has_child("arrayOffset") ? parseSignedOffset(nodeVal(bnode["arrayOffset"])) : std::nullopt;
-			const std::optional<u32> st = bnode.has_child("stride") ? parseHexU32(nodeVal(bnode["stride"])) : std::nullopt;
-			if (ib.has_value() && ia.has_value() && st.has_value() && st.value() != 0)
-			{
-				base.is_indexed = true;
-				base.indexed_base = ib.value();
-				base.index_addr = ia.value();
-				base.array_offset = ao.value_or(0);
-				base.stride = st.value();
-				if (bnode.has_child("indexWidth"))
-				{
-					const std::optional<u32> iw = StringUtil::FromChars<u32>(nodeVal(bnode["indexWidth"]));
-					if (iw.has_value() && (iw.value() == 1 || iw.value() == 2 || iw.value() == 4))
-						base.index_width = static_cast<u8>(iw.value());
-				}
-				base_ok = true;
-				const std::optional<u32> cnt =
-					bnode.has_child("count") ? StringUtil::FromChars<u32>(nodeVal(bnode["count"])) : std::nullopt;
-				if (!cnt.has_value() || cnt.value() == 0 || cnt.value() > 65536)
-				{
-					Console.WarningFmt("(VR) ProfileDB: Serial '{}' camera.base indexed mode needs `count:` (the number of "
-									   "elements, decimal 1..65536) so a runtime index cannot run off the array; ignoring the base.",
-						serial);
-					base_ok = false;
-				}
-				else
-				{
-					base.count = cnt.value();
-					const s64 last = static_cast<s64>(base.indexed_base) + base.array_offset +
-									 static_cast<s64>(base.count - 1) * static_cast<s64>(base.stride);
-					const s64 first = static_cast<s64>(base.indexed_base) + base.array_offset;
-					if (first < 0 || last + 4 > static_cast<s64>(EE_MAIN_RAM_BYTES))
-					{
-						Console.WarningFmt("(VR) ProfileDB: Serial '{}' camera.base indexed array (count {}, stride {:#x}) runs "
-										   "outside main RAM; ignoring the base.", serial, base.count, base.stride);
-						base_ok = false;
-					}
-				}
-			}
-			else
-				Console.WarningFmt("(VR) ProfileDB: Serial '{}' camera.base indexed mode needs indexed + indexAddr + nonzero stride; ignoring the base.", serial);
-		}
-		else if (bnode.has_child("pointer"))
-		{
-			const std::optional<u32> ptr = parseAddress(nodeVal(bnode["pointer"]));
-			if (ptr.has_value() && !inMainRam(ptr.value(), 4))
-			{
-				Console.WarningFmt("(VR) ProfileDB: Serial '{}' camera.base pointer {:#x} is outside main RAM; ignoring the base.",
-					serial, ptr.value());
-			}
-			else if (ptr.has_value())
-			{
-				base.is_pointer = true;
-				base.pointer_addr = ptr.value();
-				base_ok = true;
-				if (bnode.has_child("derefOffsets"))
-				{
-					constexpr size_t kMaxDerefHops = 4;
-					if (!bnode["derefOffsets"].is_seq())
-					{
-						Console.WarningFmt("(VR) ProfileDB: Serial '{}' camera.base derefOffsets must be a sequence "
-										   "(e.g. [0x188]); ignoring the whole base.", serial);
-						base_ok = false;
-					}
-					else
-					{
-						for (const ryml::ConstNodeRef& hn : bnode["derefOffsets"].children())
-						{
-							if (base.deref_offsets.size() >= kMaxDerefHops)
-							{
-								Console.WarningFmt("(VR) ProfileDB: Serial '{}' camera.base derefOffsets has more than {} hops; "
-												   "ignoring the whole base.", serial, kMaxDerefHops);
-								base_ok = false;
-								break;
-							}
-							const std::optional<s64> hop = parseSignedOffset(nodeVal(hn));
-							if (!hop.has_value() ||
-								hop.value() < static_cast<s64>(std::numeric_limits<s32>::min()) ||
-								hop.value() > static_cast<s64>(std::numeric_limits<s32>::max()))
-							{
-								Console.WarningFmt("(VR) ProfileDB: Serial '{}' camera.base has an invalid derefOffsets "
-												   "entry; ignoring the whole base (relative ops will not fire).", serial);
-								base_ok = false;
-								break;
-							}
-							if ((hop.value() & 3) != 0)
-							{
-								Console.WarningFmt("(VR) ProfileDB: Serial '{}' camera.base derefOffsets entry {:#x} is not "
-												   "word-aligned; ignoring the whole base.", serial, hop.value());
-								base_ok = false;
-								break;
-							}
-							base.deref_offsets.push_back(static_cast<s32>(hop.value()));
-						}
-						if (base_ok && base.deref_offsets.empty())
-						{
-							Console.WarningFmt("(VR) ProfileDB: Serial '{}' camera.base derefOffsets is empty; that is a "
-											   "plain one-hop pointer base — drop the key.", serial);
-						}
-					}
-				}
-				if (bnode.has_child("pattern"))
-					Console.WarningFmt("(VR) ProfileDB: Serial '{}' camera.base has both pointer and pattern; using the pointer.", serial);
-			}
+			advise(serial, "camera.scenes", fmt::format("(VR) ProfileDB: Serial '{}' camera.scenes is not a list; "
+													   "ignoring it.", serial));
 		}
 		else
 		{
-			base_ok = bnode.has_child("pattern") &&
-			          parseAobPattern(nodeVal(bnode["pattern"]), base.pattern, base.mask);
-		}
-		if (!base.is_pointer && bnode.has_child("derefOffsets"))
-		{
-			Console.WarningFmt("(VR) ProfileDB: Serial '{}' camera.base has derefOffsets but is not a usable pointer-mode "
-							   "base (needs a valid `pointer:`); ignoring the whole base.", serial);
-			base_ok = false;
-		}
-		if (base_ok && !base.is_pointer && bnode.has_child("range") && bnode["range"].is_seq() && bnode["range"].num_children() == 2)
-		{
-			const std::optional<u32> lo = parseHexU32(nodeVal(bnode["range"][0]));
-			const std::optional<u32> hi = parseHexU32(nodeVal(bnode["range"][1]));
-			if (lo.has_value() && hi.has_value() && lo.value() < hi.value())
+			size_t index = 0;
+			for (const ryml::ConstNodeRef& sc : snode.children())
 			{
-				base.scan_start = lo.value();
-				base.scan_end = hi.value();
+				index++;
+				const auto refuse = [&](const std::string& why) {
+					advise(serial, "camera.scenes", fmt::format("(VR) ProfileDB: Serial '{}' camera.scenes[{}] REFUSED: {}.",
+														serial, index, why));
+				};
+				if (!sc.is_map())
+				{
+					refuse("not a map");
+					continue;
+				}
+				std::string unknown;
+				for (const ryml::ConstNodeRef& c : sc.children())
+				{
+					const std::string_view k = c.has_key() ? std::string_view(c.key().data(), c.key().size()) : std::string_view{};
+					if (k != "label" && k != "when" && k != "base" && k != "writes" && k != "notes")
+					{
+						unknown = std::string(k);
+						break;
+					}
+				}
+				if (!unknown.empty())
+				{
+					refuse(fmt::format("unknown key '{}' (a scene holds label, when, base, writes)", unknown));
+					continue;
+				}
+				CameraScene scene;
+				if (sc.has_child("label"))
+					scene.label = std::string(nodeVal(sc["label"]));
+				if (!sc.has_child("when") || !sc["when"].is_seq() || sc["when"].num_children() == 0)
+				{
+					refuse("it needs a non-empty `when` list (a scene with no condition would always win)");
+					continue;
+				}
+				if (const std::string why = readGateList(serial, sc, "when", "camera scene when-guard", scene.when); !why.empty())
+				{
+					refuse(why);
+					continue;
+				}
+				if (sc.has_child("base"))
+				{
+					if (!sc["base"].is_map())
+					{
+						refuse("`base` is not a map");
+						continue;
+					}
+					if (!sc["base"].has_child("pointer") && !sc["base"].has_child("indexed"))
+					{
+						refuse("its base must be pointer or indexed mode (a scan base would search 32 MB every vsync)");
+						continue;
+					}
+					scene.base = parseCameraBase(serial, sc["base"]);
+					if (!scene.base.has_value())
+					{
+						refuse("its base is malformed");
+						continue;
+					}
+				}
+				std::vector<CameraWriteOp> writes;
+				parseCameraWriteList(serial, sc, writes);
+				if (writes.empty())
+				{
+					refuse("it has no usable write (it would only switch the camera block's writes off)");
+					continue;
+				}
+				if (!scene.base.has_value() &&
+					std::all_of(writes.begin(), writes.end(), [](const CameraWriteOp& w) { return w.relative; }))
+				{
+					refuse("it has no base and every write is relative (they could never fire)");
+					continue;
+				}
+				const u32 number = static_cast<u32>(cam.scenes.size() + 1);
+				scene.first_write = cam.writes.size();
+				scene.write_count = writes.size();
+				for (CameraWriteOp& op : writes)
+				{
+					op.scene = number;
+					cam.writes.push_back(op);
+				}
+				cam.scenes.push_back(std::move(scene));
 			}
-			else
-				base_ok = false;
 		}
-		if (base_ok && bnode.has_child("offset"))
-		{
-			const std::optional<s64> off = parseSignedOffset(nodeVal(bnode["offset"]));
-			if (off.has_value())
-				base.base_offset = off.value();
-			else
-				base_ok = false;
-		}
-		if (base_ok && bnode.has_child("validate") && bnode["validate"].is_map())
-		{
-			const ryml::ConstNodeRef vnode = bnode["validate"];
-			const std::optional<s64> voff =
-				vnode.has_child("offset") ? parseSignedOffset(nodeVal(vnode["offset"])) : std::nullopt;
-			const std::string_view veq_raw = vnode.has_child("equals") ? nodeVal(vnode["equals"]) : std::string_view{};
-			const std::optional<u32> veq = vnode.has_child("equals") ? parseHexU32(veq_raw) : std::nullopt;
-			if (voff.has_value() && veq.has_value())
-			{
-				base.has_validate = true;
-				base.validate_offset = voff.value();
-				base.validate_equals = veq.value();
-				warnHexTrap(serial, veq_raw, veq.value(), "camera.base validate.equals");
-			}
-			else
-				base_ok = false;
-		}
-		if (base_ok && base.is_pointer && !base.deref_offsets.empty() && !base.has_validate)
-		{
-			Console.WarningFmt("(VR) ProfileDB: Serial '{}' camera.base uses derefOffsets without a `validate` block; "
-							   "a pointer chain needs a guard word on the final object. Ignoring the whole base.", serial);
-			base_ok = false;
-		}
-		if (base_ok)
-			cam.base = std::move(base);
-		else
-			Console.WarningFmt("(VR) ProfileDB: Serial '{}' camera.base is malformed; ignoring it (relative ops will not fire).", serial);
 	}
 
 	if (const std::string why = readGateList(serial, cnode, "guards", "camera guard", cam.guards); !why.empty())
@@ -2184,18 +2552,9 @@ static std::optional<VR::ProfileDB::CameraProfile> parseCamera(const std::string
 	}
 
 	if (cnode.has_child("requiresWorldProjection"))
-	{
-		const std::string_view v = nodeVal(cnode["requiresWorldProjection"]);
-		if (StringUtil::compareNoCase(v, "true"))
-			cam.requires_world_projection = true;
-		else if (!StringUtil::compareNoCase(v, "false"))
-		{
-			advise(serial, "camera.requiresWorldProjection",
-				fmt::format("(VR) ProfileDB: Serial '{}' camera block DROPPED: requiresWorldProjection must be true or "
-							"false, not '{}'.", serial, v));
-			return std::nullopt;
-		}
-	}
+		advise(serial, "camera.requiresWorldProjection",
+			fmt::format("(VR) ProfileDB: Serial '{}' camera.requiresWorldProjection is retired and ignored: the camera block "
+						"arms from the view with head look up, like every camera block.", StringUtil::toUpper(serial)));
 
 	if (cam.writes.empty() && cam.matrix_writes.empty() && cam.code_hooks.empty() && !cam.pad_look.has_value() &&
 		!cam.direct_look.has_value())
@@ -2254,6 +2613,220 @@ static void warnUnknownKeys(const std::string_view serial, const ryml::ConstNode
 	}
 }
 
+static std::optional<VR::ProfileDB::AudioXRCalcVol> parseAudioXRCalcVol(
+	const std::string_view serial, const ryml::ConstNodeRef& anode)
+{
+	using CV = VR::ProfileDB::AudioXRCalcVol;
+	const auto drop = [&serial](const std::string& why) -> std::optional<CV> {
+		advise(serial, "audioxr",
+			fmt::format("(VR) ProfileDB: Serial '{}' audioxr.calcVol: {} — the whole block is DROPPED; per-player "
+						"volume is off for this game.", serial, why));
+		return std::nullopt;
+	};
+	if (!anode.is_map() || !anode.has_child("calcVol") || !anode["calcVol"].is_map())
+		return drop("no `calcVol:` map");
+	const ryml::ConstNodeRef cv = anode["calcVol"];
+	CV r;
+	struct Field
+	{
+		const char* key;
+		u32* dst;
+		bool address;
+		bool required;
+	};
+	VR::SeatAudio::TsLayout& L = r.layout;
+	const Field fields[] = {
+		{"hook", &r.hook, true, true}, {"expect", &r.expect, false, true}, {"window", &r.window, false, false},
+		{"sounds", &L.sounds, true, true}, {"soundStride", &L.sound_stride, false, false},
+		{"baseVolOffset", &L.base_vol_off, false, false}, {"ssaOffset", &L.ssa_off, false, false},
+		{"numPlayers", &L.numplayers, true, true}, {"players", &L.players, true, true},
+		{"playerStride", &L.player_stride, false, false}, {"eyeOffset", &L.eye_off, false, false},
+		{"currentPlayer", &L.currentplayer, true, true}, {"matrixOffset", &L.matrix_off, false, false},
+		{"master", &L.master, true, true}, {"soundOn", &L.sound_on, true, true}, {"frame", &L.frame, true, true},
+		{"lastFrame", &L.last_frame, true, true}, {"startedCount", &L.started_count, true, true},
+		{"startedList", &L.started_list, true, true}, {"startedMax", &L.started_max, false, false},
+		{"fixedVoice", &L.fixed_voice, true, true}, {"fixedCore", &L.fixed_core, true, true},
+		{"nextCore", &L.next_core, true, true}, {"nextVoice", &L.next_voice, true, true},
+	};
+	for (const Field& f : fields)
+	{
+		if (!cv.has_child(ryml::to_csubstr(f.key)))
+		{
+			if (f.required)
+				return drop(fmt::format("`{}` is missing", f.key));
+			continue;
+		}
+		const std::string_view s = nodeVal(cv[ryml::to_csubstr(f.key)]);
+		std::optional<u32> v;
+		if (s.size() > 2 && s[0] == '0' && (s[1] == 'x' || s[1] == 'X'))
+			v = parseHexU32(s);
+		else
+		{
+			std::string_view rest;
+			v = StringUtil::FromChars<u32>(s, 10, &rest);
+			if (!rest.empty())
+				v.reset();
+		}
+		if (!v.has_value())
+			return drop(fmt::format("`{}` is not a number", f.key));
+		if (f.address && !inMainRam(v.value(), 4))
+			return drop(fmt::format("`{}` {:#010x} is not in EE main RAM", f.key, v.value()));
+		*f.dst = v.value();
+	}
+	if ((r.hook & 3) != 0 || r.expect == 0 || r.window == 0 || r.window > 60 || L.sound_stride == 0 ||
+		L.player_stride == 0 || (L.base_vol_off & 1) != 0 || (L.ssa_off & 3) != 0 || (L.eye_off & 3) != 0 ||
+		(L.matrix_off & 3) != 0)
+		return drop("an alignment or range rule fails (hook word-aligned, expect non-zero, window 1..60, strides "
+					"non-zero, offsets aligned)");
+	if (cv.has_child("enabled"))
+	{
+		const std::string_view e = nodeVal(cv["enabled"]);
+		if (e != "true" && e != "false")
+			return drop("`enabled` is not true or false");
+		r.enabled = (e == "true");
+	}
+	warnUnknownKeys(serial, cv, "audioxr.calcVol",
+		{"enabled", "hook", "expect", "window", "sounds", "soundStride", "baseVolOffset", "ssaOffset", "numPlayers",
+			"players", "playerStride", "eyeOffset", "currentPlayer", "matrixOffset", "master", "soundOn", "frame",
+			"lastFrame", "startedCount", "startedList", "startedMax", "fixedVoice", "fixedCore", "nextCore", "nextVoice"},
+		nullptr, false);
+	return r;
+}
+
+static std::optional<VR::ProfileDB::AudioXRTag> parseAudioXRTag(const std::string_view serial, const ryml::ConstNodeRef& anode)
+{
+	using TG = VR::ProfileDB::AudioXRTag;
+	const auto drop = [&serial](const std::string& why) -> std::optional<TG> {
+		advise(serial, "audioxr.tag",
+			fmt::format("(VR) ProfileDB: Serial '{}' audioxr.tag: {} — the whole block is DROPPED; no sound is given to "
+						"one player for this game.", serial, why));
+		return std::nullopt;
+	};
+	const auto num = [](const ryml::ConstNodeRef& n) -> std::optional<u32> {
+		const std::string_view s = nodeVal(n);
+		if (s.size() > 2 && s[0] == '0' && (s[1] == 'x' || s[1] == 'X'))
+			return parseHexU32(s);
+		std::string_view rest;
+		std::optional<u32> v = StringUtil::FromChars<u32>(s, 10, &rest);
+		if (!rest.empty())
+			v.reset();
+		return v;
+	};
+	if (!anode.is_map() || !anode.has_child("tag") || !anode["tag"].is_map())
+		return drop("no `tag:` map");
+	const ryml::ConstNodeRef tg = anode["tag"];
+	TG r;
+	VR::SeatAudio::TagLayout& L = r.layout;
+	struct Field
+	{
+		const char* key;
+		u32* dst;
+		bool address;
+		bool required;
+	};
+	const Field fields[] = {
+		{"hook", &r.hook, true, true}, {"expect", &r.expect, false, true}, {"window", &r.window, false, false},
+		{"otherPercent", &r.other_percent, false, false}, {"playerPointer", &L.player_ptr, true, true},
+		{"playerOffset", &L.player_off, false, false}, {"numPlayers", &L.numplayers, true, true},
+		{"sounds", &L.sounds, true, true}, {"soundStride", &L.sound_stride, false, false},
+		{"ssaOffset", &L.ssa_off, false, false},
+	};
+	for (const Field& f : fields)
+	{
+		if (!tg.has_child(ryml::to_csubstr(f.key)))
+		{
+			if (f.required)
+				return drop(fmt::format("`{}` is missing", f.key));
+			continue;
+		}
+		const std::optional<u32> v = num(tg[ryml::to_csubstr(f.key)]);
+		if (!v.has_value())
+			return drop(fmt::format("`{}` is not a number", f.key));
+		if (f.address && !inMainRam(v.value(), 4))
+			return drop(fmt::format("`{}` {:#010x} is not in EE main RAM", f.key, v.value()));
+		*f.dst = v.value();
+	}
+	if ((r.hook & 3) != 0 || r.expect == 0 || r.window == 0 || r.window > 60 || r.other_percent > 100 ||
+		(L.player_ptr & 3) != 0 || (L.numplayers & 3) != 0 || (L.player_off & 3) != 0 || L.sound_stride == 0 ||
+		(L.ssa_off & 3) != 0)
+		return drop("an alignment or range rule fails (hook word-aligned, expect non-zero, window 1..60, otherPercent "
+					"0..100, offsets aligned, stride non-zero)");
+	if (!tg.has_child("caller") || !tg["caller"].is_seq() || tg["caller"].num_children() == 0 ||
+		tg["caller"].num_children() > static_cast<size_t>(VR::SeatAudio::TAG_CHAIN_MAX))
+		return drop(fmt::format("`caller` must be a list of 1..{} words", VR::SeatAudio::TAG_CHAIN_MAX));
+	for (const ryml::ConstNodeRef w : tg["caller"].children())
+	{
+		VR::SeatAudio::TagChainWord cw;
+		if (!w.is_map())
+			return drop("a `caller` entry is not a map");
+		const bool has_ra = w.has_child("ra"), has_sp = w.has_child("sp"), has_eq = w.has_child("equals");
+		if (has_ra == has_sp || (has_ra && has_eq) || (has_sp && !has_eq) || w.num_children() != (has_ra ? 1u : 2u))
+			return drop("a `caller` entry must be `{ ra: X }` or `{ sp: OFFSET, equals: X }`");
+		const std::optional<u32> a = num(has_ra ? w["ra"] : w["sp"]);
+		const std::optional<u32> e = has_ra ? a : num(w["equals"]);
+		if (!a.has_value() || !e.has_value())
+			return drop("a `caller` value is not a number");
+		cw.use_ra = has_ra;
+		cw.sp_offset = has_ra ? 0 : a.value();
+		cw.equals = e.value();
+		if (cw.equals == 0 || (cw.equals & 3) != 0 || (!has_ra && ((cw.sp_offset & 3) != 0 || cw.sp_offset > 0x4000)))
+			return drop("a `caller` word is 0 or misaligned, or its sp offset is not a multiple of 4 up to 0x4000");
+		L.chain[L.n_chain++] = cw;
+	}
+	if (tg.has_child("enabled"))
+	{
+		const std::string_view e = nodeVal(tg["enabled"]);
+		if (e != "true" && e != "false")
+			return drop("`enabled` is not true or false");
+		r.enabled = (e == "true");
+	}
+	if (anode.has_child("shared"))
+	{
+		const ryml::ConstNodeRef sh = anode["shared"];
+		if (!sh.is_seq() || sh.num_children() > static_cast<size_t>(SK_AUDIO_MAX_SHARED))
+			return drop(fmt::format("`audioxr.shared` must be a list of at most {} sample addresses", SK_AUDIO_MAX_SHARED));
+		for (const ryml::ConstNodeRef a : sh.children())
+		{
+			const std::optional<u32> v = num(a);
+			if (!v.has_value() || v.value() == 0 || (v.value() & 1) != 0)
+				return drop("an `audioxr.shared` entry is not a non-zero even sample address");
+			r.shared.push_back(v.value());
+		}
+	}
+	warnUnknownKeys(serial, tg, "audioxr.tag",
+		{"enabled", "hook", "expect", "window", "otherPercent", "playerPointer", "playerOffset", "numPlayers", "sounds",
+			"soundStride", "ssaOffset", "caller"},
+		nullptr, false);
+	return r;
+}
+
+static std::optional<VR::ProfileDB::VoiceProfile> parseVoice(const std::string_view serial, const ryml::ConstNodeRef& vnode)
+{
+	const auto refuse = [&serial](const std::string& why) -> std::optional<VR::ProfileDB::VoiceProfile> {
+		advise(serial, "voice",
+			fmt::format("(VR) ProfileDB: Serial '{}' voice: {} — the block is REFUSED; the game's microphone is chosen "
+						"as without it.",
+				serial, why));
+		return std::nullopt;
+	};
+	if (!vnode.is_map())
+		return refuse("is not a map");
+	for (const ryml::ConstNodeRef& c : vnode.children())
+	{
+		const std::string_view k = c.has_key() ? std::string_view(c.key().data(), c.key().size()) : std::string_view();
+		if (k != "route" && k != "notes")
+			return refuse(fmt::format("has the unknown key '{}' (route, notes)", k));
+	}
+	if (!vnode.has_child("route"))
+		return refuse("has no `route:`");
+	const std::string_view route = nodeVal(vnode["route"]);
+	VR::ProfileDB::VoiceProfile v;
+	if (route != "stream")
+		return refuse(fmt::format("route '{}' is not one this build knows (stream)", route));
+	v.route = VR::ProfileDB::VoiceRoute::Stream;
+	return v;
+}
+
 [[maybe_unused]] static constexpr float kMaxCrossedLimit = 0.01815f;
 static constexpr float kSoftCrossedLimit = 0.01f;
 
@@ -2291,7 +2864,6 @@ static void applyCrossed(const std::string_view serial, const char* where, const
 						"gain {}); IGNORED, the stereo stays clamped at the zero plane.", serial, where, limit, gain));
 		return;
 	}
-#ifndef VR_CROSSED_PLANTED_NOCAP
 	if (limit > kMaxCrossedLimit)
 	{
 		advise(serial, "stereo.crossed",
@@ -2299,7 +2871,6 @@ static void applyCrossed(const std::string_view serial, const char* where, const
 						"{:.5f}; IGNORED.", serial, where, limit, kMaxCrossedLimit));
 		return;
 	}
-#endif
 	if (limit > kSoftCrossedLimit)
 		advise(serial, "stereo.crossed",
 			fmt::format("(VR) ProfileDB: Serial '{}' {}.crossed.limit {:.5f} is above {:.3f}; keeping it, but expect "
@@ -2587,7 +3158,8 @@ static std::optional<VR::ProfileDB::SpatialControlSpec> parseControlEntry(const 
 
 	if (!c.is_map())
 		return reject("the entry is not a map");
-	warnUnknownKeys(serial, c, site.c_str(), {"device", "id", "placement", "params", "when", "bind", "pad", "usbPort", "notes"});
+	warnUnknownKeys(serial, c, site.c_str(), {"device", "id", "placement", "params", "when", "bind", "pad", "usbPort", "notes", "model",
+		"modelLeft", "modelRight"});
 
 	SpatialControlSpec spec;
 	if (!c.has_child("device"))
@@ -2615,6 +3187,51 @@ static std::optional<VR::ProfileDB::SpatialControlSpec> parseControlEntry(const 
 	if (def->kind == DeviceKind::Shifter)
 		spec.grab_mode = GrabMode::Hold;
 
+	if (c.has_child("model"))
+	{
+		spec.model.assign(nodeVal(c["model"]));
+		const std::string_view m = spec.model;
+		const bool glb = m.size() > 4 && StringUtil::compareNoCase(m.substr(m.size() - 4), ".glb");
+		const bool relative = !m.empty() && m[0] != '/' && m[0] != '\\' && m.find(':') == std::string_view::npos;
+		const bool no_up = m.find("..") == std::string_view::npos;
+		if (def->kind != DeviceKind::Throttle && def->kind != DeviceKind::TwinThrottles)
+			return reject(fmt::format("model is a lever key (Throttle, TwinThrottles); {} has no lever to draw", spec.device));
+		if (!glb || !relative || !no_up || m.size() > 256)
+		{
+			return reject(fmt::format("model '{}' must be a relative path to a .glb under the Resources folder (no '..', no "
+									  "drive or leading slash, at most 256 characters)",
+				spec.model));
+		}
+	}
+
+	const bool has_left = c.has_child("modelLeft"), has_right = c.has_child("modelRight");
+	if (has_left || has_right)
+	{
+		if (c.has_child("model"))
+			return reject("names both `model` and a per-side key (modelLeft / modelRight): one mirrored file, or one per side, not both");
+		if (def->kind != DeviceKind::TwinThrottles)
+			return reject(fmt::format("modelLeft / modelRight are TwinThrottles keys; {} has one lever (use `model`)", spec.device));
+		if (!has_left || !has_right)
+			return reject("modelLeft and modelRight come as a pair (one file per lever); for one mirrored file use `model`");
+		spec.model_left.assign(nodeVal(c["modelLeft"]));
+		spec.model_right.assign(nodeVal(c["modelRight"]));
+		for (const std::string* path : {&spec.model_left, &spec.model_right})
+		{
+			const std::string_view m = *path;
+			const bool glb = m.size() > 4 && StringUtil::compareNoCase(m.substr(m.size() - 4), ".glb");
+			const bool relative = !m.empty() && m[0] != '/' && m[0] != '\\' && m.find(':') == std::string_view::npos;
+			const bool no_up = m.find("..") == std::string_view::npos;
+			if (!glb || !relative || !no_up || m.size() > 256)
+			{
+				return reject(fmt::format("{} '{}' must be a relative path to a .glb under the Resources folder (no '..', no "
+										  "drive or leading slash, at most 256 characters)",
+					path == &spec.model_left ? "modelLeft" : "modelRight", *path));
+			}
+		}
+		if (spec.model_left == spec.model_right)
+			return reject(fmt::format("modelLeft and modelRight both name '{}': for one mirrored file use `model`", spec.model_left));
+	}
+
 	if (c.has_child("placement"))
 	{
 		if (!c["placement"].is_map())
@@ -2638,11 +3255,49 @@ static std::optional<VR::ProfileDB::SpatialControlSpec> parseControlEntry(const 
 			{"travel", "grabRadius", "release", "springRate", "oneWay", "detented", "power", "engage", "steerFullLock",
 				"steerDeadband", "steerCurve", "steerSign", "outputFloor", "lockToLockDeg", "rimRadius", "gears", "reverse",
 				"neutral", "travelX", "travelY", "twist", "twistRangeDeg", "aim", "aimHand", "preset", "mode", "leverSign",
-				"grabMode", "breakAway", "grabLength", "sweep", "armLength", "upright"});
+				"grabMode", "breakAway", "grabLength", "sweep", "armLength", "upright", "gripAxis", "gripRoll",
+				"endStopRumble"});
+		if (p.has_child("endStopRumble"))
+		{
+			if (def->kind != DeviceKind::Throttle && def->kind != DeviceKind::TwinThrottles)
+				return reject(fmt::format("endStopRumble is a lever key (Throttle, TwinThrottles); a {} has no end stop", spec.device));
+			const ryml::ConstNodeRef r = p["endStopRumble"];
+			if (!r.is_map())
+				return reject("endStopRumble is not a map (want { at, amp, periodMs })");
+			const std::string rwhere = where + ".endStopRumble";
+			warnUnknownKeys(serial, r, rwhere.c_str(), {"at", "amp", "periodMs"});
+			EndStopRumble& esr = spec.end_stop_rumble;
+			esr.enabled = true;
+			readOptionalFloat(serial, r, "at", "controls endStopRumble at", esr.at);
+			readOptionalFloat(serial, r, "amp", "controls endStopRumble amp", esr.amp);
+			readOptionalS32(serial, r, "periodMs", "controls endStopRumble periodMs", esr.period_ms);
+			if (!(std::isfinite(esr.at) && esr.at > 0.0f && esr.at <= 1.0f))
+				return reject(fmt::format("endStopRumble at {:g} must be in (0, 1] (the lever value that is the end stop)", esr.at));
+			if (!(std::isfinite(esr.amp) && esr.amp > 0.0f && esr.amp <= 1.0f))
+				return reject(fmt::format("endStopRumble amp {:g} must be in (0, 1]", esr.amp));
+			if (esr.period_ms < 10 || esr.period_ms > 1000)
+				return reject(fmt::format("endStopRumble periodMs {} must be 10..1000", esr.period_ms));
+		}
 		readOptionalFloat(serial, p, "travel", "controls travel", spec.travel);
 		readOptionalFloat(serial, p, "sweep", "controls sweep", spec.sweep_deg);
 		readOptionalFloat(serial, p, "armLength", "controls armLength", spec.arm_length);
 		readOptionalBool(serial, p, "upright", "controls upright", spec.upright);
+		if (p.has_child("gripAxis"))
+		{
+			const std::string_view v = nodeVal(p["gripAxis"]);
+			if (!ParseGripAxis(v, &spec.grip_axis))
+				return reject(fmt::format("gripAxis '{}' is not one of arm, upright, lateral", v));
+			if (spec.upright && spec.grip_axis != GripAxis::Upright)
+				return reject(fmt::format("upright: true and gripAxis: {} disagree (upright means gripAxis: upright)", v));
+		}
+		readOptionalFloat(serial, p, "gripRoll", "controls gripRoll", spec.grip_roll_deg);
+		if (p.has_child("gripRoll"))
+		{
+			if (!(std::isfinite(spec.grip_roll_deg) && std::fabs(spec.grip_roll_deg) <= 45.0f))
+				return reject(fmt::format("gripRoll {:g} must be within -45 .. 45 degrees (the bar's roll, inboard end up)", spec.grip_roll_deg));
+			if (spec.grip_roll_deg != 0.0f && (spec.upright || spec.grip_axis != GripAxis::Lateral))
+				return reject(fmt::format("gripRoll {:g} needs gripAxis: lateral (it rolls a handlebar; an arm or upright grip has no roll)", spec.grip_roll_deg));
+		}
 		if (p.has_child("travel") && (def->kind == DeviceKind::Throttle || def->kind == DeviceKind::TwinThrottles))
 		{
 			Console.WarningFmt("(VR) ProfileDB: Serial '{}' {}: `travel` is the slide / Shifter key; a {} is a lever arm — use "
@@ -2958,9 +3613,13 @@ static bool parseFovCalibration(const std::string_view serial, const ryml::Const
 		out.model = FovModel::Tan;
 	else if (StringUtil::compareNoCase(model, "invtan"))
 		out.model = FovModel::InvTan;
+	else if (StringUtil::compareNoCase(model, "degrees"))
+		out.model = FovModel::Degrees;
+	else if (StringUtil::compareNoCase(model, "angle"))
+		out.model = FovModel::Angle;
 	else
 	{
-		Console.ErrorFmt("(VR) ProfileDB: Serial '{}' {}.model must be `tan` or `invtan` — it is '{}'.",
+		Console.ErrorFmt("(VR) ProfileDB: Serial '{}' {}.model must be `tan`, `invtan`, `degrees` or `angle` — it is '{}'.",
 			serial, where, model);
 		return false;
 	}
@@ -3001,7 +3660,8 @@ static bool parseFovCalibration(const std::string_view serial, const ryml::Const
 			fmt::format("(VR) ProfileDB: {} {}: the {} fit misses its own measurements by up to {:.2f}deg. "
 						"Measure a third pair, or try the other model.",
 				StringUtil::toUpper(serial), where,
-				(out.model == FovModel::Tan) ? "tan" : "invtan", out.fit_error_deg));
+				(out.model == FovModel::Tan) ? "tan" : (out.model == FovModel::InvTan) ? "invtan" :
+				(out.model == FovModel::Degrees) ? "degrees" : "angle", out.fit_error_deg));
 	}
 	return true;
 }
@@ -3046,9 +3706,11 @@ static bool parseFovLeverBase(const std::string_view serial, const ryml::ConstNo
 			}
 			out.deref_offsets.push_back(static_cast<s32>(hop.value()));
 		}
-		if (out.deref_offsets.size() > 4)
+		constexpr size_t kMaxFovLeverHops = 5;
+		if (out.deref_offsets.size() > kMaxFovLeverHops)
 		{
-			Console.ErrorFmt("(VR) ProfileDB: Serial '{}' {}.derefOffsets has more than 4 hops.", serial, where);
+			Console.ErrorFmt("(VR) ProfileDB: Serial '{}' {}.derefOffsets has more than {} hops.", serial, where,
+				kMaxFovLeverHops);
 			return false;
 		}
 	}
@@ -3134,10 +3796,40 @@ static std::optional<VR::ProfileDB::ProjectionProfile> parseProjectionAxes(const
 	for (const char* flat : {"yaw", "pitch", "fovReadback", "yawOp", "pitchOp", "yawSign", "pitchSign", "frameAge"})
 		if (node.has_child(ryml::to_csubstr(flat)))
 			return refuse(fmt::format("`{}` is a flat key; the flat keys and `axes:` are two spellings, use one", flat));
-	warnUnknownKeys(serial, node, "projection", {"axes", "order", "frustum", "timing", "when", "notes"});
+	warnUnknownKeys(serial, node, "projection",
+		{"axes", "order", "frustum", "timing", "when", "unmeasured", "notes", "fallback", "overrides", "hold"});
 
 	PP out;
+	if (node.has_child("hold"))
+	{
+		const ryml::ConstNodeRef h = node["hold"];
+		if (!h.is_map() || !h.has_child("frames") || !h.has_child("enter"))
+			return refuse("hold must be a map { frames: 0..120, enter: 1..60 }");
+		warnUnknownKeys(serial, h, "projection hold", {"frames", "enter"});
+		const std::optional<u32> hf = StringUtil::FromChars<u32>(nodeVal(h["frames"]));
+		const std::optional<u32> hk = StringUtil::FromChars<u32>(nodeVal(h["enter"]));
+		if (!hf.has_value() || hf.value() > 120)
+			return refuse("hold.frames must be 0..120 reads");
+		if (!hk.has_value() || hk.value() < 1 || hk.value() > 60)
+			return refuse("hold.enter must be 1..60 reads");
+		out.hold_configured = true;
+		out.hold_frames = hf.value();
+		out.hold_enter = hk.value();
+	}
 	out.general = true;
+	if (node.has_child("unmeasured"))
+	{
+		const ryml::ConstNodeRef u = node["unmeasured"];
+		if (!u.is_seq())
+			return refuse("`unmeasured` must be a list of the names of the values not measured yet");
+		for (const ryml::ConstNodeRef& e : u.children())
+		{
+			const std::string_view v = nodeVal(e);
+			if (v.empty())
+				return refuse("`unmeasured`: every entry names a value");
+			out.unmeasured.emplace_back(v);
+		}
+	}
 	const ryml::ConstNodeRef axes = node["axes"];
 	if (!axes.is_map() || axes.num_children() == 0)
 		return refuse("`axes` must be a map of the axes the lever carries");
@@ -3155,8 +3847,70 @@ static std::optional<VR::ProfileDB::ProjectionProfile> parseProjectionAxes(const
 		if (kind == "written")
 			return refuse(fmt::format("axes.{}.drawn: `written` is not built yet (E2)", name));
 		if (kind == "hook" && name != "rotation")
-			return refuse(fmt::format("axes.{}.drawn: a scalar `hook` is not built yet (E7; only `rotation` takes a "
-									  "hook, the camera's 3x3)", name));
+		{
+			if (name != "yaw" && name != "pitch")
+				return refuse(fmt::format("axes.{}.drawn: a scalar hook declares yaw or pitch", name));
+			const ryml::ConstNodeRef h = drawn["hook"];
+			if (!h.is_map() || !h.has_child("lever") || nodeVal(h["lever"]) != "aim")
+				return refuse(fmt::format("axes.{}.drawn.hook must be a map naming `lever: aim` (camera.directLook.aim)", name));
+			warnUnknownKeys(serial, h, "projection aim hook", {"lever", "maxAge"});
+			if (!camera.has_value() || !camera->direct_look.has_value() || !camera->direct_look->aim.has_value())
+				return refuse(fmt::format("axes.{}.drawn.hook names camera.directLook.aim; the profile has no aim lever", name));
+			const CameraDirectLever& aim = camera->direct_look->aim.value();
+			const bool carried = (name == "yaw") ? aim.carry_yaw : aim.carry_pitch;
+			if (!carried)
+				return refuse(fmt::format("axes.{}: the aim lever does not carry {} (its `axes`); a projection axis the lever "
+										  "does not carry declares a turn nobody made", name, name));
+			u32 max_age = 2;
+			if (h.has_child("maxAge"))
+			{
+				const std::optional<u32> m = StringUtil::FromChars<u32>(nodeVal(h["maxAge"]));
+				if (!m.has_value() || m.value() < 1 || m.value() > 8)
+					return refuse(fmt::format("axes.{}.drawn.hook.maxAge must be 1..8 vsyncs", name));
+				max_age = m.value();
+			}
+			const ryml::ConstNodeRef b = ax["body"];
+			if (!ax.has_child("body") || !b.is_map() || !b.has_child("hookPre") || nodeVal(b["hookPre"]) != "aim")
+				return refuse(fmt::format("axes.{}: a scalar hook's body is `{{ hookPre: aim }}` (the game's own camera before "
+										  "the lever: its azimuth, and its elevation e0)", name));
+			if (ax.has_child("units") && !StringUtil::compareNoCase(nodeVal(ax["units"]), "degrees"))
+				return refuse(fmt::format("axes.{}.units: the aim record is converted to degrees; give `degrees` or nothing", name));
+			if (ax.has_child("roll"))
+				return refuse(fmt::format("axes.{}.roll belongs to a matrix source", name));
+			const float lever_sign = (name == "yaw") ? aim.axis_sign : aim.pitch_sign;
+			float sign = lever_sign;
+			if (ax.has_child("sign"))
+			{
+				const std::optional<float> v = parseWholeFloat(nodeVal(ax["sign"]), "sign");
+				if (!v.has_value() || v.value() != lever_sign)
+					return refuse(fmt::format("axes.{}.sign must be the aim lever's own {} ({}): the record holds the "
+											  "angle the lever applied", name, name == "yaw" ? "yawSign" : "pitchSign", lever_sign));
+				sign = v.value();
+			}
+			if ((have_yaw || have_pitch) && out.drawn != PP::Drawn::HookAim)
+				return refuse("a scalar hook axis and another source in one block: name one source for both");
+			if (out.drawn == PP::Drawn::HookAim && out.visit_max_age != max_age)
+				return refuse("axes.yaw and axes.pitch must read the aim hook with one maxAge");
+			out.drawn = PP::Drawn::HookAim;
+			out.hook_pc = aim.hook_address;
+			out.hook_expect = aim.expect;
+			out.visit_max_age = max_age;
+			out.write_to_read = 1;
+			if (name == "yaw")
+			{
+				out.yaw_body = PP::Body::Identity;
+				out.yaw_sign = sign;
+				have_yaw = true;
+			}
+			else
+			{
+				out.pitch_address = 0;
+				out.pitch_body = PP::Body::Identity;
+				out.pitch_sign = sign;
+				have_pitch = true;
+			}
+			continue;
+		}
 
 		if (name == "rotation" && kind == "hook")
 		{
@@ -3446,6 +4200,14 @@ static std::optional<VR::ProfileDB::ProjectionProfile> parseProjectionAxes(const
 	}
 	if (have_rotation && (have_yaw || have_pitch))
 		return refuse("axes.rotation (a matrix) carries every axis; it takes no yaw or pitch beside it");
+	if (out.drawn == PP::Drawn::HookAim)
+	{
+		const CameraDirectLever& aim = camera->direct_look->aim.value();
+		if (aim.carry_yaw && !have_yaw)
+			return refuse("the aim lever carries yaw; axes.yaw must declare it");
+		if (aim.carry_pitch && !have_pitch)
+			return refuse("the aim lever carries pitch (`axes: both`); axes.pitch must declare it");
+	}
 	if (!have_rotation && !have_yaw)
 		return refuse("axes needs `yaw` (or `rotation`)");
 
@@ -3468,11 +4230,32 @@ static std::optional<VR::ProfileDB::ProjectionProfile> parseProjectionAxes(const
 		warnUnknownKeys(serial, f, "projection frustum", {"model", "readback", "tanX", "tanY"});
 		const std::string_view model = f.has_child("model") ? nodeVal(f["model"]) : std::string_view("degrees");
 		if (StringUtil::compareNoCase(model, "invtan"))
-			return refuse("frustum model `invtan` is not built yet (E6)");
-		if (StringUtil::compareNoCase(model, "degrees"))
+		{
+			out.frustum_model = PP::FrustumModel::Invtan;
+			const std::optional<u32> rb = f.has_child("readback") ? address(f["readback"]) : std::nullopt;
+			if (!rb.has_value())
+				return refuse("frustum model `invtan` needs `readback`, an aligned main-RAM f32 word");
+			out.fov_readback = rb;
+		}
+		else if (StringUtil::compareNoCase(model, "degrees"))
 		{
 			out.frustum_model = PP::FrustumModel::Degrees;
-			const std::optional<u32> rb = f.has_child("readback") ? address(f["readback"]) : std::nullopt;
+			std::optional<u32> rb;
+			if (f.has_child("readback") && f["readback"].is_map())
+			{
+				const ryml::ConstNodeRef r = f["readback"];
+				if (out.drawn != PP::Drawn::LookAt)
+					return refuse("frustum readback `{ offset }` needs a lookAt source (the base it is relative to)");
+				if (!r.has_child("offset") || r.num_children() != 1)
+					return refuse("frustum readback as a map takes `offset` only");
+				const std::optional<u32> o = parseAddress(nodeVal(r["offset"]));
+				if (!o.has_value() || o.value() >= 0x10000 || (o.value() & 3) != 0)
+					return refuse("frustum readback offset must be an aligned hex offset below 0x10000");
+				rb = o;
+				out.fov_readback_relative = true;
+			}
+			else if (f.has_child("readback"))
+				rb = address(f["readback"]);
 			if (!rb.has_value())
 				return refuse("frustum model `degrees` needs `readback`, an aligned main-RAM f32 word");
 			out.fov_readback = rb;
@@ -3484,7 +4267,7 @@ static std::optional<VR::ProfileDB::ProjectionProfile> parseProjectionAxes(const
 				return refuse("frustum model `constant` reads no word; drop `readback` or use `degrees`");
 		}
 		else
-			return refuse(fmt::format("frustum model `{}` is unknown (degrees | constant)", model));
+			return refuse(fmt::format("frustum model `{}` is unknown (degrees | invtan | constant)", model));
 		const std::optional<float> tx = f.has_child("tanX") ? parseWholeFloat(nodeVal(f["tanX"]), "tanX") : std::nullopt;
 		const std::optional<float> ty = f.has_child("tanY") ? parseWholeFloat(nodeVal(f["tanY"]), "tanY") : std::nullopt;
 		if (!tx.has_value() || !ty.has_value() || !(tx.value() > 0.0f) || !(ty.value() > 0.0f) || tx.value() > 100.0f ||
@@ -3570,6 +4353,250 @@ static std::optional<VR::ProfileDB::ProjectionProfile> parseProjectionAxes(const
 	return out;
 }
 
+static bool parseProjectionShape(const std::string_view serial, const ryml::ConstNodeRef& node,
+	VR::ScreenCurve::Shape& fallback, std::vector<VR::ProfileDB::ProjectionProfile::ShapeOverride>& overrides)
+{
+	if (!node.is_map())
+		return true;
+	if (!node.has_child("fallback"))
+	{
+		Console.ErrorFmt("(VR) ProfileDB: Serial '{}' projection: `fallback` is required (flat|curved): the screen's shape "
+						 "on every frame world projection does not draw (menus, replays, other cameras); the profile is "
+						 "refused.", serial);
+		return false;
+	}
+	const std::optional<VR::ScreenCurve::Shape> fb = VR::ScreenCurve::ParseShape(nodeVal(node["fallback"]));
+	if (!fb.has_value())
+	{
+		Console.ErrorFmt("(VR) ProfileDB: Serial '{}' projection: `fallback` '{}' is not flat|curved; the profile is refused.",
+			serial, nodeVal(node["fallback"]));
+		return false;
+	}
+	fallback = fb.value();
+	if (!node.has_child("overrides"))
+		return true;
+	const ryml::ConstNodeRef list = node["overrides"];
+	if (!list.is_seq())
+	{
+		Console.ErrorFmt("(VR) ProfileDB: Serial '{}' projection: `overrides` is not a list of {{ when, shape }}; the "
+						 "profile is refused.", serial);
+		return false;
+	}
+	size_t n = 0;
+	for (const ryml::ConstNodeRef& e : list.children())
+	{
+		const auto refuse = [&](const char* why) {
+			Console.ErrorFmt("(VR) ProfileDB: Serial '{}' projection: overrides[{}] {}; the profile is refused.", serial, n, why);
+			return false;
+		};
+		if (!e.is_map())
+			return refuse("is not a map { when, shape }");
+		for (const ryml::ConstNodeRef& k : e.children())
+		{
+			const std::string_view key(k.key().data(), k.key().size());
+			if (key != "when" && key != "shape" && key != "notes")
+				return refuse("has a key other than when, shape and notes");
+		}
+		if (!e.has_child("shape"))
+			return refuse("has no `shape` (flat|curved)");
+		const std::optional<VR::ScreenCurve::Shape> sh = VR::ScreenCurve::ParseShape(nodeVal(e["shape"]));
+		if (!sh.has_value())
+			return refuse("has a `shape` that is not flat|curved");
+		VR::ProfileDB::ProjectionProfile::ShapeOverride o;
+		o.shape = sh.value();
+		if (!e.has_child("when") || !e["when"].is_seq() || e["when"].num_children() == 0)
+			return refuse("has no `when` list (the guards, as projection.when)");
+		if (const std::string why = readGateList(serial, e, "when", "projection override when-guard", o.when); !why.empty())
+		{
+			Console.ErrorFmt("(VR) ProfileDB: Serial '{}' projection: overrides[{}]: {}; the profile is refused.", serial, n, why);
+			return false;
+		}
+		overrides.push_back(std::move(o));
+		n++;
+	}
+	return true;
+}
+
+static void parseProjectionScenes(const std::string_view serial, const ryml::ConstNodeRef& list,
+	const std::optional<VR::ProfileDB::CameraProfile>& camera, VR::ProfileDB::ProjectionProfile& out)
+{
+	using namespace VR::ProfileDB;
+	if (!out.view)
+	{
+		Console.ErrorFmt("(VR) ProfileDB: Serial '{}' projection.scenes needs the block's own view (yawOp, frustum, "
+						 "fovReadback, frameAge); the scenes are dropped, the block keeps its own keys.", serial);
+		return;
+	}
+	if (!list.is_seq() || list.num_children() == 0)
+	{
+		Console.ErrorFmt("(VR) ProfileDB: Serial '{}' projection.scenes is not a non-empty list; the scenes are dropped, "
+						 "the block keeps its own keys.", serial);
+		return;
+	}
+	size_t n = 0;
+	for (const ryml::ConstNodeRef& e : list.children())
+	{
+		const size_t idx = n++;
+		const auto refuse = [&](const std::string& why) {
+			Console.ErrorFmt("(VR) ProfileDB: Serial '{}' projection.scenes[{}] {}; that scene is dropped, the block keeps "
+							 "its own keys.", serial, idx, why);
+		};
+		if (!e.is_map())
+		{
+			refuse("is not a map");
+			continue;
+		}
+		std::string bad_key;
+		for (const ryml::ConstNodeRef& k : e.children())
+		{
+			const std::string_view key(k.key().data(), k.key().size());
+			if (key != "label" && key != "when" && key != "base" && key != "yaw" && key != "pitch" &&
+				key != "fovReadback" && key != "yawOp" && key != "pitchOp" && key != "notes")
+				bad_key = std::string(key);
+		}
+		if (!bad_key.empty())
+		{
+			refuse(fmt::format("has an unknown key '{}'", bad_key));
+			continue;
+		}
+		ProjectionProfile::Scene sc;
+		if (!e.has_child("label") || nodeVal(e["label"]).empty())
+		{
+			refuse("has no `label`");
+			continue;
+		}
+		sc.label = std::string(nodeVal(e["label"]));
+		if (!e.has_child("when") || !e["when"].is_seq() || e["when"].num_children() == 0)
+		{
+			refuse("has no `when` list");
+			continue;
+		}
+		if (const std::string why = readGateList(serial, e, "when", "projection scene when-guard", sc.when); !why.empty())
+		{
+			refuse(why);
+			continue;
+		}
+		if (sc.when.size() != e["when"].num_children())
+		{
+			refuse("has a `when` guard that did not parse (a scene never runs on fewer guards than it was written with)");
+			continue;
+		}
+		if (!e.has_child("base") || !e["base"].is_map() || !e["base"].has_child("pointer"))
+		{
+			refuse("has no pointer `base`");
+			continue;
+		}
+		const std::optional<CameraBase> base = parseCameraBase(serial, e["base"]);
+		if (!base.has_value() || !base->is_pointer)
+		{
+			refuse("has a `base` that did not parse as a pointer base");
+			continue;
+		}
+		sc.base = base.value();
+		const auto offset = [&](const char* key, u32& dst) {
+			const std::optional<u32> v = e.has_child(key) ? parseHexU32(nodeVal(e[key])) : std::nullopt;
+			if (!v.has_value() || (v.value() & 3) != 0 || v.value() > 0xFFFC)
+				return false;
+			dst = v.value();
+			return true;
+		};
+		if (!offset("yaw", sc.yaw_offset))
+		{
+			refuse("needs `yaw`, an aligned offset from the base (at most 0xFFFC)");
+			continue;
+		}
+		if (out.pitch_address.has_value() != e.has_child("pitch"))
+		{
+			refuse("must name `pitch` exactly when the block does");
+			continue;
+		}
+		if (e.has_child("pitch"))
+		{
+			u32 v = 0;
+			if (!offset("pitch", v))
+			{
+				refuse("has a `pitch` that is not an aligned offset (at most 0xFFFC)");
+				continue;
+			}
+			sc.pitch_offset = v;
+		}
+		if (!offset("fovReadback", sc.fov_readback_offset))
+		{
+			refuse("needs `fovReadback`, an aligned offset from the base (at most 0xFFFC)");
+			continue;
+		}
+		const auto op_why = [&](const char* key, CameraSource axis, float sign, u32 index) -> std::string {
+			if (!camera.has_value() || index >= camera->writes.size())
+				return fmt::format("`{}` {} is not a camera.writes index", key, index);
+			const CameraWriteOp& w = camera->writes[index];
+			if (w.compose != CameraCompose::Anchored)
+				return fmt::format("`{}` names camera.writes[{}], which is not anchored", key, index);
+			if (w.source != axis)
+				return fmt::format("`{}` names camera.writes[{}], which takes another axis", key, index);
+			if (w.axis_sign != sign)
+				return fmt::format("`{}` names camera.writes[{}], whose axisSign is not the block's", key, index);
+			if (w.scene == 0)
+				return fmt::format("`{}` names camera.writes[{}], a block op: a scene's ops must be a camera scene's", key, index);
+			return {};
+		};
+		const auto op = [&](const char* key) -> std::optional<u32> {
+			const std::optional<u32> v = e.has_child(key) ? StringUtil::FromChars<u32>(nodeVal(e[key])) : std::nullopt;
+			return (v.has_value() && v.value() <= 63) ? v : std::nullopt;
+		};
+		const std::optional<u32> yo = op("yawOp");
+		if (!yo.has_value())
+		{
+			refuse("needs `yawOp`, a camera.writes index");
+			continue;
+		}
+		sc.yaw_op = yo.value();
+		if (const std::string why = op_why("yawOp", CameraSource::HeadYaw, out.yaw_sign, sc.yaw_op); !why.empty())
+		{
+			refuse(why);
+			continue;
+		}
+		if (out.pitch_op.has_value() != e.has_child("pitchOp"))
+		{
+			refuse("must name `pitchOp` exactly when the block does");
+			continue;
+		}
+		if (e.has_child("pitchOp"))
+		{
+			const std::optional<u32> po = op("pitchOp");
+			if (!po.has_value())
+			{
+				refuse("has a `pitchOp` that is not a camera.writes index");
+				continue;
+			}
+			sc.pitch_op = po.value();
+			if (const std::string why = op_why("pitchOp", CameraSource::HeadPitch, out.pitch_sign, po.value()); !why.empty())
+			{
+				refuse(why);
+				continue;
+			}
+			if (camera->writes[po.value()].scene != camera->writes[sc.yaw_op].scene)
+			{
+				refuse("has `yawOp` and `pitchOp` in different camera scenes");
+				continue;
+			}
+		}
+		{
+			const u32 k = camera->writes[sc.yaw_op].scene;
+			const VR::ProfileDB::CameraScene& cs = camera->scenes[k - 1];
+			const auto missing = std::find_if(cs.when.begin(), cs.when.end(), [&](const CameraGuard& g) {
+				return std::find(sc.when.begin(), sc.when.end(), g) == sc.when.end();
+			});
+			if (missing != cs.when.end())
+			{
+				refuse(fmt::format("names the ops of camera scene '{}' but its `when` lacks that scene's guard {} (0-based)",
+					cs.label, static_cast<size_t>(missing - cs.when.begin())));
+				continue;
+			}
+		}
+		out.scenes.push_back(std::move(sc));
+	}
+}
+
 static std::optional<VR::ProfileDB::ProjectionProfile> parseProjection(const std::string_view serial,
 	const ryml::ConstNodeRef& node, const std::optional<VR::ProfileDB::CameraProfile>& camera)
 {
@@ -3583,7 +4610,8 @@ static std::optional<VR::ProfileDB::ProjectionProfile> parseProjection(const std
 	if (node.has_child("axes"))
 		return parseProjectionAxes(serial, node, camera);
 	warnUnknownKeys(serial, node, "projection",
-		{"yaw", "pitch", "fovReadback", "when", "yawOp", "pitchOp", "yawSign", "pitchSign", "frustum", "frameAge", "notes"});
+		{"yaw", "pitch", "fovReadback", "when", "yawOp", "pitchOp", "yawSign", "pitchSign", "frustum", "frameAge", "notes",
+			"fallback", "overrides", "scenes"});
 	ProjectionProfile out;
 	const auto word = [&](const char* key, u32& dst) {
 		const std::optional<u32> a = parseAddress(nodeVal(node[key]));
@@ -3699,6 +4727,8 @@ static std::optional<VR::ProfileDB::ProjectionProfile> parseProjection(const std
 			CameraSource::HeadPitch))
 		return std::nullopt;
 	out.view = view;
+	if (node.has_child("scenes"))
+		parseProjectionScenes(serial, node["scenes"], camera, out);
 	return out;
 }
 
@@ -3786,6 +4816,72 @@ static bool parseFov(const std::string_view serial, const ryml::ConstNodeRef& fn
 			}
 			lever.has_readback = true;
 			lever.readback_address = rb.value();
+		}
+
+		if (ln.has_child("rates"))
+		{
+			const ryml::ConstNodeRef rn = ln["rates"];
+			if (!rn.is_seq() || rn.num_children() == 0)
+			{
+				Console.ErrorFmt("(VR) ProfileDB: Serial '{}' {}.rates must be a non-empty list.", serial, where);
+				return false;
+			}
+			for (const ryml::ConstNodeRef& r : rn.children())
+			{
+				const std::string rwhere = fmt::format("{}.rates[{}]", where, lever.rates.size());
+				if (!r.is_map() || !r.has_child("address") || !r.has_child("stock") || !r.has_child("reference"))
+				{
+					Console.ErrorFmt("(VR) ProfileDB: Serial '{}' {} needs `address`, `stock` and `reference`.", serial, rwhere);
+					return false;
+				}
+				for (const ryml::ConstNodeRef& k : r.children())
+				{
+					const std::string_view key(k.key().str, k.key().len);
+					if (key != "address" && key != "stock" && key != "reference")
+					{
+						Console.ErrorFmt("(VR) ProfileDB: Serial '{}' {} has an unknown key '{}' (only address, stock and "
+										 "reference: the law is linear in the lever's constant, the only one built).",
+							serial, rwhere, key);
+						return false;
+					}
+				}
+				FovRate rate;
+				const std::optional<u32> ra = parseAddress(nodeVal(r["address"]));
+				if (!ra.has_value() || !inMainRam(ra.value(), 4) || (ra.value() & 3) != 0)
+				{
+					Console.ErrorFmt("(VR) ProfileDB: Serial '{}' {}.address is not an aligned in-RAM address.", serial, rwhere);
+					return false;
+				}
+				rate.address = ra.value();
+				const std::optional<float> stock = parseWholeFloat(nodeVal(r["stock"]), "rates.stock");
+				const std::optional<float> ref = parseWholeFloat(nodeVal(r["reference"]), "rates.reference");
+				if (!stock.has_value() || !std::isfinite(stock.value()) || stock.value() == 0.0f)
+				{
+					Console.ErrorFmt("(VR) ProfileDB: Serial '{}' {}.stock must be the word's own non-zero value.", serial, rwhere);
+					return false;
+				}
+				if (!ref.has_value() || !std::isfinite(ref.value()) || !(ref.value() > 0.0f))
+				{
+					Console.ErrorFmt("(VR) ProfileDB: Serial '{}' {}.reference must be a positive number (the lever value "
+									 "at which the game's rate is the stock rate).", serial, rwhere);
+					return false;
+				}
+				rate.stock = stock.value();
+				rate.reference = ref.value();
+				bool dup = false;
+				for (const FovLever& seen : out.levers)
+					for (const FovRate& o : seen.rates)
+						dup = dup || (o.address == rate.address);
+				for (const FovRate& o : lever.rates)
+					dup = dup || (o.address == rate.address);
+				if (dup)
+				{
+					Console.ErrorFmt("(VR) ProfileDB: Serial '{}' {}.address {:#x} is already a rate (two writers would fight).",
+						serial, rwhere, rate.address);
+					return false;
+				}
+				lever.rates.push_back(rate);
+			}
 		}
 
 		out.levers.push_back(std::move(lever));
@@ -4001,8 +5097,9 @@ bool VR::ProfileDB::parseProfile(const std::string_view serial, const ryml::Node
 			if (tnode.has_child("pack"))
 			{
 				static const std::regex pack_re("^[a-z0-9]+(?:-[a-z0-9]+)*--v[0-9][0-9a-z.\\-]*$");
+				static const std::regex base_re("^[a-z0-9]+(?:-[a-z0-9]+)*$");
 				const std::string v(nodeVal(tnode["pack"]));
-				if (std::regex_match(v, pack_re))
+				if (std::regex_match(v, pack_re) || std::regex_match(v, base_re))
 					out.textures.pack = v;
 				else
 					advise(serial, "textures.pack",
@@ -4161,6 +5258,42 @@ bool VR::ProfileDB::parseProfile(const std::string_view serial, const ryml::Node
 					const std::string_view lv = nodeVal(sc["label"]);
 					rule.label.assign(lv.data(), lv.size());
 				}
+				if (sc.has_child("holdVsyncs"))
+				{
+					const ryml::ConstNodeRef hn = sc["holdVsyncs"];
+					size_t hold_keys = 0;
+					for (const ryml::ConstNodeRef& kid : sc.children())
+						if (kid.has_key() && kid.key() == ryml::to_csubstr("holdVsyncs"))
+							hold_keys++;
+					const std::string_view hv = nodeVal(hn);
+					const bool digits = !hv.empty() && hv.size() <= 4 && (hv.size() == 1 || hv[0] != '0') &&
+					                    std::all_of(hv.begin(), hv.end(), [](char c) { return c >= '0' && c <= '9'; });
+					const std::optional<s64> h = digits ? StringUtil::FromChars<s64>(hv, 10) : std::nullopt;
+					const bool authors = rule.separation.has_value() || rule.convergence.has_value() ||
+					                     rule.map_override.has_value();
+					if (hold_keys > 1)
+						advise(serial, "stereo.scenes.holdVsyncs",
+							fmt::format("(VR) ProfileDB: Serial '{}' has a stereo scene with more than one holdVsyncs; IGNORED "
+										"(the rule loads with no hold).",
+								serial));
+					else if (!h.has_value() || h.value() > static_cast<s64>(VR::SceneMachine::MAX_HOLD_VSYNCS))
+						advise(serial, "stereo.scenes.holdVsyncs",
+							fmt::format("(VR) ProfileDB: Serial '{}' has a stereo scene with holdVsyncs {}: it must be a whole "
+										"number of vsyncs from 0 to {}, digits only; IGNORED (the rule loads with no hold).",
+								serial,
+								hn.is_seq() ? std::string("a list") :
+								hn.is_map() ? std::string("a map") :
+								hv.empty()  ? std::string("(empty)") :
+								              fmt::format("'{}'", hv),
+								VR::SceneMachine::MAX_HOLD_VSYNCS));
+					else if (h.value() > 0 && !authors)
+						advise(serial, "stereo.scenes.holdVsyncs",
+							fmt::format("(VR) ProfileDB: Serial '{}' has a stereo scene with holdVsyncs {} but no depth value of "
+										"its own to keep (it sets no separation, no convergence and no map); IGNORED.",
+								serial, h.value()));
+					else
+						rule.hold_vsyncs = static_cast<u32>(h.value());
+				}
 				sp.scenes.push_back(std::move(rule));
 			}
 		}
@@ -4202,29 +5335,67 @@ bool VR::ProfileDB::parseProfile(const std::string_view serial, const ryml::Node
 				out.screen_lag_ms.reset();
 			}
 		}
-		if (scr.has_child("distance"))
+		for (const char* retired : {"distance", "height", "arc"})
 		{
-			const std::optional<float> v = parseWholeFloat(nodeVal(scr["distance"]), "distance");
-			if (v.has_value())
-				out.screen_distance = v.value();
-			else
-				Console.WarningFmt("(VR) ProfileDB: Serial '{}' has an invalid screen.distance; ignoring it.", serial);
+			if (scr.has_child(ryml::to_csubstr(retired)))
+				Console.WarningFmt("(VR) ProfileDB: Serial '{}' has screen.{}: retired, ignored (sizes are the player's: the VR "
+								   "settings page).", serial, retired);
 		}
-		if (scr.has_child("height"))
+		if (scr.has_child("shape"))
 		{
-			const std::optional<float> v = parseWholeFloat(nodeVal(scr["height"]), "height");
-			if (v.has_value())
-				out.screen_height = v.value();
+			const std::string_view v = nodeVal(scr["shape"]);
+			const std::optional<ScreenCurve::Shape> sh = ScreenCurve::ParseShape(v);
+			if (sh.has_value())
+				out.screen_shape = sh;
 			else
-				Console.WarningFmt("(VR) ProfileDB: Serial '{}' has an invalid screen.height; ignoring it.", serial);
+				Console.WarningFmt("(VR) ProfileDB: Serial '{}' has screen.shape '{}' (not flat|curved); ignoring it.", serial, v);
 		}
-		if (scr.has_child("arc"))
+		if (scr.has_child("sceneShapes"))
 		{
-			const std::optional<float> v = parseWholeFloat(nodeVal(scr["arc"]), "arc");
-			if (v.has_value())
-				out.screen_arc_deg = std::clamp(v.value(), 0.0f, 270.0f);
+			const ryml::ConstNodeRef ss = scr["sceneShapes"];
+			if (!ss.is_map())
+				Console.WarningFmt("(VR) ProfileDB: Serial '{}' has screen.sceneShapes that is not a map of scene label to "
+								   "flat|curved; ignoring it.", serial);
 			else
-				Console.WarningFmt("(VR) ProfileDB: Serial '{}' has an invalid screen.arc; ignoring it.", serial);
+			{
+				for (const ryml::ConstNodeRef& e : ss.children())
+				{
+					const std::string label(e.key().data(), e.key().size());
+					const std::string_view v = nodeVal(e);
+					const std::optional<ScreenCurve::Shape> sh = ScreenCurve::ParseShape(v);
+					bool known = false;
+					if (out.stereo.has_value())
+					{
+						for (const VR::ProfileDB::StereoSceneRule& r : out.stereo->scenes)
+							known = known || (r.label == label);
+					}
+					if (!sh.has_value())
+						Console.WarningFmt("(VR) ProfileDB: Serial '{}' has screen.sceneShapes.{} '{}' (not flat|curved); "
+										   "ignoring it.", serial, label, v);
+					else if (!known)
+						Console.WarningFmt("(VR) ProfileDB: Serial '{}' has screen.sceneShapes.{} but no stereo.scenes rule "
+										   "carries that label; ignoring it.", serial, label);
+					else
+						out.screen_scene_shapes.emplace_back(label, sh.value());
+				}
+			}
+		}
+		if (scr.has_child("shapeHoldMs"))
+		{
+			std::string_view v = nodeVal(scr["shapeHoldMs"]);
+			while (!v.empty() && (v.front() == ' ' || v.front() == '\t'))
+				v.remove_prefix(1);
+			while (!v.empty() && (v.back() == ' ' || v.back() == '\t'))
+				v.remove_suffix(1);
+			int ms = -1;
+			const auto [end, ec] = std::from_chars(v.data(), v.data() + v.size(), ms);
+			if (v.empty() || ec != std::errc() || end != v.data() + v.size() || ms < 0 || ms > ScreenCurve::kShapeHoldMsMax)
+			{
+				Console.ErrorFmt("(VR) ProfileDB: Serial '{}' has screen.shapeHoldMs '{}' (not a whole number of ms from 0 to "
+								 "{}); the profile is refused.", serial, nodeVal(scr["shapeHoldMs"]), ScreenCurve::kShapeHoldMsMax);
+				return false;
+			}
+			out.screen_shape_hold_ms = ms;
 		}
 		if (scr.has_child("curveFallback"))
 		{
@@ -4291,14 +5462,116 @@ bool VR::ProfileDB::parseProfile(const std::string_view serial, const ryml::Node
 	}
 
 	if (node.has_child("projection"))
+	{
+		VR::ScreenCurve::Shape fallback = VR::ScreenCurve::Shape::Flat;
+		std::vector<ProjectionProfile::ShapeOverride> overrides;
+		if (!parseProjectionShape(serial, node["projection"], fallback, overrides))
+			return false;
 		out.projection = parseProjection(serial, node["projection"], out.camera);
-	if (out.camera.has_value() && out.camera->requires_world_projection && !out.projection.has_value())
-		advise(serial, "camera.requiresWorldProjection",
-			fmt::format("(VR) ProfileDB: Serial '{}' camera block requires world projection but the profile has no "
-						"usable `projection:` block: it never arms.", serial));
+		if (out.projection.has_value())
+		{
+			out.projection->fallback = fallback;
+			out.projection->overrides = std::move(overrides);
+		}
+	}
+	if (node.has_child("projection") && !(out.fov.has_value() && !out.fov->levers.empty()))
+	{
+		if (!IsProjectionLeverOwed(serial))
+		{
+			advise(serial, "projection",
+				fmt::format("(VR) ProfileDB: Serial '{}' projection: world projection needs a field-of-view lever and "
+							"this profile has none: world projection is OFF for this profile (its projection block "
+							"dropped; every other setting loads). Add a `fov:` block with `levers` (the vr-profiles "
+							"README, `fov:`).", serial));
+			out.projection.reset();
+			out.projection_dropped_no_lever = true;
+		}
+		else
+		{
+			Console.WarningFmt("(VR) ProfileDB: Serial '{}' projection: no field-of-view lever yet; it is on the owed list "
+							   "(VR::ProfileDB::ProjectionLeverOwed), so world projection shows the game's own frustum.",
+							   serial);
+		}
+	}
+	if (!node.has_child("tiers"))
+	{
+		ViewTier::Blocks blocks;
+		blocks.stereo = out.stereo.has_value();
+		blocks.camera = out.camera.has_value();
+		blocks.projection = out.projection.has_value();
+		Console.WriteLnFmt("(VR) ProfileDB: Serial '{}' names no tiers (an older profile file): it offers one view, {}, "
+						   "as before tiers existed.", serial, ViewTier::Name(ViewTier::OldFileFallback(blocks)));
+	}
+	if (node.has_child("tiers"))
+	{
+		const ryml::ConstNodeRef tnode = node["tiers"];
+		if (!tnode.is_seq())
+		{
+			ViewTier::Blocks blocks;
+			blocks.stereo = out.stereo.has_value();
+			blocks.camera = out.camera.has_value();
+			blocks.projection = out.projection.has_value();
+			advise(serial, "tiers",
+				fmt::format("(VR) ProfileDB: Serial '{}' tiers: must be a list such as [projection, immersive, stereo]; "
+							"ignored, so the profile offers one view, {}, as a profile with no tiers: line does.", StringUtil::toUpper(serial),
+					ViewTier::Name(ViewTier::OldFileFallback(blocks))));
+		}
+		else
+		{
+			ViewTier::Blocks blocks;
+			blocks.stereo = out.stereo.has_value();
+			blocks.camera = out.camera.has_value();
+			blocks.projection = out.projection.has_value();
+			const ViewTier::Set possible = ViewTier::Possible(blocks);
+			out.tiers_listed.present = true;
+			for (const ryml::ConstNodeRef& c : tnode.children())
+			{
+				const std::string_view word = nodeVal(c);
+				const std::optional<ViewTier::Tier> t = ViewTier::Parse(word);
+				if (!t.has_value())
+				{
+					advise(serial, "tiers",
+						fmt::format("(VR) ProfileDB: Serial '{}' tiers: '{}' is not a view (screen, stereo, immersive, "
+									"projection); ignored.", serial, word));
+					continue;
+				}
+				out.tiers_listed.named |= ViewTier::Bit(t.value());
+				if (!ViewTier::Has(possible, t.value()) && t.value() == ViewTier::Tier::Projection &&
+					out.projection_dropped_no_lever)
+					advise(serial, "tiers",
+						fmt::format("(VR) ProfileDB: Serial '{}' tiers: names 'projection' but its `projection:` block was "
+									"dropped (it has no `fov:` lever; see the projection advisory); that view is not offered.",
+							serial));
+				else if (!ViewTier::Has(possible, t.value()))
+					advise(serial, "tiers",
+						fmt::format("(VR) ProfileDB: Serial '{}' tiers: names '{}' but the profile has no usable `{}:` "
+									"block; that view is not offered.", serial, ViewTier::Name(t.value()),
+							ViewTier::BlockOf(t.value())));
+			}
+		}
+	}
 
 	if (node.has_child("split") && node["split"].is_map())
 		out.split = parseSplit(serial, node["split"]);
+
+	if (node.has_child("audioxr"))
+		out.audioxr_calcvol = parseAudioXRCalcVol(serial, node["audioxr"]);
+	if (node.has_child("audioxr") && node["audioxr"].is_map() && node["audioxr"].has_child("tag"))
+		out.audioxr_tag = parseAudioXRTag(serial, node["audioxr"]);
+	else if (node.has_child("audioxr") && node["audioxr"].is_map() && node["audioxr"].has_child("shared"))
+		advise(serial, "audioxr.tag", fmt::format("(VR) ProfileDB: Serial '{}' audioxr.shared: has no effect without "
+												  "`audioxr: tag:`; ignored.", serial));
+	if (node.has_child("audioxr") && node["audioxr"].is_map() && node["audioxr"].has_child("seatBuses"))
+	{
+		const std::string_view sb = nodeVal(node["audioxr"]["seatBuses"]);
+		out.audioxr_seatbuses = (sb == "true");
+		if (sb != "true" && sb != "false")
+			advise(serial, "audioxr", fmt::format("(VR) ProfileDB: Serial '{}' audioxr.seatBuses: '{}' is not true or "
+												  "false; per-seat buses are off for this game.", serial, sb));
+	}
+
+	if (node.has_child("voice"))
+		out.voice = parseVoice(serial, node["voice"]);
 
 	if (node.has_child("controls"))
 	{
@@ -4320,6 +5593,168 @@ bool VR::ProfileDB::parseProfile(const std::string_view serial, const ryml::Node
 			advise(serial, "hands",
 				fmt::format("(VR) ProfileDB: {} hands: '{}' is not off | glove-v1.1 — IGNORED, so this game draws no hands.",
 					StringUtil::toUpper(serial), v));
+	}
+
+	if (node.has_child("padxr"))
+	{
+		const ryml::ConstNodeRef px = node["padxr"];
+		const std::string up = StringUtil::toUpper(serial);
+		if (!px.is_map())
+		{
+			advise(serial, "padxr",
+				fmt::format("(VR) ProfileDB: {} padxr: is not a map — IGNORED, so padMotion keeps its defaults.", up));
+		}
+		else
+		{
+			warnUnknownKeys(serial, px, "padxr", {"padMotion", "dpad", "rightStick", "snapTurn", "snapTurnWhen", "multitap", "seatPorts", "members", "notes"},
+				"padxr", true);
+			VR::ProfileDB::PadXRProfile b;
+			if (px.has_child("padMotion"))
+			{
+				const std::string_view v = nodeVal(px["padMotion"]);
+				if (v == "on" || v == "true")
+					b.pad_motion = true;
+				else if (v == "off" || v == "false")
+					b.pad_motion = false;
+				else
+					advise(serial, "padxr",
+						fmt::format("(VR) ProfileDB: {} padxr.padMotion: '{}' is not on | off — IGNORED.", up, v));
+			}
+			if (px.has_child("dpad"))
+			{
+				const std::string_view v = nodeVal(px["dpad"]);
+				if (v == "auto")
+					b.dpad = VR::ProfileDB::PadMotionDpad::Auto;
+				else if (v == "leftStick")
+					b.dpad = VR::ProfileDB::PadMotionDpad::LeftStick;
+				else if (v == "none")
+					b.dpad = VR::ProfileDB::PadMotionDpad::None;
+				else
+					advise(serial, "padxr",
+						fmt::format("(VR) ProfileDB: {} padxr.dpad: '{}' is not auto | leftStick | none — IGNORED.", up, v));
+			}
+			if (px.has_child("rightStick"))
+			{
+				const std::string_view v = nodeVal(px["rightStick"]);
+				if (v == "auto")
+					b.right_stick = VR::ProfileDB::PadMotionRightStick::Auto;
+				else if (v == "game")
+					b.right_stick = VR::ProfileDB::PadMotionRightStick::Game;
+				else if (v == "none")
+					b.right_stick = VR::ProfileDB::PadMotionRightStick::None;
+				else
+					advise(serial, "padxr",
+						fmt::format("(VR) ProfileDB: {} padxr.rightStick: '{}' is not auto | game | none — IGNORED.", up, v));
+			}
+			if (px.has_child("snapTurn"))
+			{
+				const std::string_view v = nodeVal(px["snapTurn"]);
+				if (v == "on" || v == "true")
+				{
+					const char* why = VR::PadXR::SnapTurn::Refusal(out.camera,
+						b.right_stick.value_or(VR::ProfileDB::PadMotionRightStick::Auto));
+					if (why)
+						advise(serial, "padxr", fmt::format("(VR) ProfileDB: {} padxr.snapTurn: REFUSED — {}.", up, why));
+					else
+						b.snap_turn = true;
+				}
+				else if (v != "off" && v != "false")
+					advise(serial, "padxr",
+						fmt::format("(VR) ProfileDB: {} padxr.snapTurn: '{}' is not on | off — IGNORED.", up, v));
+			}
+			if (px.has_child("snapTurnWhen"))
+			{
+				std::vector<VR::ProfileDB::CameraGuard> when;
+				std::string why;
+				const ryml::ConstNodeRef wn = px["snapTurnWhen"];
+				if (!b.snap_turn)
+					why = "snap turn is not on (`snapTurn: on`, not itself refused), so the gate would gate nothing";
+				else
+				if (wn.is_seq() && wn.num_children() == 0)
+					why = "the list is empty (a gate with no guard gates nothing)";
+				else
+					why = readGateList(serial, px, "snapTurnWhen", "padxr.snapTurnWhen guard", when);
+				if (!why.empty())
+				{
+					advise(serial, "padxr",
+						fmt::format("(VR) ProfileDB: {} padxr.snapTurnWhen: REFUSED — {}; snap turn reads off.", up, why));
+					b.snap_turn = false;
+				}
+				else
+					b.snap_turn_when = std::move(when);
+			}
+			if (px.has_child("multitap"))
+			{
+				const std::string_view v = nodeVal(px["multitap"]);
+				if (v == "port1")
+					b.multitap_port1 = true;
+				else if (v != "none")
+				{
+					Console.ErrorFmt("(VR) ProfileDB: Serial '{}' has padxr.multitap '{}' (not port1 | none); the profile is "
+									 "refused.", serial, v);
+					return false;
+				}
+			}
+			if (px.has_child("seatPorts"))
+			{
+				const ryml::ConstNodeRef sp = px["seatPorts"];
+				if (!sp.is_seq() || sp.num_children() < 1 || sp.num_children() > VR::PadXR::kSeatMapSeats)
+				{
+					Console.ErrorFmt("(VR) ProfileDB: Serial '{}' has padxr.seatPorts that is not a list of 1 to {} ports; "
+									 "the profile is refused.", serial, VR::PadXR::kSeatMapSeats);
+					return false;
+				}
+				b.has_seat_ports = true;
+				size_t i = 0;
+				for (const ryml::ConstNodeRef& e : sp.children())
+				{
+					s8 p = VR::PadXR::kNoPort, p2 = VR::PadXR::kNoPort;
+					if (!VR::PadXR::ParseSeatPortsEntry(nodeVal(e), &p, &p2))
+					{
+						Console.ErrorFmt("(VR) ProfileDB: Serial '{}' has padxr.seatPorts entry '{}' (not 1A-1D, 2A-2D or "
+										 "none); the profile is refused.", serial, nodeVal(e));
+						return false;
+					}
+					b.seat_ports2[i] = p2;
+					b.seat_ports[i++] = p;
+				}
+			}
+			parsePadxrMembers(serial, px, b.members);
+			out.padxr = b;
+		}
+	}
+	{
+		VR::PadXR::SeatPortConfig c;
+		if (out.padxr.has_value())
+		{
+			c.multitap_port1 = out.padxr->multitap_port1;
+			c.has_pinned = out.padxr->has_seat_ports;
+			c.pinned = out.padxr->seat_ports;
+			c.pinned2 = out.padxr->seat_ports2;
+		}
+		const std::string why = VR::PadXR::CheckSeatPorts(c, out.split.has_value(),
+			out.split.has_value() ? out.split->local_pad_port : 0);
+		if (!why.empty())
+		{
+			Console.ErrorFmt("(VR) ProfileDB: Serial '{}' padxr: {}; the profile is refused.", serial, why);
+			return false;
+		}
+		if (out.split.has_value())
+		{
+			std::string bad = VR::PadXR::CheckSplitLocalView(c, out.split->local_pad_port, out.split->local_view);
+			for (size_t r = 0; bad.empty() && r < out.split->layouts.size(); r++)
+				bad = VR::PadXR::CheckSplitLocalView(c, out.split->local_pad_port, out.split->layouts[r].local_view,
+					static_cast<int>(r));
+			if (!bad.empty())
+			{
+				advise(serial, "split",
+					fmt::format("(VR) ProfileDB: Serial '{}' split view check: {} — the whole split block is DROPPED; "
+								"the rest of the profile loads, and this game shows its whole frame while it splits "
+								"until the profile is fixed.",
+						serial, bad));
+				out.split.reset();
+			}
+		}
 	}
 
 	if (node.has_child("gameHands"))
@@ -4512,6 +5947,10 @@ static u32 loadProfileFile(const std::string& path, LoadTier tier,
 		{
 			profile.source_path = path;
 			profile.from_user_folder = (tier == LoadTier::User);
+			if (tier != LoadTier::User && profile.screen_shape == VR::ScreenCurve::Shape::Curved)
+				Console.WarningFmt("(VR) ProfileDB: {} is a shipped profile with a whole-game screen.shape: curved; shipped "
+								   "profiles are flat by design (curve one scene with screen.sceneShapes, or let head-look curve it).",
+					StringUtil::toUpper(serial));
 		}
 		if (tier == LoadTier::User)
 			user_serials.insert(serial);
@@ -4566,31 +6005,53 @@ static std::optional<std::string> findShippedProfileFile(const char* file_name)
 	return files.front().FileName;
 }
 
-static void ensureUserFolderSeed(const std::string& dir)
+namespace
 {
-	const std::optional<std::string> src_path = findShippedProfileFile(VRPROFILES_SEED_FILE_NAME);
-	if (!src_path.has_value())
-		return;
-
-	const std::optional<std::string> src_text = FileSystem::ReadFileToString(src_path->c_str());
-	if (!src_text.has_value())
-		return;
-
-	const u64 src_sig = fnv1aString(src_text.value());
-	const std::string dest(Path::Combine(dir, VRPROFILES_SEED_FILE_NAME));
-
-	if (FileSystem::FileExists(dest.c_str()))
+	struct MarkedCopy
 	{
-		const std::optional<std::string> have = FileSystem::ReadFileToString(dest.c_str());
-		if (!have.has_value())
-			return;
-		const size_t at = have->find(VRPROFILES_SEED_MARKER);
-		if (at == std::string::npos)
-			return;
-		const u64 was = StringUtil::FromChars<u64>(
-			std::string_view(*have).substr(at + (sizeof(VRPROFILES_SEED_MARKER) - 1), 16), 16)
-							.value_or(src_sig);
-		if (was != src_sig)
+		bool marked = false;
+		u64 sig = 0;
+		bool untouched = false;
+	};
+}
+
+static MarkedCopy readMarkedCopy(const std::string& text, std::string_view marker)
+{
+	MarkedCopy mc;
+	const size_t at = text.find(marker);
+	if (at == std::string::npos)
+		return mc;
+	mc.marked = true;
+	const std::optional<u64> sig =
+		StringUtil::FromChars<u64>(std::string_view(text).substr(at + marker.size(), 16), 16);
+	if (!sig.has_value())
+		return mc;
+	mc.sig = sig.value();
+	const size_t marker_end = text.find('\n', at);
+	if (marker_end == std::string::npos)
+		return mc;
+	const size_t rule_end = text.find('\n', marker_end + 1);
+	if (rule_end == std::string::npos)
+		return mc;
+	mc.untouched = (fnv1aString(std::string_view(text).substr(rule_end + 1)) == mc.sig);
+	return mc;
+}
+
+static void retireUntouchedSeed(const std::string& dir, const std::optional<std::string>& shipped_text)
+{
+	const std::string seed(Path::Combine(dir, VRPROFILES_SEED_FILE_NAME));
+	if (!FileSystem::FileExists(seed.c_str()))
+		return;
+	const std::optional<std::string> have = FileSystem::ReadFileToString(seed.c_str());
+	if (!have.has_value())
+		return;
+	const MarkedCopy mc = readMarkedCopy(have.value(), VRPROFILES_SEED_MARKER);
+	if (!mc.marked)
+		return;
+
+	if (!mc.untouched)
+	{
+		if (shipped_text.has_value() && mc.sig != fnv1aString(shipped_text.value()))
 		{
 			Console.WarningFmt(
 				"(VR) ProfileDB: '{}' in your profiles folder was seeded from an OLDER shipped "
@@ -4601,45 +6062,88 @@ static void ensureUserFolderSeed(const std::string& dir)
 		return;
 	}
 
-	const std::string header = fmt::format(
-		"# ─────────────────────────────────────────────────────────────────────\n"
-		"# A WORKING EXAMPLE, and it is LIVE — this file overrides the shipped\n"
-		"# profile for this game right now. It was copied here unchanged on first\n"
-		"# use so you have something real to edit.\n"
-		"#\n"
-		"# TRY IT: change `separation` below, save, boot the game. The emulog says\n"
-		"#   \"user profile overrides shipped '{}'\"\n"
-		"# on every launch while this file exists — that line is how you confirm\n"
-		"# your copy, not ours, is in effect.\n"
-		"#\n"
-		"# TO GO BACK: delete this file. Nothing else to undo.\n"
-		"#\n"
-		"# Because it overrides, it also FREEZES this game at the values below: a\n"
-		"# later update to the shipped profile will not reach you until you delete\n"
-		"# this file. You will be warned in the log if that happens.\n"
-		"{}{:016x}\n"
-		"# ─────────────────────────────────────────────────────────────────────\n",
-		StringUtil::toLower(std::string(Path::StripExtension(VRPROFILES_SEED_FILE_NAME))),
-		VRPROFILES_SEED_MARKER, src_sig);
-
-	if (FileSystem::WriteStringToFile(dest.c_str(), header + src_text.value()))
+	std::string target;
+	for (int i = 1; i <= 9 && target.empty(); i++)
 	{
-		Console.WriteLnFmt("(VR) ProfileDB: seeded the user profiles folder with a live copy of '{}' "
-						   "(edit it to customise; delete it to revert).",
-			VRPROFILES_SEED_FILE_NAME);
+		std::string candidate = seed + VRPROFILES_RETIRED_SEED_SUFFIX;
+		if (i > 1)
+			candidate += "-" + std::to_string(i);
+		if (!FileSystem::FileExists(candidate.c_str()))
+			target = std::move(candidate);
 	}
+	Error error;
+	if (target.empty() || !FileSystem::RenamePath(seed.c_str(), target.c_str(), &error))
+	{
+		Console.WarningFmt(
+			"(VR) ProfileDB: could not retire the unedited automatic copy '{}' in your profiles folder ({}); "
+			"it still overrides the shipped profile. Rename or delete it to take the shipped one.",
+			VRPROFILES_SEED_FILE_NAME, target.empty() ? std::string("every retired name is taken") : error.GetDescription());
+		return;
+	}
+	Console.WriteLnFmt(
+		"(VR) ProfileDB: retired the unedited automatic copy '{}' in your profiles folder "
+		"(renamed to '{}'); the shipped profile applies again.",
+		VRPROFILES_SEED_FILE_NAME, Path::GetFileName(target));
 }
 
-static void ensureUserFolderReadme(const std::string& dir)
+static void ensureUserFolderSeed(const std::string& dir, bool readme_written)
+{
+	const std::optional<std::string> src_path = findShippedProfileFile(VRPROFILES_SEED_FILE_NAME);
+	const std::optional<std::string> src_text =
+		src_path.has_value() ? FileSystem::ReadFileToString(src_path->c_str()) : std::nullopt;
+
+	retireUntouchedSeed(dir, src_text);
+
+	if (!src_text.has_value())
+		return;
+
+	const u64 src_sig = fnv1aString(src_text.value());
+	const std::string dest(Path::Combine(dir, VRPROFILES_EXAMPLE_FILE_NAME));
+	if (FileSystem::FileExists(dest.c_str()))
+	{
+		const std::optional<std::string> have = FileSystem::ReadFileToString(dest.c_str());
+		if (!have.has_value())
+			return;
+		const MarkedCopy mc = readMarkedCopy(have.value(), VRPROFILES_EXAMPLE_MARKER);
+		if (!mc.marked || !mc.untouched || mc.sig == src_sig)
+			return;
+	}
+	else if (!readme_written)
+	{
+		return;
+	}
+
+	const std::string serial = StringUtil::toLower(std::string(Path::StripExtension(VRPROFILES_SEED_FILE_NAME)));
+	const std::string header = fmt::format(
+		"# ─────────────────────────────────────────────────────────────────────\n"
+		"# AN EXAMPLE, NOT LOADED. The emulator reads only files that end in\n"
+		"# .yaml, so this file changes nothing. It is an unmodified copy of the\n"
+		"# shipped profile for this game, so you can see a real one.\n"
+		"#\n"
+		"# TO CUSTOMISE THIS GAME: copy this file to {} in this folder and\n"
+		"# edit the copy. While your copy exists the emulog says\n"
+		"#   \"user profile overrides shipped '{}'\"\n"
+		"# and updates to the shipped profile do not reach you. Delete your copy\n"
+		"# to go back.\n"
+		"#\n"
+		"# This example is kept up to date while you leave it unedited. Delete it\n"
+		"# if you do not want it.\n"
+		"{}{:016x}\n"
+		"# ─────────────────────────────────────────────────────────────────────\n",
+		VRPROFILES_SEED_FILE_NAME, serial, VRPROFILES_EXAMPLE_MARKER, src_sig);
+	FileSystem::WriteStringToFile(dest.c_str(), header + src_text.value());
+}
+
+static bool ensureUserFolderReadme(const std::string& dir)
 {
 	const std::string readme(Path::Combine(dir, "README.txt"));
 	if (FileSystem::FileExists(readme.c_str()))
 	{
 		const std::optional<std::string> have = FileSystem::ReadFileToString(readme.c_str());
 		if (!have.has_value() || have->rfind("VR profiles", 0) != 0 ||
-			have->find(VRPROFILES_SEED_FILE_NAME) != std::string::npos)
+			have->find(VRPROFILES_EXAMPLE_FILE_NAME) != std::string::npos)
 		{
-			return;
+			return false;
 		}
 	}
 	const std::string text = fmt::format(
@@ -4651,15 +6155,24 @@ static void ensureUserFolderReadme(const std::string& dir)
 		"and edit the copy. Every file is checked at launch; invalid files\n"
 		"are reported in a dialog naming the file and the reason.\n"
 		"\n"
-		"{} was placed here for you on first use: a live, unmodified copy\n"
-		"of the shipped profile, so you have a real working example to edit.\n"
-		"It is ACTIVE - it overrides the shipped one for that game. Edit a\n"
-		"value, boot the game, and the emulog line\n"
+		"While your copy of a game's profile is here, updates to that game's\n"
+		"shipped profile do not reach you. Delete your copy to go back.\n"
+		"\n"
+		"{} is an example: an unmodified copy of one\n"
+		"shipped profile. Only files that end in .yaml are loaded, so it\n"
+		"changes nothing. To use it, copy it to {} and edit that.\n"
+		"The emulog line\n"
 		"  \"user profile overrides shipped '{}'\"\n"
-		"confirms your copy is the one in effect. Delete the file to revert.\n",
-		VRPROFILES_SEED_FILE_NAME,
-		StringUtil::toLower(std::string(Path::StripExtension(VRPROFILES_SEED_FILE_NAME))));
-	FileSystem::WriteStringToFile(readme.c_str(), text);
+		"confirms your copy is the one in effect.\n"
+		"\n"
+		"Older versions put a live copy, {}, here for you. If you\n"
+		"never edited it, it has been renamed to {}{}\n"
+		"so the shipped profile applies again. If you edited it, it is yours\n"
+		"and stays in effect.\n",
+		VRPROFILES_EXAMPLE_FILE_NAME, VRPROFILES_SEED_FILE_NAME,
+		StringUtil::toLower(std::string(Path::StripExtension(VRPROFILES_SEED_FILE_NAME))),
+		VRPROFILES_SEED_FILE_NAME, VRPROFILES_SEED_FILE_NAME, VRPROFILES_RETIRED_SEED_SUFFIX);
+	return FileSystem::WriteStringToFile(readme.c_str(), text);
 }
 
 namespace
@@ -4693,8 +6206,8 @@ static ScanResult scanProfiles()
 
 	if (!EmuFolders::VRProfiles.empty() && FileSystem::DirectoryExists(EmuFolders::VRProfiles.c_str()))
 	{
-		ensureUserFolderReadme(EmuFolders::VRProfiles);
-		ensureUserFolderSeed(EmuFolders::VRProfiles);
+		const bool readme_written = ensureUserFolderReadme(EmuFolders::VRProfiles);
+		ensureUserFolderSeed(EmuFolders::VRProfiles, readme_written);
 		if (FileSystem::FindFiles(EmuFolders::VRProfiles.c_str(), "*.yaml",
 				FILESYSTEM_FIND_FILES | FILESYSTEM_FIND_RECURSIVE | FILESYSTEM_FIND_SORT_BY_NAME, &files))
 		{
@@ -4803,14 +6316,41 @@ static u32 loadConversions(const std::vector<VR::ModFiles::File>& files)
 		profile.from_user_folder = f.user;
 
 		std::vector<VR::ProfileDB::Profile>& variants = s_profiles[serial];
+		const auto replaceable = [&f](const VR::ProfileDB::Profile& v) { return v.mod.has_value() && v.from_user_folder != f.user; };
 		std::optional<u32> clash;
-		for (const VR::ProfileDB::Profile& v : variants)
+		std::vector<std::pair<u32, size_t>> shared;
+		for (size_t i = 0; i < variants.size(); i++)
 		{
+			const VR::ProfileDB::Profile& v = variants[i];
 			for (const u32 crc : profile.crcs)
 			{
-				if (std::find(v.crcs.begin(), v.crcs.end(), crc) != v.crcs.end())
+				if (std::find(v.crcs.begin(), v.crcs.end(), crc) == v.crcs.end())
+					continue;
+				if (replaceable(v))
+					shared.emplace_back(crc, i);
+				else
 					clash = crc;
 			}
+		}
+		if (!clash.has_value() && !shared.empty())
+		{
+			for (const auto& [crc, i] : shared)
+			{
+				VR::ProfileDB::Profile& other = variants[i];
+				const VR::ProfileDB::Profile& mine = f.user ? profile : other;
+				const VR::ProfileDB::Profile& builtin = f.user ? other : profile;
+				Console.WriteLnFmt("(VR) ProfileDB: {} (v{}) replaces the built-in {} (v{}) for CRC {:08X}.",
+					mine.source_path, mine.mod->version, builtin.source_path, builtin.mod->version, crc);
+				VR::ProfileDB::Profile& loser = f.user ? other : profile;
+				loser.crcs.erase(std::remove(loser.crcs.begin(), loser.crcs.end(), crc), loser.crcs.end());
+			}
+			const size_t before = variants.size();
+			variants.erase(std::remove_if(variants.begin(), variants.end(),
+							   [](const VR::ProfileDB::Profile& v) { return v.mod.has_value() && v.crcs.empty(); }),
+				variants.end());
+			added -= static_cast<u32>(before - variants.size());
+			if (profile.crcs.empty())
+				continue;
 		}
 		if (clash.has_value())
 		{
@@ -4913,10 +6453,37 @@ const std::vector<VR::ProfileDB::LoadIssue>& VR::ProfileDB::ValidateAtLaunch()
 	return s_load_issues;
 }
 
+const std::vector<std::string_view>& VR::ProfileDB::ProjectionLeverOwed()
+{
+	static const std::vector<std::string_view> owed = {};
+	return owed;
+}
+
+bool VR::ProfileDB::IsProjectionLeverOwed(std::string_view serial)
+{
+	for (const std::string_view owed : ProjectionLeverOwed())
+	{
+		if (StringUtil::compareNoCase(owed, serial))
+			return true;
+	}
+	return false;
+}
+
 const std::vector<VR::ProfileDB::StereoRailFinding>& VR::ProfileDB::StereoRailFindings()
 {
 	EnsureLoaded();
 	return s_rail_findings;
+}
+
+const char* VR::ProfileDB::CameraLevelRefusal(const CameraWriteOp& op, float level)
+{
+	if (!std::isfinite(level))
+		return "the value is not a number";
+	if (op.source != CameraSource::HeadPitch || op.compose != CameraCompose::Delta)
+		return "only a compose: delta head_pitch write may declare the level value";
+	if (level < op.clamp_min || level > op.clamp_max)
+		return "the level value is outside the op's clampMin..clampMax";
+	return nullptr;
 }
 
 const std::vector<VR::ProfileDB::ProfileAdvisory>& VR::ProfileDB::ProfileAdvisories()
@@ -4988,6 +6555,20 @@ std::string VR::ProfileDB::DescribeBinding(std::string_view serial, u32 crc, con
 	return {};
 }
 
+std::optional<VR::ScreenCurve::Shape> VR::ProfileDB::ScreenShapeForScene(const Profile& p, int scene_rule)
+{
+	if (scene_rule >= 0 && p.stereo.has_value() && static_cast<size_t>(scene_rule) < p.stereo->scenes.size())
+	{
+		const std::string& label = p.stereo->scenes[static_cast<size_t>(scene_rule)].label;
+		for (const auto& [l, shape] : p.screen_scene_shapes)
+		{
+			if (l == label)
+				return shape;
+		}
+	}
+	return p.screen_shape;
+}
+
 const VR::ProfileDB::Profile* VR::ProfileDB::Lookup(const std::string_view serial, u32 crc)
 {
 	EnsureLoaded();
@@ -5024,28 +6605,12 @@ std::optional<size_t> VR::ProfileDB::BoundSummaryRow(const std::vector<Summary>&
 		if (StringUtil::compareNoCase(rows[i].serial, serial))
 			mine.push_back(i);
 	}
-#ifdef VR_PROFILEDB_PLANTED_SERIAL_RANK
-	int best_rank = 0;
-	std::optional<size_t> best;
-	for (const size_t i : mine)
-	{
-		const std::vector<u32>& c = rows[i].crcs;
-		const int rank = (crc != 0 && std::find(c.begin(), c.end(), crc) != c.end()) ? 3 : c.empty() ? 2 : 1;
-		if (rank > best_rank)
-		{
-			best_rank = rank;
-			best = i;
-		}
-	}
-	return best;
-#else
 	const BindDecision d = DecideBinding(mine.size(), crc, [&rows, &mine](size_t i) {
 		return std::pair<const std::vector<u32>&, bool>(rows[mine[i]].crcs, rows[mine[i]].conversion);
 	});
 	if (!d.Bound())
 		return std::nullopt;
 	return mine[d.variant];
-#endif
 }
 
 std::vector<VR::ProfileDB::RequirementGap> VR::ProfileDB::FindRequirementGaps(const ProfileRequirements& req, bool extra_memory_on)
@@ -5156,6 +6721,31 @@ std::optional<std::string> VR::ProfileDB::ConversionTitle(const std::string_view
 	return std::nullopt;
 }
 
+bool VR::ProfileDB::HasConversion(const std::string_view serial)
+{
+	if (serial.empty())
+		return false;
+	EnsureLoaded();
+	std::lock_guard lock(s_load_mutex);
+	const auto it = s_profiles.find(StringUtil::toLower(serial));
+	if (it == s_profiles.end())
+		return false;
+	return std::any_of(it->second.begin(), it->second.end(), [](const Profile& v) { return v.mod.has_value(); });
+}
+
+VR::ProfileDB::NamedPack VR::ProfileDB::TexturePackFor(const std::string_view serial, u32 crc)
+{
+	NamedPack out;
+	if (serial.empty())
+		return out;
+	const Profile* p = Lookup(serial, crc);
+	if (!p || p->textures.pack.empty())
+		return out;
+	out.pack = p->textures.pack;
+	out.source = p->mod.has_value() ? fmt::format("the conversion '{}' v{}", p->mod->name, p->mod->version) : std::string("the profile");
+	return out;
+}
+
 std::vector<VR::ProfileDB::Summary> VR::ProfileDB::ListProfiles()
 {
 	EnsureLoaded();
@@ -5179,6 +6769,7 @@ std::vector<VR::ProfileDB::Summary> VR::ProfileDB::ListProfiles()
 			s.from_user_folder = profile.from_user_folder;
 			s.has_stereo = profile.stereo.has_value();
 			s.has_camera = profile.camera.has_value();
+			s.screen_shape = profile.screen_shape;
 			if (profile.stereo.has_value())
 			{
 				s.separation = profile.stereo->separation;
@@ -5194,15 +6785,12 @@ std::vector<VR::ProfileDB::Summary> VR::ProfileDB::ListProfiles()
 
 std::optional<u32> VR::ProfileDB::ResolveIndexedBase(const CameraBase& spec, u32 index, IndexedRead32 read32)
 {
-#ifndef VR_FORKBUGS_PLANTED_INDEXED
 	if (index >= spec.count)
 		return std::nullopt;
-#endif
 	const s64 element = static_cast<s64>(spec.indexed_base) + spec.array_offset +
 						static_cast<s64>(index) * static_cast<s64>(spec.stride);
 	if (element < 0 || element >= static_cast<s64>(EE_MAIN_RAM_BYTES))
 		return std::nullopt;
-#ifndef VR_FORKBUGS_PLANTED_INDEXED
 	if (spec.has_validate)
 	{
 		const s64 vaddr = element + spec.validate_offset;
@@ -5211,6 +6799,37 @@ std::optional<u32> VR::ProfileDB::ResolveIndexedBase(const CameraBase& spec, u32
 			!read32(static_cast<u32>(vaddr), &v) || v != spec.validate_equals)
 			return std::nullopt;
 	}
-#endif
 	return static_cast<u32>(element);
+}
+
+std::vector<VR::ProfileDB::CameraOpStep> VR::ProfileDB::CameraScenePlan(const CameraProfile& cam, u32 scene)
+{
+	std::vector<CameraOpStep> plan;
+	plan.reserve(cam.writes.size());
+	for (size_t i = 0; i < cam.writes.size(); i++)
+	{
+		if (cam.writes[i].scene != scene)
+			plan.push_back({i, false});
+	}
+	for (size_t i = 0; i < cam.writes.size(); i++)
+	{
+		if (cam.writes[i].scene == scene)
+			plan.push_back({i, true});
+	}
+	return plan;
+}
+
+u32 VR::ProfileDB::ActiveCameraScene(const CameraProfile& cam, GuardListPredicate pass, void* ctx)
+{
+	if (!pass)
+		return 0;
+	u32 active = 0;
+	for (size_t k = 0; k < cam.scenes.size(); k++)
+	{
+		if (cam.scenes[k].when.empty() || !pass(cam.scenes[k].when, ctx))
+			continue;
+		active = static_cast<u32>(k + 1);
+		break;
+	}
+	return active;
 }

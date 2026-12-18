@@ -1,0 +1,251 @@
+# SPDX-FileCopyrightText: 2026 Patrick Carey <patrickfcarey@gmail.com>
+# SPDX-License-Identifier: CC-BY-NC-4.0
+# Original vr-mods DATA (not GPL program code; not derived from PCSX2 or any game). Non-commercial
+# use/share/adapt with attribution; COMMERCIAL RIGHTS RESERVED. See vr-mods/LICENSE.md.
+SLUS-20824:
+  - name: "Even race ticks"
+    description: "Moves the race one step per frame, so motion is smooth; offline and LAN (not on a joiner)."
+    origin: PenguinVR
+    kind: fix
+    version: "3"
+    crcs: [0x612542D0]
+    enabled: false
+    netplay:
+      effect: respecting
+      runs_in: [offline, lan]
+      roles: [host]
+      gate:
+        address: 0x0038333C
+        lan: 0x4BA
+        online: 0x4B1
+        role: { pointer: 0x00427AFC, offset: 0x4, host: 0x95, joiner: 0x96 }
+    guards:
+      - { address: 0x000F1600, equals: 0x00000000, width: 4 }
+      - { address: 0x00116A1C, equals: 0x10A00006, width: 4 }
+      - { address: 0x001169C0, equals: 0x27BDFFC0, width: 4 }
+      - { address: 0x001169D0, equals: 0xFFBF0000, width: 4 }
+      - { address: 0x001169D8, equals: 0x00000000, width: 4 }
+      - { address: 0x001169E0, equals: 0x0040882D, width: 4 }
+      - { address: 0x001169EC, equals: 0x8C653BF8, width: 4 }
+      - { address: 0x00116A00, equals: 0x02258023, width: 4 }
+      - { address: 0x00116A4C, equals: 0xAE513BF8, width: 4 }
+      - { address: 0x001169E4, equals: 0x90C25AE8, width: 4 }
+      - { address: 0x001169F4, equals: 0x24420003, width: 4 }
+      - { address: 0x001169F8, equals: 0x2404000A, width: 4 }
+      - { address: 0x00116A38, equals: 0xA0C05AE8, width: 4 }
+      - { address: 0x00116840, equals: 0x27BDFFF0, width: 4 }
+      - { address: 0x00116848, equals: 0x0C045C32, width: 4 }
+      - { address: 0x00116F88, equals: 0x8CC25AF4, width: 4 }
+      - { address: 0x00116AB4, equals: 0xC44C5ADC, width: 4 }
+      - { address: 0x00375ADC, equals: 0x3F800000, width: 4 }
+      - { address: 0x00116AD0, equals: 0x8D285AE0, width: 4 }
+      - { address: 0x00116AD4, equals: 0x2402000B, width: 4 }
+      - { address: 0x00116ADC, equals: 0x2405000C, width: 4 }
+      - { address: 0x00116AE4, equals: 0x90643BFC, width: 4 }
+      - { address: 0x00116AE8, equals: 0x0046102B, width: 4 }
+      - { address: 0x00116AF0, equals: 0x00A2300A, width: 4 }
+      - { address: 0x002E0930, equals: 0x27BDFFF0, width: 4 }
+      - { address: 0x002E0940, equals: 0x0C0B8418, width: 4 }
+      - { address: 0x002E0944, equals: 0x8C840010, width: 4 }
+      - { address: 0x002E1060, equals: 0x9082001C, width: 4 }
+      - { address: 0x002E1070, equals: 0x8C820004, width: 4 }
+      - { address: 0x002E1078, equals: 0x8C820018, width: 4 }
+      - { address: 0x001B0A64, equals: 0x2405000B, width: 4 }
+      - { address: 0x001B0A68, equals: 0x2403008E, width: 4 }
+      - { address: 0x0029AD90, equals: 0x0C045A70, width: 4 }
+      - { address: 0x00206400, equals: 0x3C020038, width: 4 }
+      - { address: 0x00206404, equals: 0x240304B1, width: 4 }
+      - { address: 0x00206408, equals: 0x8C44333C, width: 4 }
+      - { address: 0x00206414, equals: 0x240204BA, width: 4 }
+      - { address: 0x00206424, equals: 0x8CA2333C, width: 4 }
+      - { address: 0x00206438, equals: 0xAC44333C, width: 4 }
+      - { address: 0x00206DEC, equals: 0x0C08190C, width: 4 }
+      - { address: 0x00206DF0, equals: 0x240404BA, width: 4 }
+      - { address: 0x001E8D0C, equals: 0x0C08190C, width: 4 }
+      - { address: 0x001E8D10, equals: 0x240404B1, width: 4 }
+      - { address: 0x002068B0, equals: 0x0C08190C, width: 4 }
+      - { address: 0x002068B4, equals: 0x240404B1, width: 4 }
+      - { address: 0x0028F410, equals: 0x0C081900, width: 4 }
+      - { address: 0x0028F418, equals: 0x240304BA, width: 4 }
+      - { address: 0x0016D040, equals: 0x46800020, width: 4 }
+      - { address: 0x0016D064, equals: 0x3C013D75, width: 4 }
+      - { address: 0x0016D068, equals: 0x3421C290, width: 4 }
+      - { address: 0x0016D074, equals: 0x460C0302, width: 4 }
+      - { address: 0x002E39CC, equals: 0x8F828384, width: 4 }
+      - { address: 0x002E39D8, equals: 0xAF828384, width: 4 }
+      - { address: 0x002E3B60, equals: 0x8F828384, width: 4 }
+      - { address: 0x002E3B6C, equals: 0xAF828384, width: 4 }
+    ee:
+      - { address: 0x000F1700, value: 0x27BDFFD0 }
+      - { address: 0x000F1704, value: 0xFFBF0000 }
+      - { address: 0x000F1708, value: 0xFFB00008 }
+      - { address: 0x000F170C, value: 0xFFB10010 }
+      - { address: 0x000F1710, value: 0x0C045A10 }
+      - { address: 0x000F1714, value: 0xFFB20018 }
+      - { address: 0x000F1718, value: 0x0040802D }
+      - { address: 0x000F171C, value: 0x3C11000F }
+      - { address: 0x000F1720, value: 0x36311980 }
+      - { address: 0x000F1724, value: 0x8E280000 }
+      - { address: 0x000F1728, value: 0x31080002 }
+      - { address: 0x000F172C, value: 0x1500000B }
+      - { address: 0x000F1730, value: 0x8FA80030 }
+      - { address: 0x000F1734, value: 0x3C090029 }
+      - { address: 0x000F1738, value: 0x3529AD98 }
+      - { address: 0x000F173C, value: 0x11090085 }
+      - { address: 0x000F1740, value: 0x3C040042 }
+      - { address: 0x000F1744, value: 0x24847AC0 }
+      - { address: 0x000F1748, value: 0x0C0B824C }
+      - { address: 0x000F174C, value: 0x2405000B }
+      - { address: 0x000F1750, value: 0x2442FF72 }
+      - { address: 0x000F1754, value: 0x1440009A }
+      - { address: 0x000F1758, value: 0x2448FFFF }
+      - { address: 0x000F175C, value: 0xAE200024 }
+      - { address: 0x000F1760, value: 0x3C19003E }
+      - { address: 0x000F1764, value: 0x8F253BF4 }
+      - { address: 0x000F1768, value: 0x00054342 }
+      - { address: 0x000F176C, value: 0x2D087FFF }
+      - { address: 0x000F1770, value: 0x11000079 }
+      - { address: 0x000F1774, value: 0x8F292AF4 }
+      - { address: 0x000F1778, value: 0x8E2A0008 }
+      - { address: 0x000F177C, value: 0xAE290008 }
+      - { address: 0x000F1780, value: 0x012A9023 }
+      - { address: 0x000F1784, value: 0x8F243BF8 }
+      - { address: 0x000F1788, value: 0x02045823 }
+      - { address: 0x000F178C, value: 0x3C0C4E54 }
+      - { address: 0x000F1790, value: 0x358C3231 }
+      - { address: 0x000F1794, value: 0x8E2D0004 }
+      - { address: 0x000F1798, value: 0x15AC0007 }
+      - { address: 0x000F179C, value: 0x8E2D000C }
+      - { address: 0x000F17A0, value: 0x148D0005 }
+      - { address: 0x000F17A4, value: 0x00000000 }
+      - { address: 0x000F17A8, value: 0x1A40000B }
+      - { address: 0x000F17AC, value: 0x2E4E003D }
+      - { address: 0x000F17B0, value: 0x15C0000A }
+      - { address: 0x000F17B4, value: 0x00000000 }
+      - { address: 0x000F17B8, value: 0xAE2C0004 }
+      - { address: 0x000F17BC, value: 0x8E2E0014 }
+      - { address: 0x000F17C0, value: 0x25CE0001 }
+      - { address: 0x000F17C4, value: 0xAE2E0014 }
+      - { address: 0x000F17C8, value: 0xAE200010 }
+      - { address: 0x000F17CC, value: 0x240B0011 }
+      - { address: 0x000F17D0, value: 0x10000002 }
+      - { address: 0x000F17D4, value: 0x24120001 }
+      - { address: 0x000F17D8, value: 0x0000902D }
+      - { address: 0x000F17DC, value: 0x3C0F0037 }
+      - { address: 0x000F17E0, value: 0x240E0007 }
+      - { address: 0x000F17E4, value: 0xA1EE5AE8 }
+      - { address: 0x000F17E8, value: 0x932E3BFC }
+      - { address: 0x000F17EC, value: 0x15C0004F }
+      - { address: 0x000F17F0, value: 0x8DE65AE0 }
+      - { address: 0x000F17F4, value: 0x3C183D75 }
+      - { address: 0x000F17F8, value: 0x3718C290 }
+      - { address: 0x000F17FC, value: 0x44986000 }
+      - { address: 0x000F1800, value: 0x44850000 }
+      - { address: 0x000F1804, value: 0x46800020 }
+      - { address: 0x000F1808, value: 0x460C0002 }
+      - { address: 0x000F180C, value: 0x46000024 }
+      - { address: 0x000F1810, value: 0x44030000 }
+      - { address: 0x000F1814, value: 0x00724021 }
+      - { address: 0x000F1818, value: 0x8E290000 }
+      - { address: 0x000F181C, value: 0x31290001 }
+      - { address: 0x000F1820, value: 0x1120001A }
+      - { address: 0x000F1824, value: 0x3C090800 }
+      - { address: 0x000F1828, value: 0x00A9482B }
+      - { address: 0x000F182C, value: 0x11200017 }
+      - { address: 0x000F1830, value: 0x8E2A0010 }
+      - { address: 0x000F1834, value: 0x1A400015 }
+      - { address: 0x000F1838, value: 0x00A66821 }
+      - { address: 0x000F183C, value: 0x01AA6821 }
+      - { address: 0x000F1840, value: 0x01AB6821 }
+      - { address: 0x000F1844, value: 0x448D0000 }
+      - { address: 0x000F1848, value: 0x46800020 }
+      - { address: 0x000F184C, value: 0x460C0002 }
+      - { address: 0x000F1850, value: 0x46000024 }
+      - { address: 0x000F1854, value: 0x440E0000 }
+      - { address: 0x000F1858, value: 0x01C87023 }
+      - { address: 0x000F185C, value: 0x19C00005 }
+      - { address: 0x000F1860, value: 0x8E2A001C }
+      - { address: 0x000F1864, value: 0x254A0001 }
+      - { address: 0x000F1868, value: 0xAE2A001C }
+      - { address: 0x000F186C, value: 0x10000007 }
+      - { address: 0x000F1870, value: 0x25080001 }
+      - { address: 0x000F1874, value: 0x25CE0002 }
+      - { address: 0x000F1878, value: 0x1DC00004 }
+      - { address: 0x000F187C, value: 0x3C0E0001 }
+      - { address: 0x000F1880, value: 0x014E5021 }
+      - { address: 0x000F1884, value: 0xAE2A001C }
+      - { address: 0x000F1888, value: 0x2508FFFF }
+      - { address: 0x000F188C, value: 0x24CE000C }
+      - { address: 0x000F1890, value: 0x2DCE000D }
+      - { address: 0x000F1894, value: 0x15C00003 }
+      - { address: 0x000F1898, value: 0x00C0682D }
+      - { address: 0x000F189C, value: 0xADE05AE0 }
+      - { address: 0x000F18A0, value: 0x0000682D }
+      - { address: 0x000F18A4, value: 0x24A7FFE0 }
+      - { address: 0x000F18A8, value: 0x04E20001 }
+      - { address: 0x000F18AC, value: 0x0000382D }
+      - { address: 0x000F18B0, value: 0x44870000 }
+      - { address: 0x000F18B4, value: 0x46800020 }
+      - { address: 0x000F18B8, value: 0x460C0002 }
+      - { address: 0x000F18BC, value: 0x46000024 }
+      - { address: 0x000F18C0, value: 0x440E0000 }
+      - { address: 0x000F18C4, value: 0x01C8702A }
+      - { address: 0x000F18C8, value: 0x55C0FFF9 }
+      - { address: 0x000F18CC, value: 0x24E70001 }
+      - { address: 0x000F18D0, value: 0x00E54823 }
+      - { address: 0x000F18D4, value: 0x012D4823 }
+      - { address: 0x000F18D8, value: 0x05210004 }
+      - { address: 0x000F18DC, value: 0x00000000 }
+      - { address: 0x000F18E0, value: 0x01A96821 }
+      - { address: 0x000F18E4, value: 0xADED5AE0 }
+      - { address: 0x000F18E8, value: 0x0000482D }
+      - { address: 0x000F18EC, value: 0x02097023 }
+      - { address: 0x000F18F0, value: 0xAF2E3BF8 }
+      - { address: 0x000F18F4, value: 0x8E2A0000 }
+      - { address: 0x000F18F8, value: 0x314A0001 }
+      - { address: 0x000F18FC, value: 0x1140000A }
+      - { address: 0x000F1900, value: 0x0000702D }
+      - { address: 0x000F1904, value: 0x8E2E0010 }
+      - { address: 0x000F1908, value: 0x01CB7021 }
+      - { address: 0x000F190C, value: 0x01C67021 }
+      - { address: 0x000F1910, value: 0x01CD7023 }
+      - { address: 0x000F1914, value: 0x01C97023 }
+      - { address: 0x000F1918, value: 0x25CA03E8 }
+      - { address: 0x000F191C, value: 0x2D4A07D1 }
+      - { address: 0x000F1920, value: 0x51400001 }
+      - { address: 0x000F1924, value: 0x0000702D }
+      - { address: 0x000F1928, value: 0xAE2E0010 }
+      - { address: 0x000F192C, value: 0xAE30000C }
+      - { address: 0x000F1930, value: 0x0200102D }
+      - { address: 0x000F1934, value: 0xDFBF0000 }
+      - { address: 0x000F1938, value: 0xDFB00008 }
+      - { address: 0x000F193C, value: 0xDFB10010 }
+      - { address: 0x000F1940, value: 0xDFB20018 }
+      - { address: 0x000F1944, value: 0x03E00008 }
+      - { address: 0x000F1948, value: 0x27BD0030 }
+      - { address: 0x000F194C, value: 0x2D080006 }
+      - { address: 0x000F1950, value: 0xAE280024 }
+      - { address: 0x000F1954, value: 0x3C19003E }
+      - { address: 0x000F1958, value: 0x8F292AF4 }
+      - { address: 0x000F195C, value: 0xAE290008 }
+      - { address: 0x000F1960, value: 0x3C0C4E54 }
+      - { address: 0x000F1964, value: 0x358C3231 }
+      - { address: 0x000F1968, value: 0xAE2C0004 }
+      - { address: 0x000F196C, value: 0xAE200010 }
+      - { address: 0x000F1970, value: 0x8E2E0018 }
+      - { address: 0x000F1974, value: 0x25CE0001 }
+      - { address: 0x000F1978, value: 0x1000FFEC }
+      - { address: 0x000F197C, value: 0xAE2E0018 }
+      - { address: 0x000F19C0, value: 0x3C090038 }
+      - { address: 0x000F19C4, value: 0x8D29333C }
+      - { address: 0x000F19C8, value: 0x2529FB46 }
+      - { address: 0x000F19CC, value: 0x1520FFDF }
+      - { address: 0x000F19D0, value: 0x250A0090 }
+      - { address: 0x000F19D4, value: 0x1140FFDD }
+      - { address: 0x000F19D8, value: 0x250AFFF9 }
+      - { address: 0x000F19DC, value: 0x1540FF5F }
+      - { address: 0x000F19E0, value: 0x00000000 }
+      - { address: 0x000F19E4, value: 0x1000FFD9 }
+      - { address: 0x000F19E8, value: 0x00000000 }
+      - { address: 0x000F1980, value: 0x00000000 }
+      - { address: 0x001169D4, value: 0x0C03C5C0, original: 0x0C045A10 }

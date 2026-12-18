@@ -10,6 +10,7 @@
 #include "Host.h"
 #include "Config.h"
 #include "Memory.h"
+#include "Patch.h"
 #include "MTVU.h"
 #include "VMManager.h"
 #include "VU.h"
@@ -25,7 +26,9 @@
 #include "fmt/format.h"
 
 #include <algorithm>
+#include <atomic>
 #include <initializer_list>
+#include <mutex>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
@@ -252,6 +255,49 @@ namespace
 			}
 			out.restart_required = (v == "true");
 		}
+		if (m.has_child("settings"))
+		{
+			const ryml::ConstNodeRef st = m["settings"];
+			if (!st.is_map())
+			{
+				why = "settings: is not a map";
+				return false;
+			}
+			for (const ryml::ConstNodeRef& c : st.children())
+			{
+				const std::string_view k = nodeKey(c);
+				if (k != "eeCycleRate")
+				{
+					why = fmt::format("settings: unknown key '{}' (known: eeCycleRate)", k);
+					return false;
+				}
+				const std::optional<int> r = StringUtil::FromChars<int>(nodeVal(c));
+				if (!r.has_value() || r.value() < -3 || r.value() > 3)
+				{
+					why = fmt::format("settings.eeCycleRate: '{}' is not a whole number from -3 to 3", nodeVal(c));
+					return false;
+				}
+				out.ee_cycle_rate = r.value();
+			}
+		}
+		if (m.has_child("patches"))
+		{
+			const ryml::ConstNodeRef ps = m["patches"];
+			if (!ps.is_seq() || ps.num_children() == 0)
+			{
+				why = "patches: is not a list of pnach section names";
+				return false;
+			}
+			for (const ryml::ConstNodeRef& c : ps.children())
+			{
+				if (!c.has_val() || c.is_container() || nodeVal(c).empty())
+				{
+					why = "patches: every item is a pnach section name (text, not empty)";
+					return false;
+				}
+				out.patch_sections.emplace_back(nodeVal(c));
+			}
+		}
 
 		if (m.has_child("crcs"))
 		{
@@ -419,6 +465,31 @@ namespace
 	std::vector<std::string> s_issues;
 	std::vector<std::string> s_notes;
 
+	std::mutex s_games_mutex;
+	bool s_games_read = false;
+	std::vector<VR::ModFiles::GameFile> s_games;
+	std::vector<std::string> s_games_issues;
+	std::vector<VR::ModFiles::GameFile> gamesOnce(std::vector<std::string>* issues)
+	{
+		std::lock_guard<std::mutex> lock(s_games_mutex);
+		if (!s_games_read)
+		{
+			s_games_issues.clear();
+			s_games = VR::ModFiles::ScanGames(&s_games_issues);
+			s_games_read = true;
+		}
+		if (issues)
+			issues->insert(issues->end(), s_games_issues.begin(), s_games_issues.end());
+		return s_games;
+	}
+	void forgetGames()
+	{
+		std::lock_guard<std::mutex> lock(s_games_mutex);
+		s_games_read = false;
+		s_games.clear();
+		s_games_issues.clear();
+	}
+
 	struct Item
 	{
 		std::string serial;
@@ -447,6 +518,7 @@ namespace
 	u32 s_bound_crc = 0;
 	bool s_bound = false;
 	std::vector<const VR::Mods::Mod*> s_active;
+	std::vector<std::pair<const VR::Mods::Mod*, std::string>> s_section_held;
 	std::vector<bool> s_armed;
 	std::vector<bool> s_gate_said;
 	std::vector<bool> s_role_said;
@@ -472,7 +544,11 @@ namespace
 		VR::Netplay::SetLocalSettings(VR::Netplay::SettingsLines(rate, skip, speed, limiter, gamedb));
 	}
 	bool s_bound_eth = false;
+	bool s_bound_no_network = false;
+	std::vector<std::string> s_bound_patches;
+	std::atomic<bool> s_patch_lists_changed{false};
 	std::string s_notice_key;
+	VR::Mods::NoticeOnce s_held_once;
 	std::string s_overlap_key;
 	struct FindState
 	{
@@ -538,6 +614,7 @@ namespace
 	void unbind()
 	{
 		s_active.clear();
+		s_section_held.clear();
 		s_armed.clear();
 		s_find.clear();
 		s_tracker.SetPatches({});
@@ -549,12 +626,21 @@ namespace
 	void bind(const std::string& serial, u32 crc)
 	{
 		const bool eth_changed = s_bound_serial == serial && s_bound_crc == crc && s_bound_eth != EmuConfig.DEV9.EthEnable;
+		const bool same_game = s_bound && s_bound_serial == serial && s_bound_crc == crc;
+		std::vector<const VR::Mods::Mod*> was_armed;
+		for (size_t i = 0; same_game && i < s_active.size() && i < s_armed.size(); i++)
+			if (s_armed[i])
+				was_armed.push_back(s_active[i]);
 		unbind();
 		s_bound_serial = serial;
 		s_bound_crc = crc;
 		s_bound = true;
 		s_bound_eth = EmuConfig.DEV9.EthEnable;
-		const VR::Mods::NetMode mode = EmuConfig.DEV9.EthEnable ? VR::Mods::NetMode::Networked : VR::Mods::NetMode::Offline;
+		const VR::Mods::NetMode mode = VR::Mods::NetModeFor(serial, EmuConfig.DEV9.EthEnable);
+		s_bound_no_network = VR::Mods::BoundNoNetwork(serial, EmuConfig.DEV9.EthEnable);
+		if (s_bound_no_network)
+			Console.WriteLnFmt("(VR) Mods: the network adapter is on, but {} has no network play (its game.yaml): every "
+							   "mod of it applies as offline.", StringUtil::toUpper(serial));
 		std::vector<VR::Mods::Collision> collisions;
 		s_active = VR::Mods::Select(serial, crc, mode, &collisions);
 		for (const VR::Mods::Collision& c : collisions)
@@ -574,17 +660,53 @@ namespace
 			Host::AddKeyedOSDMessage("VRModsOverlap", std::move(text), 12.0f);
 		}
 		s_overlap_key = overlap_key;
+		{
+			const std::vector<std::string> on_patches = Patch::GetActiveGamePatchNames();
+			s_bound_patches = on_patches;
+			s_patch_lists_changed.store(false, std::memory_order_release);
+			for (auto it = s_active.begin(); it != s_active.end();)
+			{
+				const std::vector<std::string> missing = VR::Mods::MissingPatchSections(**it, on_patches);
+				if (missing.empty())
+				{
+					++it;
+					continue;
+				}
+				Console.WarningFmt("(VR) Mods: '{}' not applied: its patch section '{}' is not active (the patches archive "
+								   "is missing it, or the game's Patches page has it off). [{}]",
+					(*it)->name, missing.front(), (*it)->source);
+				if (std::find(was_armed.begin(), was_armed.end(), *it) != was_armed.end())
+				{
+					const std::vector<std::pair<u32, u32>> back =
+						VR::Mods::WordsToRestore(**it, [](u32 a) { return static_cast<u64>(a) + 4 <= EE_MAIN_RAM_BYTES ? memRead32(a) : 0u; });
+					for (const auto& [address, original] : back)
+						if (static_cast<u64>(address) + 4 <= EE_MAIN_RAM_BYTES)
+							memWrite32(address, original);
+					Console.WarningFmt("(VR) Mods: '{}' unbound: its patch section '{}' went off mid-game; {} of its {} ee "
+									   "word(s) put back to the game's own. [{}]",
+						(*it)->name, missing.front(), back.size(), (*it)->ee.size(), (*it)->source);
+				}
+				s_section_held.emplace_back(*it, fmt::format("Needs the patch section [{}], which is not loaded", missing.front()));
+				it = s_active.erase(it);
+			}
+		}
+		const auto section_held = [](const VR::Mods::Mod* m) {
+			return std::any_of(s_section_held.begin(), s_section_held.end(), [m](const auto& h) { return h.first == m; });
+		};
 		const auto collided = [&collisions](const VR::Mods::Mod* m) {
 			return std::any_of(collisions.begin(), collisions.end(), [m](const VR::Mods::Collision& c) {
 				return c.a->source == m->source || c.b->source == m->source;
 			});
 		};
 		size_t held = 0, present = 0;
+		std::vector<std::pair<const VR::Mods::Mod*, bool>> to_say;
 		for (const VR::Mods::Mod* m : VR::Mods::Select(serial, crc, VR::Mods::NetMode::Offline))
 		{
-			if (std::find(s_active.begin(), s_active.end(), m) != s_active.end() || collided(m))
+			if (std::find(s_active.begin(), s_active.end(), m) != s_active.end() || collided(m) || section_held(m))
 				continue;
 			held++;
+			if (VR::Mods::HeldByAdapter(*m, crc, mode))
+				to_say.emplace_back(m, false);
 			Console.WriteLnFmt("(VR) Mods: '{}' not applied: the network adapter is on and its runs_in ({}) lists "
 							   "neither lan nor online. [{}]",
 				m->name, VR::Mods::RunsInText(*m), m->source);
@@ -594,22 +716,23 @@ namespace
 				}))
 			{
 				present++;
+				if (!to_say.empty() && to_say.back().first == m)
+					to_say.back().second = true;
 				Console.WarningFmt("(VR) Mods: '{}' is held off but its code is already in memory (a save state made "
 								   "offline, or the adapter switched on mid-game): it runs anyway until a reboot. [{}]",
 					m->name, m->source);
 			}
 		}
-		const std::string notice_key = fmt::format("{}:{:08X}:{}:{}:{}", serial, crc, s_bound_eth, held, present);
-		if ((held > 0 || present > 0) && notice_key != s_notice_key)
+		(void)eth_changed;
+		for (const auto& [m, in_memory] : to_say)
 		{
-			std::string text = fmt::format("{} offline-only mod(s) held off: the network adapter is on. Turn it off to use them.", held);
-			if (eth_changed)
-				text += " (switched on mid-game)";
-			if (present > 0)
-				text += fmt::format(" {} of them already in memory from before: running until a reboot.", present);
-			Host::AddKeyedOSDMessage("VRModsHeld", std::move(text), 8.0f);
+			if (!s_held_once.First(m->source + ":" + m->name))
+				continue;
+			std::string text = VR::Mods::AdapterHeldNotice(*m, in_memory);
+			Console.WriteLnFmt("(VR) Mods: on screen: {} [{}]", text, m->source);
+			Host::AddKeyedOSDMessage(fmt::format("VRModsHeld:{}:{}", m->source, m->name), std::move(text), 8.0f);
 		}
-		s_notice_key = notice_key;
+		s_notice_key = fmt::format("{}:{:08X}:{}:{}:{}", serial, crc, s_bound_eth, held, present);
 		VR::Netplay::Record record;
 		record.serial = StringUtil::toUpper(serial);
 		record.crc = crc;
@@ -655,6 +778,9 @@ namespace VR::Mods
 	{
 		void noteNetplay(const Mod& m)
 		{
+			if (m.effect_old_spelling)
+				Console.WriteLnFmt("(VR) Mods: {}: effect 'local' is the old spelling of 'screen_only': it loads the same; "
+								   "say screen_only. [{}]", m.name, m.source);
 			if (NeedsGate(m) && !m.gate.has_value())
 			{
 				const std::string what = fmt::format("'{}' lists {} but not {} and names no netplay.gate (the game's "
@@ -685,12 +811,10 @@ namespace VR::Mods
 				issue(fmt::format("'{}' changes what goes on the wire (effect: changing) in a networked mode and does not "
 								  "say netplay.both_must_run: true or false",
 					m.name));
-#ifndef VR_MODS_PLANTED_BOTH_MAY_SHIP_ON
 			if (m.both_must_run.value_or(false) && m.enabled)
 				issue(fmt::format("'{}' must run on both machines (netplay.both_must_run: true) and is not enabled: false: "
 								  "it ships off until a server can check the other side",
 					m.name));
-#endif
 			if (NeedsOnlineApproval(m) && m.online_approval.empty())
 				issue(fmt::format("'{}' lists online and names no netplay.online_approval (the service, and its owner "
 								  "who approved the mod)",
@@ -871,37 +995,54 @@ namespace VR::Mods
 
 	namespace
 	{
-		Item* itemOf(std::string_view serial, std::string_view slug)
+		struct Load
 		{
-			for (Item& it : s_items)
+			std::vector<Item>& items;
+			std::vector<Mod>& mods;
+			std::vector<std::string>& issues;
+			std::vector<std::string>& notes;
+			bool live;
+		};
+
+		std::vector<const Mod*> selectFrom(const std::vector<Mod>& mods, std::string_view serial, u32 crc, NetMode mode,
+			std::vector<Collision>* collisions);
+
+		Item* itemOf(std::vector<Item>& items, std::string_view serial, std::string_view slug)
+		{
+			for (Item& it : items)
 				if (it.serial == serial && it.slug == slug)
 					return &it;
 			return nullptr;
 		}
 
-		void refuseItem(Item& it, std::string why)
+		Item* itemOf(std::string_view serial, std::string_view slug)
+		{
+			return itemOf(s_items, serial, slug);
+		}
+
+		void refuseItem(Load& L, Item& it, std::string why)
 		{
 			if (it.refused)
 				return;
 			it.refused = true;
 			it.reason = why;
-			s_issues.push_back(fmt::format("{}: skipped: {}", it.source, why));
-			for (Mod& m : s_mods)
+			L.issues.push_back(fmt::format("{}: skipped: {}", it.source, why));
+			for (Mod& m : L.mods)
 				if (m.serial == it.serial && m.slug == it.slug)
 					m.enabled = false;
 		}
 
-		void setEnabled(const Item& it, bool on)
+		void setEnabled(Load& L, const Item& it, bool on)
 		{
-			for (Mod& m : s_mods)
+			for (Mod& m : L.mods)
 				if (m.serial == it.serial && m.slug == it.slug)
 					m.enabled = on && m.own_enabled;
 		}
 
-		std::optional<std::string> wouldCollide(const std::string& serial, const std::vector<std::string>& slugs)
+		std::optional<std::string> wouldCollide(Load& L, const std::string& serial, const std::vector<std::string>& slugs)
 		{
 			std::vector<u32> crcs;
-			for (const Mod& m : s_mods)
+			for (const Mod& m : L.mods)
 				if (m.serial == serial)
 					crcs.insert(crcs.end(), m.crcs.begin(), m.crcs.end());
 			u32 unlisted = 0;
@@ -914,7 +1055,7 @@ namespace VR::Mods
 				for (const NetMode mode : {NetMode::Offline, NetMode::Networked})
 				{
 					std::vector<Collision> found;
-					Select(serial, crc, mode, &found);
+					selectFrom(L.mods, serial, crc, mode, &found);
 					for (const Collision& c : found)
 					{
 						if (mine(c.a) && !mine(c.b))
@@ -927,10 +1068,10 @@ namespace VR::Mods
 			return std::nullopt;
 		}
 
-		bool pathTo(const std::string& serial, const std::string& from, const std::string& to, std::vector<std::string>& path,
-			std::vector<std::string>& seen)
+		bool pathTo(Load& L, const std::string& serial, const std::string& from, const std::string& to,
+			std::vector<std::string>& path, std::vector<std::string>& seen)
 		{
-			const Item* it = itemOf(serial, from);
+			const Item* it = itemOf(L.items, serial, from);
 			if (!it)
 				return false;
 			for (const VR::ModFiles::Dependency& d : it->deps)
@@ -944,7 +1085,7 @@ namespace VR::Mods
 					continue;
 				seen.push_back(d.slug);
 				path.push_back(d.slug);
-				if (pathTo(serial, d.slug, to, path, seen))
+				if (pathTo(L, serial, d.slug, to, path, seen))
 					return true;
 				path.pop_back();
 			}
@@ -972,50 +1113,50 @@ namespace VR::Mods
 			return path;
 		}
 
-		void resolveDependencies()
+		void resolveDependencies(Load& L)
 		{
 			std::vector<std::string> serials;
-			for (const Item& it : s_items)
+			for (const Item& it : L.items)
 				if (std::find(serials.begin(), serials.end(), it.serial) == serials.end())
 					serials.push_back(it.serial);
 			std::vector<std::string> screen;
 			for (const std::string& serial : serials)
 			{
-				for (Item& it : s_items)
+				for (Item& it : L.items)
 				{
 					if (it.serial != serial)
 						continue;
 					for (const VR::ModFiles::Dependency& d : it.deps)
-						if (!itemOf(serial, d.slug))
-							refuseItem(it, fmt::format("needs {} {}, not installed", d.slug, d.range_text));
+						if (!itemOf(L.items, serial, d.slug))
+							refuseItem(L, it, fmt::format("needs {} {}, not installed", d.slug, d.range_text));
 				}
-				for (Item& it : s_items)
+				for (Item& it : L.items)
 				{
 					if (it.serial != serial)
 						continue;
 					std::vector<std::string> path{it.slug}, seen;
-					if (pathTo(serial, it.slug, it.slug, path, seen))
+					if (pathTo(L, serial, it.slug, it.slug, path, seen))
 					{
 						std::string text;
 						for (const std::string& p : path)
 							text += text.empty() ? p : " -> " + p;
-						refuseItem(it, fmt::format("dependency cycle: {}", text));
+						refuseItem(L, it, fmt::format("dependency cycle: {}", text));
 					}
 				}
 				for (bool changed = true; changed;)
 				{
 					changed = false;
-					for (Item& it : s_items)
+					for (Item& it : L.items)
 					{
 						if (it.serial != serial || it.refused)
 							continue;
 						for (const VR::ModFiles::Dependency& d : it.deps)
 						{
-							const Item* dep = itemOf(serial, d.slug);
+							const Item* dep = itemOf(L.items, serial, d.slug);
 							if (dep->refused)
-								refuseItem(it, fmt::format("needs {} {}, which is refused: {}", d.slug, d.range_text, dep->reason));
+								refuseItem(L, it, fmt::format("needs {} {}, which is refused: {}", d.slug, d.range_text, dep->reason));
 							else if (!VR::ModFiles::RangeAllows(d.range, dep->version))
-								refuseItem(it, fmt::format("needs {} {}, v{} installed", d.slug, d.range_text, dep->version));
+								refuseItem(L, it, fmt::format("needs {} {}, v{} installed", d.slug, d.range_text, dep->version));
 							if (it.refused)
 							{
 								changed = true;
@@ -1025,7 +1166,7 @@ namespace VR::Mods
 					}
 					if (changed)
 						continue;
-					for (Item& it : s_items)
+					for (Item& it : L.items)
 					{
 						if (it.serial != serial || it.refused || !it.enabled)
 							continue;
@@ -1037,7 +1178,7 @@ namespace VR::Mods
 							{
 								const std::string slug = todo.back();
 								todo.pop_back();
-								const Item* dep = itemOf(serial, slug);
+								const Item* dep = itemOf(L.items, serial, slug);
 								if (!dep || dep->enabled || std::find(closure.begin(), closure.end(), slug) != closure.end())
 									continue;
 								closure.push_back(slug);
@@ -1047,27 +1188,27 @@ namespace VR::Mods
 							if (closure.empty())
 								continue;
 							for (const std::string& slug : closure)
-								setEnabled(*itemOf(serial, slug), true);
-							const std::optional<std::string> other = wouldCollide(serial, closure);
+								setEnabled(L, *itemOf(L.items, serial, slug), true);
+							const std::optional<std::string> other = wouldCollide(L, serial, closure);
 							if (other.has_value())
 							{
 								for (const std::string& slug : closure)
-									setEnabled(*itemOf(serial, slug), false);
-								refuseItem(it, fmt::format("needs {} {}, which would write the same place as {}, which is on",
+									setEnabled(L, *itemOf(L.items, serial, slug), false);
+								refuseItem(L, it, fmt::format("needs {} {}, which would write the same place as {}, which is on",
 									d.slug, d.range_text, other.value()));
 								changed = true;
 								break;
 							}
 							for (const std::string& slug : closure)
 							{
-								Item& dep = *itemOf(serial, slug);
+								Item& dep = *itemOf(L.items, serial, slug);
 								dep.enabled = true;
 								const Item* needer = &it;
 								if (slug != d.slug)
 								{
 									for (const std::string& c : closure)
 									{
-										const Item* ci = itemOf(serial, c);
+										const Item* ci = itemOf(L.items, serial, c);
 										if (std::any_of(ci->deps.begin(), ci->deps.end(), [&slug](const VR::ModFiles::Dependency& x) { return x.slug == slug; }))
 										{
 											needer = ci;
@@ -1077,11 +1218,13 @@ namespace VR::Mods
 								}
 								const Item& why = *needer;
 								dep.turned_on_for = why.slug;
+								if (!L.live)
+									continue;
 								const std::string text = fmt::format("Turned on {} v{}: {} v{} needs it", dep.slug, dep.version,
 									why.slug, why.version);
 								const std::string where = recordOn(dep);
 								Console.WriteLnFmt("(VR) Mods: {}. [{}]", text, where);
-								s_notes.push_back(text);
+								L.notes.push_back(text);
 								std::string shown = text + ".";
 								if (where.rfind("not recorded: ", 0) == 0)
 								{
@@ -1090,7 +1233,7 @@ namespace VR::Mods
 														where.substr(std::strlen("not recorded: "));
 									Console.WarningFmt("(VR) Mods: {} v{}: the player's copy not written: {}", dep.slug, dep.version,
 										dep.not_saved);
-									s_notes.push_back(fmt::format("{} v{}: not saved: {}", dep.slug, dep.version, dep.not_saved));
+									L.notes.push_back(fmt::format("{} v{}: not saved: {}", dep.slug, dep.version, dep.not_saved));
 									shown += fmt::format(" Not saved: {}.", dep.not_saved);
 								}
 								screen.push_back(std::move(shown));
@@ -1101,13 +1244,216 @@ namespace VR::Mods
 					}
 				}
 			}
-			if (!screen.empty())
+			if (L.live && !screen.empty())
 			{
 				std::string text;
 				for (const std::string& t : screen)
 					text += text.empty() ? t : " " + t;
 				Host::AddKeyedOSDMessage("VRModsTurnedOn", std::move(text), 10.0f);
 			}
+		}
+
+		void loadFile(Load& L, const VR::ModFiles::File& f)
+		{
+		std::string why;
+		const std::optional<VR::ModFiles::Name> name = VR::ModFiles::ParseName(f.path, &why);
+		if (!name.has_value())
+		{
+			L.issues.push_back(fmt::format("{}: skipped: {}", f.path, why));
+			return;
+		}
+		Item item;
+		item.serial = StringUtil::toLower(name->serial);
+		item.folder = name->serial;
+		item.slug = name->slug;
+		item.version = name->number;
+		item.name = name->slug;
+		item.source = f.path;
+		item.user = f.user;
+		item.note = f.note;
+		const auto refuse = [&item, &L](std::string reason) {
+			item.refused = true;
+			item.reason = std::move(reason);
+			L.items.push_back(std::move(item));
+		};
+		const std::optional<std::string> text = FileSystem::ReadFileToString(f.path.c_str());
+		if (!text.has_value())
+		{
+			L.issues.push_back(fmt::format("{}: unreadable", f.path));
+			refuse("the file cannot be read");
+			return;
+		}
+		Error error;
+		std::optional<ryml::Tree> tree = ParseYAMLFromString(ryml::to_csubstr(text.value()), ryml::to_csubstr(f.path), &error, true);
+		if (!tree.has_value())
+		{
+			L.issues.push_back(fmt::format("{}: {}", f.path, error.GetDescription()));
+			refuse(error.GetDescription());
+			return;
+		}
+		const ryml::ConstNodeRef root = tree->crootref();
+		if (root.is_map() && root.num_children() == 1)
+		{
+			const ryml::ConstNodeRef top = root.first_child();
+			const ryml::ConstNodeRef said = (top.is_seq() && top.num_children() == 1) ? top.first_child() : top;
+			const std::string_view k = (said.is_map() && said.has_child("kind")) ? nodeVal(said["kind"]) : std::string_view();
+			item.kind = k == "feature" ? VR::ModFiles::Kind::Feature :
+						k == "conversion" ? VR::ModFiles::Kind::Conversion : VR::ModFiles::Kind::Fix;
+		}
+		const std::optional<VR::ModFiles::Entry> entry = VR::ModFiles::CheckEntry(root, name.value(), &why);
+		if (!entry.has_value())
+		{
+			L.issues.push_back(fmt::format("{}: skipped: {}", f.path, why));
+			refuse(why);
+			return;
+		}
+		const ryml::ConstNodeRef e = VR::ModFiles::EntryNode(root, entry.value());
+		item.kind = entry->kind;
+		item.enabled = f.carried_enabled.value_or(entry->enabled);
+		item.restart_required = entry->restart_required;
+		item.deps = entry->dependencies;
+		{
+			VR::Mods::Origin origin;
+			if (!VR::Mods::ParseOrigin(e, origin, why))
+			{
+				L.issues.push_back(fmt::format("{}: skipped: {}", f.path, why));
+				refuse(why);
+				return;
+			}
+			item.theirs = origin.stated && !origin.ours;
+			item.by = origin.by;
+		}
+		const auto note = [&L](std::string text) {
+			if (L.live)
+				Console.WriteLnFmt("(VR) Mods: {}", text);
+			L.notes.push_back(std::move(text));
+		};
+		const auto noteLongName = [&note, &f](const std::string& n) {
+			if (VR::ModFiles::Utf8Chars(n) > VR::ModFiles::kNameMaxChars)
+				note(fmt::format("{}: name is longer than {} characters", f.path, VR::ModFiles::kNameMaxChars));
+		};
+		if (e.has_child("description"))
+		{
+			const ryml::ConstNodeRef d = e["description"];
+			if (d.is_map() || d.is_seq())
+				note(fmt::format("{}: description: is not text; the line has no description", f.path));
+			else
+				item.description = std::string(nodeVal(d));
+		}
+		if (e.has_child("name"))
+		{
+			item.name = std::string(nodeVal(e["name"]));
+			if (entry->kind != VR::ModFiles::Kind::Conversion)
+				noteLongName(item.name);
+		}
+		if (entry->kind == VR::ModFiles::Kind::Feature)
+		{
+			L.items.push_back(std::move(item));
+			return;
+		}
+		if (entry->kind == VR::ModFiles::Kind::Fix)
+		{
+			Mod mod;
+			if (parseMod(name->serial, e, f.path, mod, why))
+			{
+				mod.version = name->version;
+				mod.slug = name->slug;
+				mod.user = f.user;
+				mod.enabled = item.enabled;
+				mod.restart_required = item.restart_required;
+				if (L.live)
+					noteNetplay(mod);
+				L.mods.push_back(std::move(mod));
+				L.items.push_back(std::move(item));
+			}
+			else
+			{
+				L.issues.push_back(fmt::format("{}: skipped: {}", f.path, why));
+				refuse(why);
+			}
+			return;
+		}
+
+		const ryml::ConstNodeRef mod_node = e["mod"];
+		item.name = std::string(nodeVal(mod_node["name"]));
+		noteLongName(item.name);
+		item.theirs = true;
+		item.by = std::string(nodeVal(mod_node["by"]));
+		if (!e.has_child("fixes"))
+		{
+			L.items.push_back(std::move(item));
+			return;
+		}
+		std::vector<u32> crcs;
+		if (e.has_child("crcs") && e["crcs"].is_seq())
+		{
+			for (const ryml::ConstNodeRef& c : e["crcs"].children())
+			{
+				const std::optional<u32> v = parseHex(nodeVal(c));
+				if (v.has_value())
+					crcs.push_back(v.value());
+			}
+		}
+		if (crcs.empty())
+		{
+			L.issues.push_back(fmt::format("{}: skipped: a conversion's fixes need the conversion's crcs", f.path));
+			refuse("a conversion's fixes need the conversion's crcs");
+			return;
+		}
+		if (!e["fixes"].is_seq())
+		{
+			L.issues.push_back(fmt::format("{}: skipped: 'fixes' is not a list", f.path));
+			refuse("'fixes' is not a list");
+			return;
+		}
+		const std::string mod_name(nodeVal(mod_node["name"]));
+		const std::string mod_version(nodeVal(mod_node["version"]));
+		for (const ryml::ConstNodeRef& fx : e["fixes"].children())
+		{
+			Mod mod;
+			if (!parseMod(name->serial, fx, f.path, mod, why))
+			{
+				L.issues.push_back(fmt::format("{}: a fix skipped: {}", f.path, why));
+				continue;
+			}
+			mod.crcs = crcs;
+			mod.name = fmt::format("{} v{}: {}", mod_name, mod_version, mod.name);
+			mod.version = name->version;
+			mod.slug = name->slug;
+			mod.user = f.user;
+			mod.own_enabled = mod.enabled;
+			mod.enabled = item.enabled && mod.own_enabled;
+			mod.restart_required = item.restart_required;
+			if (!mod.runs_in_stated && !ParseNetplay(e, mod, why))
+			{
+				L.issues.push_back(fmt::format("{}: a fix skipped: {}", f.path, why));
+				continue;
+			}
+			if (L.live)
+				noteNetplay(mod);
+			L.mods.push_back(std::move(mod));
+		}
+		L.items.push_back(std::move(item));
+		}
+
+		void applyLoadRefusals(Load& L)
+		{
+			for (const VR::ModFiles::GameFile& g : gamesOnce(&L.issues))
+			{
+				if (!g.no_network)
+					continue;
+				for (Mod& m : L.mods)
+					if (m.serial == g.serial)
+						m.game_no_network = true;
+				if (L.live)
+					Console.WriteLnFmt("(VR) Mods: {} has no network play ({} file {}): the network adapter holds none of "
+									   "its mods.", StringUtil::toUpper(g.serial), g.user ? "your" : "the shipped", g.path);
+			}
+			resolveDependencies(L);
+			L.mods.erase(std::remove_if(L.mods.begin(), L.mods.end(), [&L](const Mod& m) {
+				const Item* it = itemOf(L.items, m.serial, m.slug);
+				return it != nullptr && it->refused;
+			}), L.mods.end());
 		}
 	}
 
@@ -1127,190 +1473,10 @@ namespace VR::Mods
 				Path::Combine(EmuFolders::Resources, VR::ModFiles::kShippedDirName), EmuFolders::VRMods);
 			return;
 		}
+		Load L{s_items, s_mods, s_issues, s_notes, true};
 		for (const VR::ModFiles::File& f : files)
-		{
-			std::string why;
-			const std::optional<VR::ModFiles::Name> name = VR::ModFiles::ParseName(f.path, &why);
-			if (!name.has_value())
-			{
-				s_issues.push_back(fmt::format("{}: skipped: {}", f.path, why));
-				continue;
-			}
-			Item item;
-			item.serial = StringUtil::toLower(name->serial);
-			item.folder = name->serial;
-			item.slug = name->slug;
-			item.version = name->number;
-			item.name = name->slug;
-			item.source = f.path;
-			item.user = f.user;
-			item.note = f.note;
-			const auto refuse = [&item](std::string reason) {
-				item.refused = true;
-				item.reason = std::move(reason);
-				s_items.push_back(std::move(item));
-			};
-			const std::optional<std::string> text = FileSystem::ReadFileToString(f.path.c_str());
-			if (!text.has_value())
-			{
-				s_issues.push_back(fmt::format("{}: unreadable", f.path));
-				refuse("the file cannot be read");
-				continue;
-			}
-			Error error;
-			std::optional<ryml::Tree> tree = ParseYAMLFromString(ryml::to_csubstr(text.value()), ryml::to_csubstr(f.path), &error, true);
-			if (!tree.has_value())
-			{
-				s_issues.push_back(fmt::format("{}: {}", f.path, error.GetDescription()));
-				refuse(error.GetDescription());
-				continue;
-			}
-			const ryml::ConstNodeRef root = tree->crootref();
-			if (root.is_map() && root.num_children() == 1)
-			{
-				const ryml::ConstNodeRef top = root.first_child();
-				const ryml::ConstNodeRef said = (top.is_seq() && top.num_children() == 1) ? top.first_child() : top;
-				const std::string_view k = (said.is_map() && said.has_child("kind")) ? nodeVal(said["kind"]) : std::string_view();
-				item.kind = k == "feature" ? VR::ModFiles::Kind::Feature :
-							k == "conversion" ? VR::ModFiles::Kind::Conversion : VR::ModFiles::Kind::Fix;
-			}
-			const std::optional<VR::ModFiles::Entry> entry = VR::ModFiles::CheckEntry(root, name.value(), &why);
-			if (!entry.has_value())
-			{
-				s_issues.push_back(fmt::format("{}: skipped: {}", f.path, why));
-				refuse(why);
-				continue;
-			}
-			const ryml::ConstNodeRef e = VR::ModFiles::EntryNode(root, entry.value());
-			item.kind = entry->kind;
-			item.enabled = f.carried_enabled.value_or(entry->enabled);
-			item.restart_required = entry->restart_required;
-			item.deps = entry->dependencies;
-			{
-				VR::Mods::Origin origin;
-				if (!VR::Mods::ParseOrigin(e, origin, why))
-				{
-					s_issues.push_back(fmt::format("{}: skipped: {}", f.path, why));
-					refuse(why);
-					continue;
-				}
-				item.theirs = origin.stated && !origin.ours;
-				item.by = origin.by;
-			}
-			const auto note = [](std::string text) {
-				Console.WriteLnFmt("(VR) Mods: {}", text);
-				s_notes.push_back(std::move(text));
-			};
-			const auto noteLongName = [&note, &f](const std::string& n) {
-				if (VR::ModFiles::Utf8Chars(n) > VR::ModFiles::kNameMaxChars)
-					note(fmt::format("{}: name is longer than {} characters", f.path, VR::ModFiles::kNameMaxChars));
-			};
-			if (e.has_child("description"))
-			{
-				const ryml::ConstNodeRef d = e["description"];
-				if (d.is_map() || d.is_seq())
-					note(fmt::format("{}: description: is not text; the line has no description", f.path));
-				else
-					item.description = std::string(nodeVal(d));
-			}
-			if (e.has_child("name"))
-			{
-				item.name = std::string(nodeVal(e["name"]));
-				if (entry->kind != VR::ModFiles::Kind::Conversion)
-					noteLongName(item.name);
-			}
-			if (entry->kind == VR::ModFiles::Kind::Feature)
-			{
-				s_items.push_back(std::move(item));
-				continue;
-			}
-			if (entry->kind == VR::ModFiles::Kind::Fix)
-			{
-				Mod mod;
-				if (parseMod(name->serial, e, f.path, mod, why))
-				{
-					mod.version = name->version;
-					mod.slug = name->slug;
-					mod.user = f.user;
-					mod.enabled = item.enabled;
-					mod.restart_required = item.restart_required;
-					noteNetplay(mod);
-					s_mods.push_back(std::move(mod));
-					s_items.push_back(std::move(item));
-				}
-				else
-				{
-					s_issues.push_back(fmt::format("{}: skipped: {}", f.path, why));
-					refuse(why);
-				}
-				continue;
-			}
-
-			const ryml::ConstNodeRef mod_node = e["mod"];
-			item.name = std::string(nodeVal(mod_node["name"]));
-			noteLongName(item.name);
-			item.theirs = true;
-			item.by = std::string(nodeVal(mod_node["by"]));
-			if (!e.has_child("fixes"))
-			{
-				s_items.push_back(std::move(item));
-				continue;
-			}
-			std::vector<u32> crcs;
-			if (e.has_child("crcs") && e["crcs"].is_seq())
-			{
-				for (const ryml::ConstNodeRef& c : e["crcs"].children())
-				{
-					const std::optional<u32> v = parseHex(nodeVal(c));
-					if (v.has_value())
-						crcs.push_back(v.value());
-				}
-			}
-			if (crcs.empty())
-			{
-				s_issues.push_back(fmt::format("{}: skipped: a conversion's fixes need the conversion's crcs", f.path));
-				refuse("a conversion's fixes need the conversion's crcs");
-				continue;
-			}
-			if (!e["fixes"].is_seq())
-			{
-				s_issues.push_back(fmt::format("{}: skipped: 'fixes' is not a list", f.path));
-				refuse("'fixes' is not a list");
-				continue;
-			}
-			const std::string mod_name(nodeVal(mod_node["name"]));
-			const std::string mod_version(nodeVal(mod_node["version"]));
-			for (const ryml::ConstNodeRef& fx : e["fixes"].children())
-			{
-				Mod mod;
-				if (!parseMod(name->serial, fx, f.path, mod, why))
-				{
-					s_issues.push_back(fmt::format("{}: a fix skipped: {}", f.path, why));
-					continue;
-				}
-				mod.crcs = crcs;
-				mod.name = fmt::format("{} v{}: {}", mod_name, mod_version, mod.name);
-				mod.version = name->version;
-				mod.slug = name->slug;
-				mod.user = f.user;
-				mod.own_enabled = mod.enabled;
-				mod.enabled = item.enabled && mod.own_enabled;
-				mod.restart_required = item.restart_required;
-				if (!mod.runs_in_stated && !ParseNetplay(e, mod, why))
-				{
-					s_issues.push_back(fmt::format("{}: a fix skipped: {}", f.path, why));
-					continue;
-				}
-				noteNetplay(mod);
-				s_mods.push_back(std::move(mod));
-			}
-			s_items.push_back(std::move(item));
-		}
-		resolveDependencies();
-		s_mods.erase(std::remove_if(s_mods.begin(), s_mods.end(), [](const Mod& m) {
-			const Item* it = itemOf(m.serial, m.slug);
-			return it != nullptr && it->refused;
-		}), s_mods.end());
+			loadFile(L, f);
+		applyLoadRefusals(L);
 		std::vector<std::pair<const Mod*, const Mod*>> said;
 		for (const Mod& first : s_mods)
 		{
@@ -1351,15 +1517,18 @@ namespace VR::Mods
 
 	void Reset()
 	{
+		NoteFilesChanged();
 		unbind();
 		s_mods.clear();
 		s_issues.clear();
 		s_notes.clear();
 		s_items.clear();
 		s_loaded = false;
+		forgetGames();
 		s_bound_serial.clear();
 		s_bound_crc = 0;
 		s_vu1_logged.clear();
+		s_held_once.Clear();
 	}
 
 	const std::vector<Mod>& All()
@@ -1396,7 +1565,6 @@ namespace VR::Mods
 	std::vector<Collision> DropCollisions(std::vector<const Mod*>& active)
 	{
 		std::vector<Collision> out;
-#ifndef VR_MODS_PLANTED_OVERLAP_IGNORED
 		const auto note = [&](size_t i, size_t j, bool vu1, bool guard, u32 address, u32 n) {
 			for (Collision& c : out)
 			{
@@ -1469,9 +1637,6 @@ namespace VR::Mods
 			return std::any_of(out.begin(), out.end(), [m](const Collision& c) { return c.a->source == m->source || c.b->source == m->source; });
 		};
 		active.erase(std::remove_if(active.begin(), active.end(), refused), active.end());
-#else
-		(void)active;
-#endif
 		return out;
 	}
 
@@ -1488,29 +1653,33 @@ namespace VR::Mods
 			c.a->name, c.a->source, c.b->name, c.b->source, what);
 	}
 
-	std::vector<const Mod*> Select(std::string_view serial, u32 crc, NetMode mode, std::vector<Collision>* collisions)
+	namespace
 	{
+		std::vector<const Mod*> selectFrom(const std::vector<Mod>& mods, std::string_view serial, u32 crc, NetMode mode,
+			std::vector<Collision>* collisions)
+		{
 		std::vector<const Mod*> out;
 		const std::string want = StringUtil::toLower(serial);
-		const u8 need = (mode == NetMode::Offline) ? RUNS_OFFLINE : static_cast<u8>(RUNS_LAN | RUNS_ONLINE);
-		for (const Mod& m : s_mods)
+		for (const Mod& m : mods)
 		{
 			if (!m.enabled || m.serial != want)
 				continue;
 			if (!m.crcs.empty() && std::find(m.crcs.begin(), m.crcs.end(), crc) == m.crcs.end())
 				continue;
-#ifndef VR_MODS_PLANTED_RUNSIN_IGNORED
-			if (!(m.runs_in & need))
+			if (!RunsInMode(m, mode))
 				continue;
-#else
-			(void)need;
-#endif
 			out.push_back(&m);
 		}
 		std::vector<Collision> found = DropCollisions(out);
 		if (collisions)
 			*collisions = std::move(found);
 		return out;
+		}
+	}
+
+	std::vector<const Mod*> Select(std::string_view serial, u32 crc, NetMode mode, std::vector<Collision>* collisions)
+	{
+		return selectFrom(s_mods, serial, crc, mode, collisions);
 	}
 
 	std::vector<const Mod*> Select(std::string_view serial, u32 crc)
@@ -1593,10 +1762,15 @@ namespace VR::Mods
 		}
 		if (n.has_child("effect"))
 		{
-			const std::string e(nodeVal(n["effect"]));
-			if (e != "local" && e != "respecting" && e != "changing")
+			std::string e(nodeVal(n["effect"]));
+			if (e == "local")
 			{
-				why = fmt::format("netplay.effect '{}' is not local, respecting or changing", e);
+				e = "screen_only";
+				out.effect_old_spelling = true;
+			}
+			if (e != "screen_only" && e != "respecting" && e != "changing")
+			{
+				why = fmt::format("netplay.effect '{}' is not screen_only, respecting or changing", e);
 				return false;
 			}
 			out.effect = e;
@@ -1648,13 +1822,11 @@ namespace VR::Mods
 				bits |= RUNS_LAN;
 			else if (w == "online")
 				bits |= RUNS_ONLINE;
-#ifndef VR_MODS_PLANTED_RUNSIN_LENIENT
 			else
 			{
 				why = fmt::format("netplay.runs_in: '{}' is not offline, lan or online", w);
 				return false;
 			}
-#endif
 		}
 		out.runs_in = bits;
 		out.runs_in_stated = true;
@@ -1772,33 +1944,44 @@ namespace VR::Mods
 
 	bool NeedsBothMustRun(const Mod& m)
 	{
-#ifdef VR_MODS_PLANTED_BOTH_NOT_REQUIRED
-		return false;
-#endif
 		return m.runs_in_stated && m.effect == "changing" && (m.runs_in & (RUNS_LAN | RUNS_ONLINE)) != 0;
 	}
 
 	bool NeedsOnlineApproval(const Mod& m)
 	{
-#ifdef VR_MODS_PLANTED_APPROVAL_NOT_REQUIRED
+		return m.runs_in_stated && (m.runs_in & RUNS_ONLINE) != 0 && m.effect != "screen_only";
+	}
+
+	bool RunsInMode(const Mod& m, NetMode mode)
+	{
+		if (m.game_no_network)
+			mode = NetMode::Offline;
+		const u8 need = (mode == NetMode::Offline) ? RUNS_OFFLINE : static_cast<u8>(RUNS_LAN | RUNS_ONLINE);
+		return (m.runs_in & need) != 0;
+	}
+
+
+	bool NoNetworkPlay(std::string_view serial)
+	{
+		const std::string want = StringUtil::toLower(serial);
+		for (const VR::ModFiles::GameFile& g : gamesOnce(nullptr))
+			if (g.serial == want)
+				return g.no_network;
 		return false;
-#endif
-		return m.runs_in_stated && (m.runs_in & RUNS_ONLINE) != 0 && m.effect != "local";
+	}
+
+	NetMode NetModeFor(std::string_view serial, bool eth_enabled)
+	{
+		return (eth_enabled && !NoNetworkPlay(serial)) ? NetMode::Networked : NetMode::Offline;
 	}
 
 	bool NeedsRoleWord(const Mod& m)
 	{
-#ifdef VR_MODS_PLANTED_ROLE_NOT_REQUIRED
-		return false;
-#endif
 		return m.roles == ROLE_HOST || m.roles == ROLE_JOINER;
 	}
 
 	bool NeedsGate(const Mod& m)
 	{
-#ifdef VR_MODS_PLANTED_GATE_NOT_REQUIRED
-		return false;
-#endif
 		return m.runs_in_stated && (((m.runs_in & RUNS_LAN) != 0) != ((m.runs_in & RUNS_ONLINE) != 0));
 	}
 
@@ -1816,9 +1999,13 @@ namespace VR::Mods
 		{
 			if (s_bound)
 				unbind();
+			s_held_once.Clear();
 			return;
 		}
-		if (!s_bound || crc != s_bound_crc || serial != s_bound_serial || EmuConfig.DEV9.EthEnable != s_bound_eth)
+		bool rebind = !s_bound || crc != s_bound_crc || serial != s_bound_serial || EmuConfig.DEV9.EthEnable != s_bound_eth;
+		if (!rebind && s_patch_lists_changed.exchange(false, std::memory_order_acq_rel))
+			rebind = Patch::GetActiveGamePatchNames() != s_bound_patches;
+		if (rebind)
 			bind(serial, crc);
 		noteSettings();
 
@@ -1966,6 +2153,11 @@ namespace VR::Mods
 		}
 	}
 
+	void OnPatchListsChanged()
+	{
+		s_patch_lists_changed.store(true, std::memory_order_release);
+	}
+
 	void OnStateLoaded()
 	{
 		s_tracker.Reset();
@@ -2072,7 +2264,7 @@ namespace VR::Mods
 		std::vector<Line> out;
 		const std::string want = StringUtil::toLower(serial);
 		const bool bound_here = s_bound && s_bound_serial == want && s_bound_crc == crc;
-		const NetMode mode = (bound_here && s_bound_eth) ? NetMode::Networked : NetMode::Offline;
+		const NetMode mode = (bound_here && s_bound_eth && !s_bound_no_network) ? NetMode::Networked : NetMode::Offline;
 		std::vector<Collision> collisions;
 		const std::vector<const Mod*> on = Select(want, crc, mode, &collisions);
 		for (const Item& it : s_items)
@@ -2119,6 +2311,10 @@ namespace VR::Mods
 				f.has_find |= m.find.has_value();
 				crc_ok |= m.crcs.empty() || std::find(m.crcs.begin(), m.crcs.end(), crc) != m.crcs.end();
 				in_set |= std::find(on.begin(), on.end(), &m) != on.end();
+				if (bound_here && f.not_here.empty())
+					for (const auto& h : s_section_held)
+						if (h.first == &m)
+							f.not_here = h.second;
 				for (const Collision& c : collisions)
 					if (f.held_why.empty() && (c.a == &m || c.b == &m))
 						f.held_why = CollisionText(c);
@@ -2143,6 +2339,8 @@ namespace VR::Mods
 				}
 			}
 			l.state = StateOf(f, &l.reason);
+			if (bound_here && s_bound_no_network && (l.state == LineState::Active || l.state == LineState::Waiting))
+				l.note = l.note.empty() ? std::string(kNoNetworkPlayNote) : fmt::format("{}; {}", l.note, kNoNetworkPlayNote);
 			if (it.kind == VR::ModFiles::Kind::Conversion && !it.refused && crc != 0)
 			{
 				const VR::ProfileDB::Profile* p = VR::ProfileDB::Lookup(want, crc);
@@ -2184,11 +2382,11 @@ namespace VR::Mods
 		crcs.push_back(unlisted);
 		for (const u32 crc : crcs)
 		{
-			for (const u8 need : {static_cast<u8>(RUNS_OFFLINE), static_cast<u8>(RUNS_LAN | RUNS_ONLINE)})
+			for (const NetMode mode : {NetMode::Offline, NetMode::Networked})
 			{
 				std::vector<const Mod*> active;
 				for (const Mod* m : set)
-					if ((m->crcs.empty() || std::find(m->crcs.begin(), m->crcs.end(), crc) != m->crcs.end()) && (m->runs_in & need))
+					if ((m->crcs.empty() || std::find(m->crcs.begin(), m->crcs.end(), crc) != m->crcs.end()) && RunsInMode(*m, mode))
 						active.push_back(m);
 				for (const Collision& c : DropCollisions(active))
 				{
@@ -2219,13 +2417,262 @@ namespace VR::Mods
 		return IsOn(s_bound ? s_bound_serial : StringUtil::toLower(VMManager::GetDiscSerial()), slug);
 	}
 
+	const bool kShippedOverclockOnlyWhileOn = true;
+
+	namespace
+	{
+		struct FileFix
+		{
+			Mod mod;
+			bool on = false;
+		};
+		std::vector<FileFix> fileFixesOf(std::string_view serial)
+		{
+			const std::string want = StringUtil::toLower(serial);
+			std::vector<FileFix> out;
+			if (want.empty())
+				return out;
+			std::vector<Item> items;
+			std::vector<Mod> mods;
+			std::vector<std::string> issues, notes;
+			Load L{items, mods, issues, notes, false};
+			for (const VR::ModFiles::File& f : VR::ModFiles::Scan(nullptr))
+			{
+				std::string why;
+				const std::optional<VR::ModFiles::Name> name = VR::ModFiles::ParseName(f.path, &why);
+				if (name.has_value() && StringUtil::toLower(name->serial) == want)
+					loadFile(L, f);
+			}
+			applyLoadRefusals(L);
+			for (Mod& m : mods)
+			{
+				const Item* it = itemOf(items, m.serial, m.slug);
+				if (it == nullptr || it->kind != VR::ModFiles::Kind::Fix)
+					continue;
+				FileFix ff;
+				ff.on = m.enabled;
+				ff.mod = std::move(m);
+				out.push_back(std::move(ff));
+			}
+			return out;
+		}
+
+		bool listsCrc(const Mod& m, u32 crc)
+		{
+			return crc == 0 || m.crcs.empty() || std::find(m.crcs.begin(), m.crcs.end(), crc) != m.crcs.end();
+		}
+
+		std::vector<const Mod*> bindsAsSelect(const std::vector<FileFix>& fixes, u32 crc, NetMode mode)
+		{
+			std::vector<const Mod*> set;
+			for (const FileFix& ff : fixes)
+				if (ff.on && listsCrc(ff.mod, crc) && RunsInMode(ff.mod, mode))
+					set.push_back(&ff.mod);
+			if (crc != 0)
+				DropCollisions(set);
+			return set;
+		}
+	}
+
+	std::optional<ShippedRate> ShippedOverclock(std::string_view serial, u32 crc, NetMode mode, const std::vector<std::string>& patches_off)
+	{
+		const std::vector<FileFix> fixes = fileFixesOf(serial);
+		std::vector<const Mod*> candidates = bindsAsSelect(fixes, crc, mode);
+		if (!kShippedOverclockOnlyWhileOn)
+			for (const FileFix& ff : fixes)
+				if (!ff.on && listsCrc(ff.mod, crc))
+					candidates.push_back(&ff.mod);
+		std::optional<ShippedRate> best;
+		for (const Mod* m : candidates)
+		{
+			if (!m->ee_cycle_rate.has_value())
+				continue;
+			if (std::any_of(m->patch_sections.begin(), m->patch_sections.end(), [&patches_off](const std::string& s) {
+					return std::find(patches_off.begin(), patches_off.end(), s) != patches_off.end();
+				}))
+				continue;
+			if (!best.has_value() || m->ee_cycle_rate.value() > best->rate)
+				best = ShippedRate{m->ee_cycle_rate.value(), m->name, m->source};
+		}
+		return best;
+	}
+
+	int ResolveEECycleRate(std::optional<int> per_game, std::optional<int> shipped, int current)
+	{
+		if (per_game.has_value())
+			return per_game.value();
+		if (shipped.has_value())
+			return shipped.value();
+		return current;
+	}
+
+	std::string AsShippedLabel(std::string_view serial, u32 crc, std::string_view as_shipped, int option_offset,
+		size_t option_count, const std::function<std::string(size_t)>& option_text)
+	{
+		if (option_count == 0 || !option_text)
+			return {};
+		const std::optional<ShippedRate> shipped = ShippedOverclock(serial, crc);
+		if (!shipped.has_value())
+			return {};
+		const int index = std::clamp(shipped->rate - option_offset, 0, static_cast<int>(option_count) - 1);
+		return fmt::format("{} [{}]", as_shipped, option_text(static_cast<size_t>(index)));
+	}
+
+	std::vector<PatchSwitch> PatchSwitches(std::string_view serial, u32 crc, NetMode mode)
+	{
+		std::vector<PatchSwitch> out;
+		const std::vector<FileFix> fixes = fileFixesOf(serial);
+		for (const Mod* m : bindsAsSelect(fixes, crc, mode))
+			if (crc != 0 || m->crcs.empty())
+				for (const std::string& s : m->patch_sections)
+				out.push_back(PatchSwitch{s, m->name, m->source});
+		return out;
+	}
+
+	PatchMerge MergePatchSwitches(const std::vector<std::string>& enable, const std::vector<std::string>& disable,
+		const std::vector<PatchSwitch>& switches)
+	{
+		PatchMerge out{enable, {}, {}};
+		for (const PatchSwitch& s : switches)
+		{
+			if (std::find(disable.begin(), disable.end(), s.section) != disable.end())
+			{
+				out.kept_off.push_back(s);
+				continue;
+			}
+			if (std::find(out.enabled.begin(), out.enabled.end(), s.section) != out.enabled.end())
+				continue;
+			out.enabled.push_back(s.section);
+			out.switched_on.push_back(s);
+		}
+		return out;
+	}
+
+	PatchRowState PatchRowStateOf(std::string_view section, bool switched, const std::vector<std::string>& enable,
+		const std::vector<std::string>& disable)
+	{
+		const bool on_enable = std::find(enable.begin(), enable.end(), section) != enable.end();
+		const bool on_disable = std::find(disable.begin(), disable.end(), section) != disable.end();
+		if (!switched)
+			return (on_enable && !on_disable) ? PatchRowState::On : PatchRowState::Off;
+		if (on_disable)
+			return PatchRowState::OffByPlayer;
+		return on_enable ? PatchRowState::On : PatchRowState::OnByEntry;
+	}
+
+	bool ApplyPatchRowChoice(std::string_view section, PatchRowChoice choice, std::vector<std::string>& enable,
+		std::vector<std::string>& disable)
+	{
+		const auto drop = [section](std::vector<std::string>& list) {
+			const auto it = std::remove(list.begin(), list.end(), section);
+			const bool changed = it != list.end();
+			list.erase(it, list.end());
+			return changed;
+		};
+		const auto add = [section](std::vector<std::string>& list) {
+			if (std::find(list.begin(), list.end(), section) != list.end())
+				return false;
+			list.emplace_back(section);
+			return true;
+		};
+		bool changed = false;
+		switch (choice)
+		{
+			case PatchRowChoice::ByEntry:
+				changed |= drop(enable);
+				changed |= drop(disable);
+				break;
+			case PatchRowChoice::PlayerOn:
+				changed |= add(enable);
+				changed |= drop(disable);
+				break;
+			case PatchRowChoice::PlayerOff:
+				changed |= drop(enable);
+				changed |= add(disable);
+				break;
+		}
+		return changed;
+	}
+
+	namespace
+	{
+		std::atomic<u32> s_files_generation{1};
+	}
+
+	u32 FilesGeneration()
+	{
+		return s_files_generation.load(std::memory_order_acquire);
+	}
+
+	void NoteFilesChanged()
+	{
+		s_files_generation.fetch_add(1, std::memory_order_acq_rel);
+	}
+
+	const std::string& AsShippedCache::Get(std::string_view serial, u32 crc, const std::function<std::string()>& compute)
+	{
+		const u32 generation = FilesGeneration();
+		if (m_valid && m_crc == crc && m_generation == generation && m_serial == serial)
+			return m_label;
+		m_computes++;
+		m_label = compute ? compute() : std::string();
+		m_serial = std::string(serial);
+		m_crc = crc;
+		m_generation = generation;
+		m_valid = true;
+		return m_label;
+	}
+
+	std::vector<std::pair<u32, u32>> WordsToRestore(const Mod& m, const std::function<u32(u32)>& read)
+	{
+		std::vector<std::pair<u32, u32>> out;
+		if (m.find.has_value() || !read)
+			return out;
+		for (const EeWord& w : m.ee)
+			if (w.original.has_value() && !w.relative && read(w.address) == w.value)
+				out.emplace_back(w.address, w.original.value());
+		return out;
+	}
+
+	std::vector<std::string> MissingPatchSections(const Mod& m, const std::vector<std::string>& active)
+	{
+		std::vector<std::string> out;
+		for (const std::string& s : m.patch_sections)
+			if (std::find(active.begin(), active.end(), s) == active.end())
+				out.push_back(s);
+		return out;
+	}
+
 	std::string NotHereReason(const Mod& m, u32 crc, NetMode mode)
 	{
 		if (crc != 0 && !m.crcs.empty() && std::find(m.crcs.begin(), m.crcs.end(), crc) == m.crcs.end())
 			return "Not for this disc";
-		const u8 need = (mode == NetMode::Offline) ? RUNS_OFFLINE : static_cast<u8>(RUNS_LAN | RUNS_ONLINE);
-		if (!(m.runs_in & need))
+		if (!RunsInMode(m, mode))
 			return mode == NetMode::Offline ? "Not in offline play" : "Not in LAN or online play";
 		return {};
 	}
+
+	bool HeldByAdapter(const Mod& m, u32 crc, NetMode mode)
+	{
+		return mode == NetMode::Networked && NotHereReason(m, crc, NetMode::Offline).empty() &&
+			   !NotHereReason(m, crc, NetMode::Networked).empty();
+	}
+
+	std::string AdapterHeldNotice(const Mod& m, bool in_memory)
+	{
+		std::string text = fmt::format("{} is off: the network adapter is on (Settings > Network & HDD).", m.name);
+		if (in_memory)
+			text += " Its code is already in memory from before: it runs until a reboot.";
+		return text;
+	}
+
+	bool NoticeOnce::First(const std::string& key)
+	{
+		if (std::find(m_said.begin(), m_said.end(), key) != m_said.end())
+			return false;
+		m_said.push_back(key);
+		return true;
+	}
+
+	void NoticeOnce::Clear() { m_said.clear(); }
 }

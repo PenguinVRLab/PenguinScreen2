@@ -70,11 +70,7 @@ namespace VR::PadXRActions
 			{"/input/grasp_ext/value", C::Float}, {"/input/grasp_ext/ready_ext", C::Bool},
 			{"/input/aim_activate_ext/value", C::Float}, {"/input/aim_activate_ext/ready_ext", C::Bool},
 		};
-#ifdef VR_PADXR_PLANTED_HANDS_BAD_PATH
-		const char* const kPinchReadyPath = "/input/pinch_ext/ready";
-#else
 		const char* const kPinchReadyPath = "/input/pinch_ext/ready_ext";
-#endif
 		// clang-format on
 
 		std::vector<Component> Join(const std::vector<Component>& a, const std::vector<Component>& b)
@@ -106,18 +102,42 @@ namespace VR::PadXRActions
 		return ActionCount;
 	}
 
+	const std::array<const char*, 7>& ControllerProfiles()
+	{
+		static constexpr std::array<const char*, 7> s = {
+			kTouchProfile,
+			kFrameProfile,
+			"/interaction_profiles/valve/index_controller",
+			"/interaction_profiles/htc/vive_controller",
+			"/interaction_profiles/microsoft/motion_controller",
+			"/interaction_profiles/hp/mixed_reality_controller",
+			"/interaction_profiles/bytedance/pico4_controller",
+		};
+		return s;
+	}
+
+	VRInputSnapshot::HandProfile ClassifyProfile(std::string_view path)
+	{
+		using HP = VRInputSnapshot::HandProfile;
+		if (path.empty())
+			return HP::None;
+		for (const char* c : ControllerProfiles())
+			if (path == c)
+				return HP::Controller;
+		if (path == kSimpleProfile)
+			return HP::Simple;
+		if (path == kHandsProfile)
+			return HP::Hands;
+		return HP::Other;
+	}
+
 	std::vector<std::string> ProfilesToSuggest(bool frame_extension_enabled, bool hand_interaction_enabled)
 	{
 		std::vector<std::string> out = {kTouchProfile, kSimpleProfile};
 		if (frame_extension_enabled)
 			out.emplace_back(kFrameProfile);
-#ifdef VR_PADXR_PLANTED_HANDS_WITHOUT_EXTENSION
-		(void)hand_interaction_enabled;
-		out.emplace_back(kHandsProfile);
-#else
 		if (hand_interaction_enabled)
 			out.emplace_back(kHandsProfile);
-#endif
 		return out;
 	}
 
@@ -190,10 +210,6 @@ namespace VR::PadXRActions
 		}
 		if (profile == kHandsProfile)
 		{
-#ifdef VR_PADXR_PLANTED_HANDS_BIND_CORE_POSES
-			return {{"aim_pose", L("/input/aim/pose")}, {"aim_pose", R("/input/aim/pose")},
-				{"grip_pose", L("/input/grip/pose")}, {"grip_pose", R("/input/grip/pose")}};
-#else
 			return {
 				{"hand_aim_pose", L("/input/aim/pose")},
 				{"hand_aim_pose", R("/input/aim/pose")},
@@ -202,7 +218,6 @@ namespace VR::PadXRActions
 				{"pinch_ready", L(kPinchReadyPath)},
 				{"pinch_ready", R(kPinchReadyPath)},
 			};
-#endif
 		}
 		return {};
 	}
@@ -211,11 +226,7 @@ namespace VR::PadXRActions
 	{
 		if (profile == kTouchProfile)
 		{
-#ifdef VR_PADXR_PLANTED_BAD_PATH
-			const char* touch_system = "/input/menu/clik";
-#else
 			const char* touch_system = "/input/menu/click";
-#endif
 			return {
 				{"system", L(touch_system)},
 				{"menu_select", L("/input/trigger/value")},
@@ -255,10 +266,6 @@ namespace VR::PadXRActions
 		std::vector<Binding> out;
 		out.reserve(core.size() + padxr.size());
 		out.insert(out.end(), core.begin(), core.end());
-#ifdef VR_PADXR_PLANTED_DROP_CORE
-		if (!out.empty())
-			out.pop_back();
-#endif
 		out.insert(out.end(), padxr.begin(), padxr.end());
 		return out;
 	}
@@ -278,9 +285,6 @@ namespace VR::PadXRActions
 			return result;
 
 		result.log = "PadXR: bindings refused for " + std::string(profile) + "; core bindings kept";
-#ifdef VR_PADXR_PLANTED_NO_RETRY
-		return result;
-#else
 		if (submit(core))
 		{
 			result.outcome = SuggestOutcome::CoreOnly;
@@ -291,7 +295,6 @@ namespace VR::PadXRActions
 			result.log = "PadXR: bindings refused for " + std::string(profile) + "; the core's own were refused too";
 		}
 		return result;
-#endif
 	}
 
 	const std::vector<Component>& ProfileComponents(std::string_view profile, int hand)
@@ -359,7 +362,6 @@ namespace VR::PadXRActions
 
 	ActionState ApplyStaleRule(const ActionState& published, std::int64_t age_ms)
 	{
-#ifndef VR_PADXR_PLANTED_NO_STALE
 		if (published.generation != 0 && age_ms > kStaleSnapshotMs)
 		{
 			ActionState neutral;
@@ -367,22 +369,13 @@ namespace VR::PadXRActions
 			neutral.stale = true;
 			return neutral;
 		}
-#endif
 		return published;
 	}
 
 	VRInputSnapshot CoreSnapshotToPublish(const VRInputSnapshot& core, const ActionState& padxr)
 	{
 		VRInputSnapshot out = core;
-#ifdef VR_PADXR_PLANTED_SYSTEM_TO_PAD
-		if (padxr.SystemHeld())
-		{
-			out.hands[VRInputSnapshot::LEFT].thumbstick_click = true;
-			out.hands[VRInputSnapshot::RIGHT].thumbstick_click = true;
-		}
-#else
 		(void)padxr;
-#endif
 		return out;
 	}
 
@@ -409,11 +402,7 @@ namespace VR::PadXRActions
 
 	std::uint32_t EventMachine::Step(bool system_held, bool input_live, bool ui_open, std::int64_t now_ms)
 	{
-#ifdef VR_PADXR_PLANTED_ZERO_HOLD
-		constexpr std::int64_t hold_ms = 0;
-#else
 		constexpr std::int64_t hold_ms = kRecentreHoldMs;
-#endif
 		if (!input_live)
 		{
 			m_phase = Phase::WaitRelease;

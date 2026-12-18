@@ -70,11 +70,7 @@ namespace VR::WristPinch
 		}
 
 		const float d = Length(Sub(hand.thumb_tip, hand.index_tip));
-#ifdef VR_PADXR_PLANTED_PINCH_NO_HYSTERESIS
-		const float open_m = params.pinch_close_m;
-#else
 		const float open_m = std::max(params.pinch_open_m, params.pinch_close_m);
-#endif
 		const bool was = m_pinched;
 		if (m_pinched)
 		{

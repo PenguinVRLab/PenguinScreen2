@@ -318,19 +318,12 @@ namespace VR::VoiceCommand
 	{
 		if (owner.empty())
 			return false;
-#ifdef VR_VOICE_PLANTED_TWO_MIC_OWNERS
-		m_planted_owners.emplace_back(owner);
-		if (m_owner.empty())
-			m_owner = std::string(owner);
-		return true;
-#else
 		if (m_owner.empty())
 		{
 			m_owner = std::string(owner);
 			return true;
 		}
 		return m_owner == owner;
-#endif
 	}
 
 	void MicArbiter::Release(std::string_view owner)
@@ -341,11 +334,6 @@ namespace VR::VoiceCommand
 
 	bool MicArbiter::HeldBy(std::string_view owner) const
 	{
-#ifdef VR_VOICE_PLANTED_TWO_MIC_OWNERS
-		for (const std::string& o : m_planted_owners)
-			if (o == owner)
-				return true;
-#endif
 		return !m_owner.empty() && m_owner == owner;
 	}
 
@@ -391,7 +379,6 @@ namespace VR::VoiceCommand
 	{
 		if (!Pass(m_gates.micFree))
 			return Gate::MicFree;
-#ifndef VR_VOICE_PLANTED_NO_SNAP_GATE
 		if (!Pass(m_gates.notInPlay))
 			return Gate::NotInPlay;
 		switch (c.verb)
@@ -412,10 +399,8 @@ namespace VR::VoiceCommand
 			default:
 				return Gate::Screen;
 		}
-#endif
 		if (c.verb == Verb::Package)
 		{
-#ifndef VR_VOICE_PLANTED_ANY_PACKAGE
 			if (!m_gates.packageList)
 				return Gate::PackageList;
 			const std::vector<std::string> list = m_gates.packageList();
@@ -424,7 +409,6 @@ namespace VR::VoiceCommand
 			});
 			if (!offered)
 				return Gate::PackageList;
-#endif
 		}
 		if (c.verb == Verb::Substitution)
 		{
@@ -458,15 +442,9 @@ namespace VR::VoiceCommand
 
 	bool Engine::NeedsConfirm(const Command& c, float confidence) const
 	{
-#ifdef VR_VOICE_PLANTED_MIDBAND_GOES_OUT
-		(void)c;
-		(void)confidence;
-		return false;
-#else
 		if (c.verb == Verb::Package || c.verb == Verb::Substitution)
 			return true;
 		return confidence < kAcceptFrom;
-#endif
 	}
 
 	void Engine::ExpireIfOld(u64 nowMs)

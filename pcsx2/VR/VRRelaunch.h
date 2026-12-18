@@ -3,10 +3,13 @@
 
 #pragma once
 
+#include <functional>
 #include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
+
+struct VMBootParameters;
 
 namespace VR::Relaunch
 {
@@ -25,6 +28,19 @@ namespace VR::Relaunch
 		std::string elf_override;
 		std::optional<bool> fast_boot;
 	};
+
+	Boot BootFrom(const VMBootParameters& params);
+	Boot WithDiscNow(Boot boot, const std::string& disc_path_now);
+	Boot WithGameStillThere(Boot boot, const std::function<bool(const std::string&)>& exists);
+	bool GameFileIsThere(const std::string& file);
+
+	Boot RestartBoot(bool to_game_list, const std::string& disc_path_now);
+
+	void RecordBoot(const VMBootParameters& params);
+	Boot RecordedBoot();
+	void ForgetRecordedBoot();
+	void OnBootEnded(const VMBootParameters& params, bool succeeded);
+	void OnVMShutdown();
 
 	bool RestartAfterGameClosed(bool armed, bool app_exits);
 	void PendRestartAfterGameCloses(std::string game);

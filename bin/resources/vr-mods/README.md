@@ -69,14 +69,19 @@ SLUS-XXXXX:                       # the folder's serial
     enabled: false                # REQUIRED: true or false; false keeps the entry on file but never applies it
     restart_required: true        # optional (left out: true)
     dependencies: { other-fix: ">=1" }   # optional: mods of this game it needs, npm-style ranges
+    patches: ["Section name"]     # optional: pnach sections of this game (the community patches archive) the entry
+                                  # switches on while it is on, and needs: without them it does not apply. The game's
+                                  # own Patches page still wins (unticked there = off).
+    settings: { eeCycleRate: 1 }  # optional: the EE Cycle Rate it ships with (-3..3), shown in the game's Properties
     netplay:                      # where it may run; REQUIRED on a shipped file (offline only without it)
-      effect: local               # local | respecting | changing (optional)
+      effect: screen_only         # screen_only | respecting | changing (optional)
       runs_in: [offline, lan]     # a non-empty list from offline, lan, online
+      # (the old word for screen_only was `local`: a file that still says it loads the same, with one log note)
       gate: { address: 0x00100008, lan: 0x1, online: 0x2 }   # REQUIRED when runs_in lists one of lan/online
       roles: [host]               # optional: host or joiner; one role REQUIRES gate.role:
       # gate: { ..., role: { pointer: 0x0010000C, offset: 0x4, host: 0x95, joiner: 0x96 } }   (or address:)
       # both_must_run: true       # REQUIRED (true or false) for effect: changing in lan/online; true ships enabled: false
-      # online_approval:          # REQUIRED when runs_in lists online and the effect is not local:
+      # online_approval:          # REQUIRED when runs_in lists online and the effect is not screen_only:
       #   - { service: "the service", by: "its owner, who approved this mod" }
     guards:                       # EE words that must hold before the `ee` words are written
       - { address: 0x00100000, equals: 0x00000000, width: 4 }   # width 1, 2 or 4
@@ -88,6 +93,13 @@ SLUS-XXXXX:                       # the folder's serial
     ee:                           # EE words re-asserted every vsync (like pnach `patch=1`)
       - { address: 0x00100004, value: 0x00000000, original: 0x00000000 }
 ```
+
+A game with no LAN or online play can say so in one file beside its mods, `<SERIAL>/game.yaml` (a property of the
+game, not a mod), holding exactly `network: none`. For such a game the network adapter setting is ignored: every one
+of its mods runs as offline, nothing is held and no "is off: the network adapter is on" line is shown. Any other key
+or value refuses the file (logged) and the game is treated as one with network play. Your own folder may hold one for
+a serial too; it wins over the shipped one. A shipped game marked `network: none` ships no mod whose `runs_in` lists
+`lan` or `online` (a build test checks it).
 
 Every number is hex. With the network adapter off a mod needs `offline`; with it on, `lan` or `online` (the emulator
 cannot tell the two apart at boot, so a mod listing one of them must check the game's own word, named in `gate`).
@@ -103,6 +115,8 @@ SLUS-XXXXX:
   kind: conversion
   version: "1"                    # = the file name's number (some-conversion--v1.yaml)
   enabled: false                  # REQUIRED: switches its fixes (below)
+  name: "Some Conversion 1.0.0"   # required in a shipped file: its VR profile's name and notes, the same
+  notes: "what this entry is"     #   keys as a vr-profiles entry (the game list still shows mod.name)
   mod:                            # whose mod it is (required)
     name: "Some Conversion"       # the game list shows "Some Conversion (v1.0.0)"
     version: "1.0.0"              # the authors' own version, as they write it
@@ -119,6 +133,19 @@ SLUS-XXXXX:
 
 Every number is hex (with or without `0x`). An invalid fix inside an otherwise valid file is skipped with a
 warning naming the file and the reason.
+
+**A CRC selects one conversion.** When a conversion in your folder lists a CRC that a conversion shipped with the
+emulator also lists, yours serves that CRC, whatever the two files are named:
+
+- Your file replaces the shipped one **whole** for that CRC. Nothing of the two is merged: the disc gets exactly the
+  profile your file describes.
+- The shipped file keeps serving every CRC your file does not list (the rule is per disc, not per file). A shipped
+  file left with no CRC of its own is not loaded.
+- It is not an error and makes no load issue. The log says so in one line per shared CRC:
+  `(VR) ProfileDB: <your file> (v<your mod.version>) replaces the built-in <shipped file> (v<its mod.version>) for CRC 3293EB6A.`
+- Two files in your folder that list one CRC are still refused, and so are two shipped files: the second one read
+  (by folder and file name) does not load, and the log says `(VR) ProfileDB: <file>: CRC <crc> is already listed for
+  <SERIAL>.` A conversion that lists a CRC the serial's own VR profile lists is refused the same way.
 
 ## How a `vu1` patch is applied
 

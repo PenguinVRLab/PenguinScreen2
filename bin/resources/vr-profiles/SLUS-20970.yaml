@@ -1,0 +1,24 @@
+# SPDX-FileCopyrightText: 2026 Patrick Carey
+# SPDX-License-Identifier: CC-BY-NC-4.0
+# PenguinScreen2 shipped profile: generated, data only.
+# Copyright (c) 2026 Patrick Carey. Licensed CC BY-NC 4.0 (non-commercial
+# use/share/adapt with attribution); COMMERCIAL RIGHTS RESERVED. This is
+# DATA, not part of the GPL emulator; see LICENSE.md in this folder.
+# To customize: COPY this file into your user profiles folder and edit
+# the copy. A user file for the same serial overrides this one at
+# launch. Do not edit here (read-only in flatpak installs).
+
+SLUS-20970:
+  name: "Rumble Roses"
+  crcs: [0xB95C635E]
+  tier: stereo
+  tiers: [stereo]
+  stereo:
+    separation: 0.012
+    convergence: 30.0
+    uvDraws: screen
+    zDrivenDepth: true
+    scenes:
+      - { when: { address: 0x00330CD2, equals: 0x1, width: 1 }, separation: 0.0, label: menu }
+      - { when: { address: 0x00408FAC, equals: 0x9, width: 1 }, separation: 0.0, label: menu }
+      - { when: { address: 0x003D7D3C, equals: 0xB, width: 1 }, separation: 0.0, label: menu }

@@ -8,6 +8,7 @@
 #include "VR/VRInput.h"
 #include "VR/VRManager.h"
 #include "VR/XRExtensions.h"
+#include "VR/RuntimeClock.h"
 
 #include "common/Assertions.h"
 #include "common/Console.h"
@@ -28,6 +29,8 @@ namespace VR::XRSession
 	namespace
 	{
 		XrInstance s_instance = XR_NULL_HANDLE;
+		std::atomic<RuntimeClock::ConvertFn> s_runtime_clock{nullptr};
+		std::atomic<XrInstance> s_clock_instance{XR_NULL_HANDLE};
 		XrSystemId s_system_id = XR_NULL_SYSTEM_ID;
 		XrSession s_session = XR_NULL_HANDLE;
 		XrSpace s_space = XR_NULL_HANDLE;
@@ -197,6 +200,9 @@ namespace VR::XRSession
 		bool has_hand_tracking = false;
 		bool has_frame_controller = false;
 		bool has_hand_interaction = false;
+		bool has_runtime_clock = false;
+		bool has_color_scale_bias = false;
+		s_runtime_clock.store(nullptr, std::memory_order_release);
 		XRInput::SetFrameControllerExtensionEnabled(false);
 		XRInput::SetHandInteractionExtensionEnabled(false);
 		{
@@ -220,6 +226,10 @@ namespace VR::XRSession
 							has_frame_controller = true;
 						else if (std::strcmp(p.extensionName, XR_EXT_HAND_INTERACTION_EXTENSION_NAME) == 0)
 							has_hand_interaction = true;
+						else if (std::strcmp(p.extensionName, XRExtensions::kRuntimeClock) == 0)
+							has_runtime_clock = true;
+						else if (std::strcmp(p.extensionName, XR_KHR_COMPOSITION_LAYER_COLOR_SCALE_BIAS_EXTENSION_NAME) == 0)
+							has_color_scale_bias = true;
 					}
 				}
 			}
@@ -242,6 +252,8 @@ namespace VR::XRSession
 		offered.hand_tracking = has_hand_tracking;
 		offered.frame_controller = has_frame_controller;
 		offered.hand_interaction = has_hand_interaction;
+		offered.runtime_clock = has_runtime_clock;
+		offered.color_scale_bias = has_color_scale_bias;
 		const std::vector<const char*> enabled_extensions = XRExtensions::ToEnable(offered);
 		ici.enabledExtensionCount = static_cast<u32>(enabled_extensions.size());
 		ici.enabledExtensionNames = enabled_extensions.data();
@@ -251,6 +263,8 @@ namespace VR::XRSession
 							   "");
 		Console.WriteLn("(VR) Cylinder composition layers: %s.",
 			s_cylinder_supported ? "supported (curved screen available)" : "not offered by the runtime");
+		Console.WriteLn("(VR) Colour scale layers: %s.", has_color_scale_bias ?
+			"enabled (the snap turn's fade)" : "not offered by the runtime (snap turn steps without a fade)");
 #endif
 
 		XrResult res = xrCreateInstance(&ici, &s_instance);
@@ -275,6 +289,17 @@ namespace VR::XRSession
 		Console.WriteLn("(VR) Hand interaction profile: %s.",
 			has_hand_interaction ? "XR_EXT_hand_interaction enabled (pinch value + aim)" :
 								   "not offered by the runtime");
+		if (has_runtime_clock)
+		{
+			RuntimeClock::ConvertFn fn = nullptr;
+			s_clock_instance.store(s_instance, std::memory_order_relaxed);
+			if (XR_SUCCEEDED(xrGetInstanceProcAddr(s_instance, PredictGuard::kClockFunction,
+					reinterpret_cast<PFN_xrVoidFunction*>(&fn))))
+				s_runtime_clock.store(fn, std::memory_order_release);
+		}
+		Console.WriteLn("(VR) Runtime clock conversion: %s%s.",
+			s_runtime_clock.load(std::memory_order_acquire) ? PredictGuard::kClockExtension : "not offered by the runtime",
+			s_runtime_clock.load(std::memory_order_acquire) ? " enabled" : "");
 		Console.WriteLn("(VR) Steam Frame controller profile: %s.",
 			has_frame_controller ? "XR_VALVE_frame_controller_interaction enabled (provisional mapping)" :
 								   "not offered by the runtime");
@@ -370,6 +395,7 @@ namespace VR::XRSession
 			{
 				Console.Warning("(VR) xrDestroyInstance threw during teardown — continuing.");
 			}
+			s_runtime_clock.store(nullptr, std::memory_order_release);
 			s_instance = XR_NULL_HANDLE;
 		}
 
@@ -404,6 +430,17 @@ namespace VR::XRSession
 	bool HasInstance()
 	{
 		return s_instance != XR_NULL_HANDLE;
+	}
+
+	bool HasRuntimeClock()
+	{
+		return s_runtime_clock.load(std::memory_order_acquire) != nullptr;
+	}
+
+	XrTime RuntimeClockNow()
+	{
+		const RuntimeClock::ConvertFn fn = s_runtime_clock.load(std::memory_order_acquire);
+		return RuntimeClock::Now(s_clock_instance.load(std::memory_order_relaxed), fn);
 	}
 
 	XrInstance GetInstance()
@@ -819,6 +856,7 @@ namespace VR::XRSession
 		XRInput::SetHandInteractionExtensionEnabled(false);
 		s_session = XR_NULL_HANDLE;
 		s_space = XR_NULL_HANDLE;
+		s_runtime_clock.store(nullptr, std::memory_order_release);
 		s_instance = XR_NULL_HANDLE;
 		s_system_id = XR_NULL_SYSTEM_ID;
 		s_session_state = XR_SESSION_STATE_UNKNOWN;

@@ -4,6 +4,7 @@
 #include "ImGui/ImGuiManager.h"
 #include "Input/InputManager.h"
 #include "Input/InputSource.h"
+#include "Input/PortClaims.h"
 #include "SIO/Pad/Pad.h"
 #include "SIO/Sio.h"
 #include "USB/USB.h"
@@ -16,6 +17,17 @@
 #include "common/Timer.h"
 
 #include "IconsPromptFont.h"
+
+#ifdef ENABLE_VR
+#include "ImGui/FullscreenUI.h"
+#include "MTGS.h"
+#include "VR/PadXR.h"
+#include "VR/PadXRHeadsetPad.h"
+#include "VR/QuickMenuPad.h"
+#include "VR/VRInput.h"
+#include "Input/VRInputSource.h"
+#include "VR/XRSession.h"
+#endif
 
 #include "fmt/format.h"
 
@@ -114,6 +126,127 @@ static std::mutex m_event_intercept_mutex;
 static InputInterceptHook::Callback m_event_intercept_callback;
 
 static std::array<std::unique_ptr<InputSource>, static_cast<u32>(InputSourceType::Count)> s_input_sources;
+
+#ifdef ENABLE_VR
+static VR::QuickMenuPad::ChordWatcher s_quick_menu_chord;
+static Common::Timer::Value s_quick_menu_chord_last = 0;
+
+namespace
+{
+	struct HeadsetPadMenuSink final : VR::PadXR::HeadsetPad::MenuSink
+	{
+		void Button(u32 pad_id, GenericInputBinding key, bool down) override
+		{
+			ImGuiManager::ProcessGenericInputEvent(key, InputLayout::Xbox, down ? 1.0f : 0.0f, pad_id);
+		}
+		void Stick(u32 pad_id, GenericInputBinding negative, GenericInputBinding positive, float value) override
+		{
+			ImGuiManager::ProcessGenericAxisEvent(negative, positive, InputLayout::Xbox, value, pad_id);
+		}
+	};
+}
+static VR::PadXR::HeadsetPad::MenuFeed s_headset_pad_menu;
+
+static std::unordered_map<u32, u32> s_vr_device_ports;
+static VR::PadXR::MenuHeld s_vr_menu_held;
+static u32 VRDevicePorts(u32 controller_id)
+{
+	const auto it = s_vr_device_ports.find(controller_id);
+	return it != s_vr_device_ports.end() ? it->second : 0u;
+}
+static std::unordered_set<u32> s_vr_connected_devices;
+static std::unordered_set<u32> s_vr_chord_pads;
+static std::optional<u32> VRControllerIdOf(std::string_view identifier)
+{
+	const size_t dash = identifier.rfind('-');
+	if (dash == std::string_view::npos)
+		return std::nullopt;
+	const std::optional<InputSourceType> type = InputManager::ParseInputSourceString(identifier.substr(0, dash));
+	if (type.has_value() && *type == InputSourceType::VR)
+	{
+		for (u32 i = 0; i < 256u; i++)
+		{
+			const std::string id = VRInputSource::DeviceIdForIndex(i);
+			if (id == "?")
+				break;
+			if (VRInputSource::DeviceName(id) == identifier)
+				return (static_cast<u32>(InputSourceType::VR) << 8) | i;
+		}
+		return std::nullopt;
+	}
+	const std::optional<u32> index = StringUtil::FromChars<u32>(identifier.substr(dash + 1));
+	if (!type.has_value() || !index.has_value() || *index > 0xFFu)
+		return std::nullopt;
+	return (static_cast<u32>(*type) << 8) | *index;
+}
+static bool VRIsGamepadSource(u32 controller_id)
+{
+	const InputSourceType type = static_cast<InputSourceType>(controller_id >> 8);
+#ifdef _WIN32
+	if (type == InputSourceType::DInput || type == InputSourceType::XInput)
+		return true;
+#endif
+	return type == InputSourceType::SDL;
+}
+static bool VRLonePad(u32 controller_id)
+{
+	std::vector<VR::PadXR::ConnectedDevice> connected;
+	connected.reserve(s_vr_connected_devices.size());
+	for (const u32 id : s_vr_connected_devices)
+		connected.push_back(VR::PadXR::ConnectedDevice{id, VRDevicePorts(id), VRIsGamepadSource(id)});
+	bool other_seat_live = false;
+	for (int seat = 1; seat < VR::SeatInput::kSeatSlots; seat++)
+		other_seat_live = other_seat_live || VR::GetInputSnapshot(seat).generation != 0;
+	VR::PadXR::HeadsetPad::Pad p1_pad;
+	const bool p1_headset_pad = VR::PadXR::HeadsetPad::Get(VR::PadXR::kUiSeat, &p1_pad);
+	return VR::PadXR::IsLonePad(controller_id, connected, other_seat_live, p1_headset_pad);
+}
+static constexpr u32 kVRNoEventDevice = 0xFFFFFFFFu;
+static u32 s_vr_event_device = kVRNoEventDevice;
+static bool VRMenuHotkeyRefused()
+{
+	const u32 id = s_vr_event_device;
+	if (id == kVRNoEventDevice)
+		return false;
+	const bool pad = VRIsGamepadSource(id);
+	return VR::PadXR::MenuHotkeyRefused(pad, VR::XRSession::IsSessionRunning(), VR::PadXR::UiOwnsInput(), VRDevicePorts(id),
+		pad && VRLonePad(id));
+}
+static const VR::PadXR::MenuHeld::Takes s_vr_menu_takes = [](u32 controller_id) {
+	return VR::PadXR::MenuTakesDevice(VRDevicePorts(controller_id), VRLonePad(controller_id));
+};
+static std::optional<float> VRMenuValue(u32 controller_id, u32 what, float value)
+{
+	return s_vr_menu_held.Value(controller_id, what, value, s_vr_menu_takes);
+}
+static void VRMenuRelease(u32 controller_id, u32 key, bool in_menus)
+{
+	using VR::PadXR::MenuHeld;
+	if (key == static_cast<u32>(GenericInputBinding::Select) || key == static_cast<u32>(GenericInputBinding::DPadDown))
+		s_quick_menu_chord.SetButton(controller_id,
+			key == static_cast<u32>(GenericInputBinding::Select) ? VR::QuickMenuPad::ChordButton::Select : VR::QuickMenuPad::ChordButton::Down,
+			false);
+	if (!in_menus)
+		return;
+	InputSource* const sdl = s_input_sources[static_cast<u32>(InputSourceType::SDL)].get();
+	const InputLayout layout = sdl ? sdl->GetControllerLayout(controller_id & 0xFFu) : InputLayout::Unknown;
+	if (key & MenuHeld::kAxisTag)
+		ImGuiManager::ProcessGenericAxisEvent(static_cast<GenericInputBinding>((key >> 8) & 0xFFu),
+			static_cast<GenericInputBinding>(key & 0xFFu), layout, 0.0f, controller_id);
+	else
+		ImGuiManager::ProcessGenericInputEvent(static_cast<GenericInputBinding>(key), layout, 0.0f, controller_id);
+}
+static void VRNoteDeviceBindings(const std::vector<std::string>& bindings, u32 pad_index)
+{
+	if (pad_index >= 32)
+		return;
+	for (const std::string& b : bindings)
+		for (const std::string_view part : InputManager::SplitChord(b))
+			if (const std::optional<InputBindingKey> k = InputManager::ParseInputBindingKey(part);
+				k.has_value() && (k->source_subtype == InputSubclass::ControllerButton || k->source_subtype == InputSubclass::ControllerAxis))
+				s_vr_device_ports[(static_cast<u32>(k->source_type) << 8) | k->source_index] |= 1u << pad_index;
+}
+#endif
 
 #ifdef ENABLE_VR
 static std::mutex s_vr_binding_overlay_mutex;
@@ -809,6 +942,18 @@ void InputManager::AddHotkeyBindings(SettingsInterface& si, bool is_profile)
 			if (bindings.empty())
 				continue;
 
+#ifdef ENABLE_VR
+			if (std::string_view(hotkey->name) == "OpenPauseMenu" || std::string_view(hotkey->name) == "OpenVRQuickMenu")
+			{
+				AddBindings(bindings, InputButtonEventHandler{[handler = hotkey->handler](s32 pressed) {
+								if (VRMenuHotkeyRefused())
+									return;
+								handler(pressed);
+							}},
+					InputBindingInfo::Type::Button, si, "Hotkeys", hotkey->name, is_profile);
+				continue;
+			}
+#endif
 			AddBindings(bindings, InputButtonEventHandler{hotkey->handler}, InputBindingInfo::Type::Button, si, "Hotkeys", hotkey->name, is_profile);
 		}
 	}
@@ -832,6 +977,8 @@ void InputManager::AddPadBindings(SettingsInterface& si, u32 pad_index, bool is_
 	const Pad::ControllerInfo* cinfo = Pad::GetControllerInfo(type);
 	pxAssert(cinfo);
 
+	const bool claimed = PortClaims::IsPadClaimed(pad_index);
+
 	for (const InputBindingInfo& bi : cinfo->bindings)
 	{
 		switch (bi.bind_type)
@@ -844,7 +991,7 @@ void InputManager::AddPadBindings(SettingsInterface& si, u32 pad_index, bool is_
 #ifdef ENABLE_VR
 				{
 					const std::vector<std::string> vr_bindings(GetVRBindingOverlay(section, bi.name));
-					if (!vr_bindings.empty())
+					if (!vr_bindings.empty() && !claimed)
 					{
 						const float sensitivity = si.GetFloatValue(section.c_str(), fmt::format("{}Scale", bi.name).c_str(), 1.0f);
 						const float deadzone = si.GetFloatValue(section.c_str(), fmt::format("{}Deadzone", bi.name).c_str(), 0.0f);
@@ -853,18 +1000,25 @@ void InputManager::AddPadBindings(SettingsInterface& si, u32 pad_index, bool is_
 								Pad::SetControllerState(pad_index, bind_index, ApplySingleBindingScale(sensitivity, deadzone, value));
 							}},
 							bi.bind_type, si, section.c_str(), bi.name, is_profile);
+						VRNoteDeviceBindings(vr_bindings, pad_index);
 					}
 				}
+#endif
+#ifdef ENABLE_VR
+				VRNoteDeviceBindings(bindings, pad_index);
 #endif
 				if (!bindings.empty())
 				{
 					const float sensitivity = si.GetFloatValue(section.c_str(), fmt::format("{}Scale", bi.name).c_str(), 1.0f);
 					const float deadzone = si.GetFloatValue(section.c_str(), fmt::format("{}Deadzone", bi.name).c_str(), 0.0f);
-					AddBindings(
-						bindings, InputAxisEventHandler{[pad_index, bind_index = bi.bind_index, sensitivity, deadzone](InputBindingKey key, float value) {
-							Pad::SetControllerState(pad_index, bind_index, ApplySingleBindingScale(sensitivity, deadzone, value));
-						}},
-						bi.bind_type, si, section.c_str(), bi.name, is_profile);
+					if (!claimed)
+					{
+						AddBindings(
+							bindings, InputAxisEventHandler{[pad_index, bind_index = bi.bind_index, sensitivity, deadzone](InputBindingKey key, float value) {
+								Pad::SetControllerState(pad_index, bind_index, ApplySingleBindingScale(sensitivity, deadzone, value));
+							}},
+							bi.bind_type, si, section.c_str(), bi.name, is_profile);
+					}
 
 					if (bi.generic_mapping != GenericInputBinding::Unknown)
 					{
@@ -897,6 +1051,9 @@ void InputManager::AddPadBindings(SettingsInterface& si, u32 pad_index, bool is_
 				break;
 		}
 	}
+
+	if (claimed)
+		return;
 
 	for (u32 macro_button_index = 0; macro_button_index < Pad::NUM_MACRO_BUTTONS_PER_CONTROLLER; macro_button_index++)
 	{
@@ -948,6 +1105,9 @@ void InputManager::AddPadBindings(SettingsInterface& si, u32 pad_index, bool is_
 
 void InputManager::AddUSBBindings(SettingsInterface& si, u32 port, bool is_profile)
 {
+	if (PortClaims::IsUSBPortClaimed(port))
+		return;
+
 	const std::string device(USB::GetConfigDevice(si, port));
 	if (device.empty() || device == "None")
 		return;
@@ -1074,6 +1234,14 @@ bool InputManager::InvokeEvents(InputBindingKey key, float value, GenericInputBi
 
 bool InputManager::ProcessEvent(InputBindingKey key, float value, bool skip_button_handlers)
 {
+#ifdef ENABLE_VR
+	struct VREventDevice
+	{
+		u32 prev;
+		explicit VREventDevice(u32 id) : prev(s_vr_event_device) { s_vr_event_device = id; }
+		~VREventDevice() { s_vr_event_device = prev; }
+	} vr_event_device((static_cast<u32>(key.source_type) << 8) | key.source_index);
+#endif
 	const InputBindingKey masked_key = key.MaskDirection();
 	const auto range = s_binding_map.equal_range(masked_key);
 	if (range.first == s_binding_map.end())
@@ -1243,8 +1411,22 @@ bool InputManager::PreprocessEvent(InputBindingKey key, float value, GenericInpu
 		if (resolved != GenericInputBinding::Unknown)
 		{
 			const u32 controller_id = (static_cast<u32>(key.source_type) << 8) | key.source_index;
+#ifdef ENABLE_VR
+			const std::optional<float> menu_value = VRMenuValue(controller_id, static_cast<u32>(resolved), value);
+			if (resolved == GenericInputBinding::Select || resolved == GenericInputBinding::DPadDown)
+			{
+				const bool down = menu_value.value_or(0.0f) > 0.0f &&
+								  VR::PadXR::MenuOpensFromDevice(VRDevicePorts(controller_id), VRLonePad(controller_id));
+				s_quick_menu_chord.SetButton(controller_id,
+					resolved == GenericInputBinding::Select ? VR::QuickMenuPad::ChordButton::Select : VR::QuickMenuPad::ChordButton::Down, down);
+				if (down)
+					s_vr_chord_pads.insert(controller_id);
+			}
+#else
+			const std::optional<float> menu_value = value;
+#endif
 			const InputLayout layout = s_input_sources[static_cast<u32>(InputSourceType::SDL)]->GetControllerLayout(key.source_index);
-			if (ImGuiManager::ProcessGenericInputEvent(resolved, layout, value, controller_id) && value != 0.0f)
+			if (menu_value.has_value() && ImGuiManager::ProcessGenericInputEvent(resolved, layout, *menu_value, controller_id) && *menu_value != 0.0f)
 				return true;
 		}
 	}
@@ -1256,8 +1438,15 @@ bool InputManager::PreprocessEvent(InputBindingKey key, float value, GenericInpu
 		if (neg != GenericInputBinding::Unknown || pos != GenericInputBinding::Unknown)
 		{
 			const u32 controller_id = (static_cast<u32>(key.source_type) << 8) | key.source_index;
+#ifdef ENABLE_VR
+			const std::optional<float> menu_value =
+				VRMenuValue(controller_id, VR::PadXR::MenuHeld::AxisKey(static_cast<u32>(neg), static_cast<u32>(pos)), value);
+#else
+			const std::optional<float> menu_value = value;
+#endif
 			const InputLayout layout = s_input_sources[static_cast<u32>(InputSourceType::SDL)]->GetControllerLayout(key.source_index);
-			ImGuiManager::ProcessGenericAxisEvent(neg, pos, layout, value, controller_id);
+			if (menu_value.has_value())
+				ImGuiManager::ProcessGenericAxisEvent(neg, pos, layout, *menu_value, controller_id);
 		}
 	}
 
@@ -1348,6 +1537,10 @@ void InputManager::UpdatePointerRelativeDelta(u32 index, InputPointerAxis axis, 
 
 void InputManager::OnInputDeviceConnected(const std::string_view identifier, const std::string_view device_name)
 {
+#ifdef ENABLE_VR
+	if (const std::optional<u32> id = VRControllerIdOf(identifier); id.has_value())
+		s_vr_connected_devices.insert(*id);
+#endif
 	if (VMManager::HasValidVM())
 		USB::InputDeviceConnected(identifier);
 
@@ -1356,6 +1549,9 @@ void InputManager::OnInputDeviceConnected(const std::string_view identifier, con
 
 void InputManager::OnInputDeviceDisconnected(const InputBindingKey key, const std::string_view identifier)
 {
+#ifdef ENABLE_VR
+	s_vr_connected_devices.erase((static_cast<u32>(key.source_type) << 8) | key.source_index);
+#endif
 	if (VMManager::HasValidVM())
 		USB::InputDeviceDisconnected(identifier);
 
@@ -1369,6 +1565,12 @@ void InputManager::SetUSBVibrationIntensity(u32 port, float large_or_single_moto
 
 void InputManager::SetPadVibrationIntensity(u32 pad_index, float large_or_single_motor_intensity, float small_motor_intensity)
 {
+	if (PortClaims::IsPadClaimed(pad_index))
+		return;
+
+#ifdef ENABLE_VR
+	VR::PadXR::GameRumble(pad_index, large_or_single_motor_intensity, small_motor_intensity);
+#endif
 	for (PadVibrationBinding& pad : s_pad_vibration_array)
 	{
 		if (pad.pad_index != pad_index)
@@ -1415,6 +1617,9 @@ void InputManager::SetPadVibrationIntensity(u32 pad_index, float large_or_single
 
 void InputManager::PauseVibration()
 {
+#ifdef ENABLE_VR
+	VR::PadXR::PauseRumble();
+#endif
 	for (PadVibrationBinding& binding : s_pad_vibration_array)
 	{
 		for (u32 motor_index = 0; motor_index < MAX_MOTORS_PER_PAD; motor_index++)
@@ -1516,6 +1721,9 @@ void InputManager::ReloadBindings(SettingsInterface& si, SettingsInterface& bind
 	s_pointer_move_callbacks.clear();
 	s_controller_button_generic_map.clear();
 	s_controller_axis_generic_map.clear();
+#ifdef ENABLE_VR
+	s_vr_device_ports.clear();
+#endif
 
 	AddHotkeyBindings(hotkey_binding_si, is_hotkey_profile);
 
@@ -1599,6 +1807,48 @@ void InputManager::PollSources()
 
 	if (VMManager::GetState() == VMState::Running && !s_pad_vibration_array.empty())
 		UpdateContinuedVibration();
+
+#ifdef ENABLE_VR
+	{
+		const Common::Timer::Value now = Common::Timer::GetCurrentValue();
+		const float dt = (s_quick_menu_chord_last != 0) ? static_cast<float>(Common::Timer::ConvertValueToSeconds(now - s_quick_menu_chord_last)) : 0.0f;
+		s_quick_menu_chord_last = now;
+		s_vr_menu_held.ReleaseRefused(s_vr_menu_takes, VRMenuRelease);
+		VR::PadXR::HeadsetPad::FeedChord(s_quick_menu_chord);
+		VR::PadXR::HeadsetPadObserveUi();
+		for (auto it = s_vr_chord_pads.begin(); it != s_vr_chord_pads.end();)
+		{
+			if (!VR::PadXR::MenuOpensFromDevice(VRDevicePorts(*it), VRLonePad(*it)))
+			{
+				s_quick_menu_chord.SetButton(*it, VR::QuickMenuPad::ChordButton::Select, false);
+				s_quick_menu_chord.SetButton(*it, VR::QuickMenuPad::ChordButton::Down, false);
+				it = s_vr_chord_pads.erase(it);
+			}
+			else
+				++it;
+		}
+		if (s_quick_menu_chord.Tick(dt))
+		{
+			for (const u32 pad : s_quick_menu_chord.FiredPads())
+			{
+				InputLayout layout = InputLayout::Xbox;
+				if (pad < VR::PadXR::HeadsetPad::ChordPadId(0) && s_input_sources[static_cast<u32>(InputSourceType::SDL)])
+					layout = s_input_sources[static_cast<u32>(InputSourceType::SDL)]->GetControllerLayout(pad & 0xffu);
+				ImGuiManager::ProcessGenericInputEvent(GenericInputBinding::DPadDown, layout, 0.0f, pad);
+				ImGuiManager::ProcessGenericInputEvent(GenericInputBinding::Select, layout, 0.0f, pad);
+			}
+			if (VR::QuickMenuPad::PressActs(VR::XRSession::IsSessionRunning(), VMManager::HasValidVM()))
+			{
+				Console.WriteLn("(VR) Quick menu chord (Select+Down held 1 s) fired: toggling the quick menu.");
+				MTGS::RunOnGSThread([]() { FullscreenUI::ToggleVRQuickMenu(); });
+			}
+			else
+				Console.WriteLn("(VR) Quick menu chord (Select+Down held 1 s) fired: ignored (no game running).");
+		}
+		HeadsetPadMenuSink menu_sink;
+		s_headset_pad_menu.Feed(menu_sink);
+	}
+#endif
 }
 
 

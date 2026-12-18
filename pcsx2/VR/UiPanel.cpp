@@ -114,11 +114,7 @@ namespace VR::UiPanel
 	float TextHeightDeg(const Panel& p, float font_px)
 	{
 		const float deg_per_px = VerticalDeg(p) / static_cast<float>(kTextureHeight);
-#ifdef VR_UIPANEL_PLANTED_NOSCALE
-		return font_px * deg_per_px;
-#else
 		return font_px * p.ui_scale * deg_per_px;
-#endif
 	}
 
 	bool ComeBackTick(ComeBack& cb, const YawPitch& head, float panel_yaw_rad, float dt_s, const Settings& st)
@@ -181,12 +177,8 @@ namespace VR::UiPanel
 
 	void RequestReplace(State& s)
 	{
-#ifndef VR_UIPANEL_PLANTED_NO_REPLACE
 		if (s.open && s.placed)
 			s.replace_pending = true;
-#else
-		(void)s;
-#endif
 	}
 
 	void SetOwnsInputAt(bool owns, double now_s)
@@ -197,19 +189,9 @@ namespace VR::UiPanel
 
 	bool OwnsInputAt(double now_s)
 	{
-#ifdef VR_UIPANEL_PLANTED_NO_OWNER
-		(void)now_s;
-		return false;
-#else
 		if (!s_owns_input.load(std::memory_order_acquire))
 			return false;
-#ifdef VR_UIPANEL_PLANTED_MASK_NEVER_LAPSES
-		(void)now_s;
-		return true;
-#else
 		return (now_s - s_owns_input_at.load(std::memory_order_relaxed)) <= kOwnsInputStaleSeconds;
-#endif
-#endif
 	}
 
 	void SetOwnsInput(bool owns) { SetOwnsInputAt(owns, NowSeconds()); }
@@ -222,9 +204,6 @@ namespace VR::UiPanel
 		{
 			r.recentre = true;
 			r.replace_panel = ui_open;
-#ifdef VR_UIPANEL_PLANTED_LONGHOLD_CLOSES
-			r.close_ui = ui_open;
-#endif
 		}
 		if (events & (kEventMenuOpen | kEventMenuClose))
 		{
@@ -238,14 +217,6 @@ namespace VR::UiPanel
 
 	void NavTick(NavState& st, const NavInput& in, std::vector<NavEdge>& out)
 	{
-#ifdef VR_UIPANEL_PLANTED_NAV_LEVEL
-		if (in.select)
-			out.push_back({NavKey::Select, true});
-		if (in.back)
-			out.push_back({NavKey::Back, true});
-		st.select = in.select;
-		st.back = in.back;
-#else
 		if (in.select != st.select)
 		{
 			st.select = in.select;
@@ -256,7 +227,6 @@ namespace VR::UiPanel
 			st.back = in.back;
 			out.push_back({NavKey::Back, in.back});
 		}
-#endif
 		const float ax = std::fabs(in.x), ay = std::fabs(in.y);
 		int want = st.dir;
 		if (!(ax >= kNavOff) && !(ay >= kNavOff))
@@ -318,12 +288,7 @@ namespace VR::UiPanel
 
 	bool StripVisible(bool strip_enabled, bool message_live)
 	{
-#ifdef VR_UIPANEL_PLANTED_STRIPALWAYS
-		(void)message_live;
-		return strip_enabled;
-#else
 		return strip_enabled && message_live;
-#endif
 	}
 
 	void PostOsdMessage(std::string_view key, float duration_s)
@@ -373,21 +338,7 @@ namespace VR::UiPanel
 	LayerPlan PlanLayers(const LayerRequest& rq, std::uint32_t capacity)
 	{
 		LayerPlan p;
-#ifdef VR_UIPANEL_PLANTED_NODROP
-		(void)capacity;
-		p.screens = rq.screens;
-		p.levers = rq.levers;
-		p.member_panels = rq.member_panels;
-		p.hands = rq.hands;
 		p.panel = rq.panel;
-		p.strip = rq.strip;
-		return p;
-#else
-#ifdef VR_UIPANEL_PLANTED_NOLAYER
-		p.panel = false;
-#else
-		p.panel = rq.panel;
-#endif
 		std::uint32_t left = capacity;
 		if (p.panel)
 			left = (left > 0) ? left - 1 : 0;
@@ -404,7 +355,6 @@ namespace VR::UiPanel
 		left -= p.levers;
 		p.strip = rq.strip && left > 0;
 		return p;
-#endif
 	}
 
 	void TestPattern(std::vector<std::uint32_t>& out)

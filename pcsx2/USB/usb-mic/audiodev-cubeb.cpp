@@ -3,6 +3,9 @@
 
 #include "USB/usb-mic/audiodev-cubeb.h"
 #include "USB/USB.h"
+#ifdef ENABLE_VR
+#include "VR/VoiceMic.h"
+#endif
 #include "Host.h"
 #include "common/Assertions.h"
 #include "common/Console.h"

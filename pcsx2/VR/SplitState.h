@@ -5,15 +5,22 @@
 
 #include "common/Pcsx2Defs.h"
 
+struct sk_layout_rows;
+namespace VR::ProfileDB
+{
+	struct SplitParams;
+}
+
 namespace VR::SplitState
 {
 	struct Snapshot
 	{
 		bool split_active = false;
-		float rect_x[2] = {0.0f, 0.0f};
-		float rect_y[2] = {0.0f, 0.0f};
-		float rect_w[2] = {1.0f, 1.0f};
-		float rect_h[2] = {1.0f, 1.0f};
+		u8 views = 2;
+		float rect_x[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+		float rect_y[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+		float rect_w[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+		float rect_h[4] = {1.0f, 1.0f, 1.0f, 1.0f};
 		u8 local_view = 0;
 		u8 local_pad_port = 0;
 		u8 mode = 0;
@@ -27,6 +34,9 @@ namespace VR::SplitState
 	void InvalidateMemo();
 
 	Snapshot Get();
+
+	Snapshot SnapshotFor(const ProfileDB::SplitParams& sp, int row);
+	bool RowsOf(const ProfileDB::SplitParams& sp, sk_layout_rows* out);
 
 	bool Active();
 

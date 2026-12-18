@@ -18,6 +18,9 @@
 #include "SPU2/spu2.h"
 
 #include "common/Console.h"
+#ifdef ENABLE_VR
+#include "VR/SeatAudio.h"
+#endif
 
 s16 spu2regs[0x010000 / sizeof(s16)];
 s16 _spu2mem[0x200000 / sizeof(s16)];
@@ -1448,6 +1451,11 @@ void StartVoices(int core, u32 value)
 			continue;
 
 		Cores[core].Voices[vc].Start();
+
+#ifdef ENABLE_VR
+		VR::SeatAudio::OnKeyOn(core, static_cast<int>(vc), Cores[core].Voices[vc].StartA,
+			Cores[core].Voices[vc].Volume.Left.Reg_VOL, Cores[core].Voices[vc].Volume.Right.Reg_VOL);
+#endif
 
 		if (IsDevBuild)
 		{

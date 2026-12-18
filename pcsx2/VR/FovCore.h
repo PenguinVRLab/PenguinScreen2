@@ -46,11 +46,23 @@ namespace VR
 			bool screen_unknown = false;
 			float readback = 0.0f;
 			bool has_readback = false;
+			int rates_written = 0;
+			float rate_scale = 0.0f;
+			float rate_scale_min = 0.0f;
+			float rate_scale_max = 0.0f;
+			int rates_skipped = 0;
+			u32 rate_skipped_address = 0;
+			float rate_skipped_value = 0.0f;
+			bool rate_skipped_earlier = false;
 		};
 
 		Status Step(const ProfileDB::FovProfile& fov, const Inputs& in, MemoryInterface& mem);
 
 		void Forget();
+
+		int HandBackForSave(MemoryInterface& mem);
+
+		int ReapplyAfterSave(MemoryInterface& mem);
 
 		float EffectiveDeg() const { return m_effective_deg; }
 
@@ -62,7 +74,21 @@ namespace VR
 			ProfileDB::CameraEncoding encoding = ProfileDB::CameraEncoding::F32;
 			float game_value = 0.0f;
 			float last_written = 0.0f;
+			struct Rate
+			{
+				u32 address = 0;
+				float stock = 0.0f;
+				float last_written = 0.0f;
+				bool saved = false;
+				bool skipped = false;
+			};
+			std::vector<Rate> rates;
+			bool saved = false;
+			float saved_readback = 0.0f;
 		};
+
+		static int HandBackHold(Hold& h, MemoryInterface& mem);
+		static int ReapplyHold(Hold& h, MemoryInterface& mem);
 
 		std::optional<u32> ResolveLever(const ProfileDB::FovLever& lever, MemoryInterface& mem) const;
 		void RestoreLever(size_t index, MemoryInterface& mem, bool vm_running, Status& st);

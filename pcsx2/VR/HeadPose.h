@@ -30,8 +30,4 @@ namespace VR::HeadPose
 	constexpr int kStalePoseMs = 1500;
 
 	Snapshot Get();
-
-	void AdvanceClockForTest(s64 milliseconds);
-	void ResetForTest();
-
 }

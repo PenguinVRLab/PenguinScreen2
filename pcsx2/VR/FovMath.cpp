@@ -72,6 +72,21 @@ namespace VR::FovMath
 					}
 					sum_k += static_cast<double>(constant) * static_cast<double>(t);
 					break;
+				case ProfileDB::FovModel::Degrees:
+					sum_k += static_cast<double>(constant) / static_cast<double>(deg);
+					break;
+				case ProfileDB::FovModel::Angle:
+				{
+					const float tc = (constant > 0.0f && constant < 180.0f) ? HalfTan(constant) : 0.0f;
+					if (!(tc > 0.0f))
+					{
+						if (why)
+							*why = "a calibration pair's constant is not an angle in (0, 180) degrees, which the angle model needs";
+						return false;
+					}
+					sum_k += static_cast<double>(t) / static_cast<double>(tc);
+					break;
+				}
 			}
 		}
 
@@ -124,6 +139,20 @@ namespace VR::FovMath
 					return Nan();
 				return RadToDeg(2.0f * std::atan(t));
 			}
+			case ProfileDB::FovModel::Degrees:
+			{
+				const float d = constant / cal.k;
+				return (d > 0.0f && std::isfinite(d)) ? d : Nan();
+			}
+			case ProfileDB::FovModel::Angle:
+			{
+				if (!(constant > 0.0f) || !(constant < 180.0f))
+					return Nan();
+				const float t = cal.k * HalfTan(constant);
+				if (!(t > 0.0f) || !std::isfinite(t))
+					return Nan();
+				return RadToDeg(2.0f * std::atan(t));
+			}
 		}
 		return Nan();
 	}
@@ -145,8 +174,56 @@ namespace VR::FovMath
 				return cal.k * t;
 			case ProfileDB::FovModel::InvTan:
 				return cal.k / t;
+			case ProfileDB::FovModel::Degrees:
+				return cal.k * deg;
+			case ProfileDB::FovModel::Angle:
+				return RadToDeg(2.0f * std::atan(t / cal.k));
 		}
 		return Nan();
+	}
+
+	float ClampToMeasuredDeg(const ProfileDB::FovCalibration& cal, float deg, MeasuredHold hold)
+	{
+		if (!std::isfinite(deg))
+			return deg;
+		float lo = std::numeric_limits<float>::infinity();
+		float hi = -std::numeric_limits<float>::infinity();
+		for (const auto& pr : cal.pairs)
+		{
+			if (!std::isfinite(pr.second))
+				continue;
+			lo = std::min(lo, pr.second);
+			hi = std::max(hi, pr.second);
+		}
+		if (!(lo <= hi))
+			return deg;
+		if (hold.narrow)
+			deg = std::max(deg, std::min(kHoldNarrowestDeg, lo));
+		if (hold.wide)
+			deg = std::min(deg, hi);
+		return deg;
+	}
+
+	float ClampToMeasuredConstant(const ProfileDB::FovCalibration& cal, float constant, MeasuredHold hold)
+	{
+		if (!std::isfinite(constant))
+			return constant;
+		float wide_deg = -std::numeric_limits<float>::infinity();
+		float wide_c = 0.0f;
+		for (const auto& [c, d] : cal.pairs)
+		{
+			if (!std::isfinite(c) || !std::isfinite(d))
+				continue;
+			if (d > wide_deg)
+			{
+				wide_deg = d;
+				wide_c = c;
+			}
+		}
+		if (!std::isfinite(wide_deg) || !hold.wide)
+			return constant;
+		const bool wider_is_larger = (cal.model != ProfileDB::FovModel::InvTan);
+		return wider_is_larger ? std::min(constant, wide_c) : std::max(constant, wide_c);
 	}
 
 	float WidenDeg(float game_deg, float factor)

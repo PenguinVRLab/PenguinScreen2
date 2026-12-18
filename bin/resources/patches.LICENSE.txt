@@ -1,0 +1,53 @@
+patches.zip: the PCSX2 community game patches
+=============================================
+
+WHAT IT IS
+
+patches.zip, in this folder, is the community game patch archive that the
+PCSX2 project publishes for its own builds: patch files (.pnach) for many
+games, such as widescreen and no-interlacing patches. It comes from the
+PCSX2/pcsx2_patches repository on GitHub:
+
+  https://github.com/PCSX2/pcsx2_patches
+
+This build carries the patch files of one exact commit of that repository,
+zipped by the build the way the project's own archive holds them (every
+file at the top level of the zip), stored without compression:
+
+  commit:       835dc05900b9d2360eaccda5f7d75e94ed1241a3 (2026-11-29)
+  source:       https://github.com/PCSX2/pcsx2_patches/archive/835dc05900b9d2360eaccda5f7d75e94ed1241a3.tar.gz
+  source sha256: d58272a598ae567aa799df1c9ef0ae831ab679af8a9d76e9edba26516fd5fd5c
+  files:        4,719, the same files byte for byte as the archive the
+                project published from that commit on 2026-11-29
+  size:         3,900,879 bytes
+  sha256:       e5cdb0a876e074b8d8800116e87fd3efdc90b9462953062fb38178b88c794dca
+
+WHO OWNS IT
+
+PenguinVR Labs did not create this archive and does not own it, nor any
+patch in it. Each patch belongs to its author.
+
+ITS LICENCE
+
+The PCSX2/pcsx2_patches repository publishes no licence file (none at the
+commit named above). Its README says: "This repo is to control patches
+which get distributed with PCSX2 builds." Under the heading "We do not
+create or fix patches", it says: "We only supply the patches with the
+emulator."
+
+WHY IT IS HERE
+
+We include the patch files unmodified (each is the commit's file, byte for
+byte), as PCSX2 builds do, so that games get the same patches here that
+they get in PCSX2. We do not write, change or fix these patches. If a patch
+does not do what you hoped, please take it to its author or to the PCSX2
+project (https://github.com/PCSX2/pcsx2_patches), not to us.
+
+REMOVING OR REPLACING IT
+
+The emulator runs without patches.zip: delete it from this folder and the
+patches it holds are no longer offered. Where this folder cannot be
+changed (an installed Flatpak), a patch can be switched off for a game in
+that game's settings, under Patches. Your own patch for a game goes in the
+patches folder of the emulator's user data folder, named
+<SERIAL>_<CRC>.pnach.

@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0
 
 #include "VR/ExecHook.h"
+#include "VR/SeatAudio.h"
 
 #include "DebugTools/Breakpoints.h"
 #include "Host.h"
@@ -32,6 +33,9 @@ namespace VR
 		std::atomic<u64> s_stale[EXECHOOK_MAX];
 		ExecVisitRecord s_visits[EXECHOOK_MAX];
 		u64 s_visit_seq = 0;
+		ExecAimVisit s_aim[EXECHOOK_MAX][EXEC_AIM_RING];
+		int s_aim_next[EXECHOOK_MAX];
+		std::atomic<u32> s_vsync{0};
 
 		static constexpr int CALLERS_LOGGED = 8;
 		u32 s_callers[EXECHOOK_MAX][CALLERS_LOGGED];
@@ -132,6 +136,9 @@ namespace VR
 			s_armed[id].used = true;
 			s_armed[id].spec = spec;
 			s_visits[id] = ExecVisitRecord{};
+			for (ExecAimVisit& a : s_aim[id])
+				a = ExecAimVisit{};
+			s_aim_next[id] = 0;
 			s_visits[id].pc = spec.pc;
 		}
 		s_hits[id].store(0);
@@ -218,14 +225,30 @@ namespace VR
 				return true;
 		}
 
-		if (!s_active.load(std::memory_order_relaxed) && spec.action != ExecAction::Record)
+		ExecAimVisit aim_visit;
+		const bool aim_records = (spec.action == ExecAction::AimLookAt);
+		const auto aim_done = [&]() {
+			if (!aim_records)
+				return true;
+			std::lock_guard<std::mutex> lock(s_lock);
+			if (!s_armed[id].used || s_armed[id].spec.pc != pc)
+				return true;
+			aim_visit.seq = ++s_visit_seq;
+			aim_visit.vsync = s_vsync.load(std::memory_order_relaxed);
+			s_aim[id][s_aim_next[id]] = aim_visit;
+			s_aim_next[id] = (s_aim_next[id] + 1) % EXEC_AIM_RING;
 			return true;
+		};
+
+		if (!s_active.load(std::memory_order_relaxed) && spec.action != ExecAction::Record &&
+			spec.action != ExecAction::SoundVolume && spec.action != ExecAction::AudioTag)
+			return aim_done();
 
 		if (memRead32(pc) != spec.expect_op)
 		{
 			if (s_stale[id].fetch_add(1) == 0)
 				Console.WarningFmt("(VR) exec hook {} at {:#010x}: the instruction changed since arming; the hook does nothing", id, pc);
-			return true;
+			return aim_done();
 		}
 
 		for (const ExecGate& g : spec.gates)
@@ -234,7 +257,7 @@ namespace VR
 				continue;
 			const u32 v = (g.width == 1) ? memRead8(g.address) : ((g.width == 2) ? memRead16(g.address) : memRead32(g.address));
 			if (!ExecGateHolds(g, v))
-				return true;
+				return aim_done();
 		}
 
 		const float yaw = s_yaw.load(std::memory_order_relaxed);
@@ -260,6 +283,12 @@ namespace VR
 				s_visits[id] = r;
 				break;
 			}
+			case ExecAction::SoundVolume:
+				SeatAudio::OnSoundStartHit();
+				break;
+			case ExecAction::AudioTag:
+				SeatAudio::OnAudioTagHit();
+				break;
 			case ExecAction::AddGpr:
 			{
 				const s32 add = spec.use_pitch ? ExecAngleUnits(pitch, spec.pitch_units) : ExecAngleUnits(yaw, spec.yaw_units);
@@ -314,8 +343,12 @@ namespace VR
 						std::memcpy(&eye[i], &we, 4);
 					}
 				}
-				if (ExecAimLookAt(eye, target, yaw * spec.yaw_units, pitch * spec.pitch_units))
+				const float applied_yaw = yaw * spec.yaw_units, applied_pitch = pitch * spec.pitch_units;
+				if (ExecAimLookAt(eye, target, applied_yaw, applied_pitch, &aim_visit.e0, &aim_visit.e1))
 				{
+					aim_visit.acted = true;
+					aim_visit.yaw_rad = applied_yaw;
+					aim_visit.pitch_rad = applied_pitch;
 					for (int i = 0; i < 3; i++)
 					{
 						u32 w;
@@ -326,7 +359,7 @@ namespace VR
 				break;
 			}
 		}
-		return true;
+		return aim_done();
 	}
 
 	void ExecHookForgetVisits(ExecOwner owner)
@@ -339,6 +372,9 @@ namespace VR
 				const u32 pc = s_visits[i].pc;
 				s_visits[i] = ExecVisitRecord{};
 				s_visits[i].pc = pc;
+				for (ExecAimVisit& a : s_aim[i])
+					a = ExecAimVisit{};
+				s_aim_next[i] = 0;
 			}
 		}
 	}
@@ -357,6 +393,57 @@ namespace VR
 			}
 		}
 		return false;
+	}
+
+	bool ExecHookAimInterval(u32 pc, ExecAimInterval* out)
+	{
+		std::lock_guard<std::mutex> lock(s_lock);
+		for (int i = 0; i < EXECHOOK_MAX; i++)
+		{
+			if (s_armed[i].used && s_armed[i].spec.pc == pc && s_armed[i].spec.action == ExecAction::AimLookAt)
+				return ExecAimNewestInterval(s_aim[i], EXEC_AIM_RING, out);
+		}
+		return false;
+	}
+
+	bool ExecHookAimAny(u32* pc, ExecAimInterval* out)
+	{
+		std::lock_guard<std::mutex> lock(s_lock);
+		for (int i = 0; i < EXECHOOK_MAX; i++)
+		{
+			if (s_armed[i].used && s_armed[i].spec.action == ExecAction::AimLookAt)
+			{
+				*pc = s_armed[i].spec.pc;
+				return ExecAimNewestInterval(s_aim[i], EXEC_AIM_RING, out);
+			}
+		}
+		return false;
+	}
+
+	bool ExecHookPublishedAim(u32 pc, float* yaw_rad, float* pitch_rad)
+	{
+		std::lock_guard<std::mutex> lock(s_lock);
+		for (int i = 0; i < EXECHOOK_MAX; i++)
+		{
+			if (s_armed[i].used && s_armed[i].spec.pc == pc && s_armed[i].spec.action == ExecAction::AimLookAt)
+			{
+				const bool on = s_active.load(std::memory_order_relaxed);
+				*yaw_rad = on ? s_yaw.load(std::memory_order_relaxed) * s_armed[i].spec.yaw_units : 0.0f;
+				*pitch_rad = on ? s_pitch.load(std::memory_order_relaxed) * s_armed[i].spec.pitch_units : 0.0f;
+				return true;
+			}
+		}
+		return false;
+	}
+
+	void ExecHookNoteVsync()
+	{
+		s_vsync.fetch_add(1, std::memory_order_relaxed);
+	}
+
+	u32 ExecHookVsync()
+	{
+		return s_vsync.load(std::memory_order_relaxed);
 	}
 
 	u32 ExecHookArmedCount()

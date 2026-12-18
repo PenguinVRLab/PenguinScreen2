@@ -50,6 +50,9 @@ public:
 	virtual void RemoveSection(const char* section) = 0;
 	virtual void RemoveEmptySections() = 0;
 
+	virtual u32 GetReadLayerCount() const { return 1; }
+	virtual const SettingsInterface* GetReadLayer(u32 index) const { return (index == 0) ? this : nullptr; }
+
 	__fi int GetIntValue(const char* section, const char* key, int default_value = 0) const
 	{
 		int value;

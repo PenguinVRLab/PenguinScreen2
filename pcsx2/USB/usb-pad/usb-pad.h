@@ -240,7 +240,7 @@ namespace usb_pad
 		uint8_t slot_type[4];
 		uint8_t slot_force[4];
 		ff_data slot_ffdata[4];
-		bool deadband;
+		uint8_t kept_autocenter;
 	};
 
 	struct parsed_ff_data
@@ -292,6 +292,7 @@ namespace usb_pad
 		bool use_ffb_dropout_workaround = false;
 	};
 
+
 	struct PadState
 	{
 		PadState(u32 port_, PS2WheelTypes type_);
@@ -311,7 +312,10 @@ namespace usb_pad
 
 		bool HasFF() const;
 		void OpenFFDevice();
+		void StopFFEffects();
 		void ParseFFData(const ff_data* ffdata, bool isDFP);
+		void ReplayFFEffects();
+		void RunPendingFFReplay();
 
 		s16 ApplySteeringAxisModifiers(float value);
 
@@ -348,6 +352,8 @@ namespace usb_pad
 		std::string mFFdevName;
 		std::unique_ptr<FFDevice> mFFdev;
 		ff_state mFFstate{};
+		bool m_ff_replay_pending = false;
+		bool m_ff_autocenter_sent = false;
 	};
 
 #define PAD_VID 0x046D

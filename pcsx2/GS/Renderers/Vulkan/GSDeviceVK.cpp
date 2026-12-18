@@ -10,6 +10,7 @@
 #include "GS/Renderers/Vulkan/VKShaderCache.h"
 #include "GS/Renderers/Vulkan/VKSwapChain.h"
 #include "GS/Renderers/Common/GSDevice.h"
+#include "GS/Renderers/Common/GSPerViewSampling.h"
 
 #ifdef ENABLE_VR
 #include "VR/VRVulkanBridge.h"
@@ -33,6 +34,7 @@
 #include <limits>
 #include <mutex>
 #include <sstream>
+
 
 enum : u32
 {
@@ -2240,6 +2242,7 @@ bool GSDeviceVK::Create(GSVSyncMode vsync_mode, bool allow_present_throttle)
 void GSDeviceVK::Destroy()
 {
 	std::unique_lock lock(s_instance_mutex);
+
 
 	GSDevice::Destroy();
 
@@ -4704,11 +4707,9 @@ void GSDeviceVK::RenderImGuiUiPanel()
 	vkCmdBeginRenderPass(cmd, &rp, VK_SUBPASS_CONTENTS_INLINE);
 	const VkViewport vp{0.0f, 0.0f, static_cast<float>(kW), static_cast<float>(kH), 0.0f, 1.0f};
 	vkCmdSetViewport(cmd, 0, 1, &vp);
-#ifndef VR_UIPANEL_PLANTED_NODRAW
 	if (draw_data->CmdListsCount > 0)
 		DrawImGuiData(draw_data, m_imgui_panel_pipeline, draw_data->DisplaySize.x, draw_data->DisplaySize.y,
 			static_cast<float>(kW) / draw_data->DisplaySize.x, static_cast<float>(kH) / draw_data->DisplaySize.y);
-#endif
 	vkCmdEndRenderPass(cmd);
 	g_perfmon.Put(GSPerfMon::RenderPasses, 1);
 	VR::XRCompositor::SetUiPanelSource(rt);
@@ -5006,12 +5007,6 @@ VkShaderModule GSDeviceVK::GetTFXVertexShader(GSHWDrawConfig::VSSelector sel)
 	if (sel.multiview)
 		DevCon.WriteLn("(VR) Compiling multiview TFX vertex shader variant (key %02X).", sel.key);
 	AddMacro(ss, "VS_PROVOKING_VERTEX_LAST", static_cast<int>(m_features.provoking_vertex_last));
-#ifdef VR_CROSSED_PLANTED_SIGN
-	AddMacro(ss, "VR_CROSSED_PLANTED_SIGN", 1);
-#endif
-#ifdef VR_CROSSED_PLANTED_NOLIMIT
-	AddMacro(ss, "VR_CROSSED_PLANTED_NOLIMIT", 1);
-#endif
 	ss << m_tfx_source;
 
 	VkShaderModule mod = g_vulkan_shader_cache->GetVertexShader(ss.str());
@@ -6410,7 +6405,7 @@ void GSDeviceVK::RenderHW(GSHWDrawConfig& config)
 			SetPSConstantBuffer(config.cb_ps);
 		}
 
-		pipe.ps = config.alpha_second_pass.ps;
+		pipe.ps = GSPerViewSampling::AlphaSecondPass(config.alpha_second_pass.ps, pipe.ps);
 		pipe.cms = config.alpha_second_pass.colormask;
 		pipe.dss = config.alpha_second_pass.depth;
 		pipe.bs = config.blend;
@@ -6483,21 +6478,19 @@ void GSDeviceVK::RenderHW(GSHWDrawConfig& config)
 void GSDeviceVK::UpdateHWPipelineSelector(GSHWDrawConfig& config, PipelineSelector& pipe)
 {
 	pipe.vs.key = config.vs.key;
-	pipe.vs.multiview = ((config.rt && config.rt->GetArrayLayers() > 1) ||
-						 (config.ds && config.ds->GetArrayLayers() > 1));
+	GSPerViewSampling::Inputs pvs_in = GSPerViewSampling::FactsOf(config, *this);
+	pipe.vs.multiview = pvs_in.multiview;
 	pipe.ps.key_hi = config.ps.key_hi;
-	m_tfx_tex_in_array = (
-		pipe.vs.multiview && config.tex && config.tex->GetArrayLayers() > 1);
-	pipe.ps.tex_in_array = m_tfx_tex_in_array;
-	const bool fb_layout_sampled = UseFeedbackLoopLayout();
-	m_tfx_rt_in_array = (
-		fb_layout_sampled && pipe.vs.multiview && config.rt &&
-						 config.rt->GetArrayLayers() > 1 && !config.ps.HasColorROV());
-	pipe.ps.rt_in_array = m_tfx_rt_in_array;
-	m_tfx_depth_in_array = (
-		fb_layout_sampled && pipe.vs.multiview && config.ds &&
-							config.ds->GetArrayLayers() > 1 && !config.ps.HasDepthROV());
-	pipe.ps.depth_in_array = m_tfx_depth_in_array;
+	GSPerViewSampling::Bits pvs = GSPerViewSampling::Decide(pvs_in);
+	const GSPerViewSampling::Bits pvs_stale =
+		GSPerViewSampling::Stale(GSPerViewSampling::Bits{m_tfx_tex_in_array, m_tfx_rt_in_array, m_tfx_depth_in_array}, pvs);
+	if (pvs_stale.tex) m_dirty_flags |= DIRTY_FLAG_TFX_TEXTURE_TEX;
+	if (pvs_stale.rt) m_dirty_flags |= DIRTY_FLAG_TFX_TEXTURE_RT;
+	if (pvs_stale.depth) m_dirty_flags |= DIRTY_FLAG_TFX_TEXTURE_DEPTH;
+	m_tfx_tex_in_array = pvs.tex;
+	m_tfx_rt_in_array = pvs.rt;
+	m_tfx_depth_in_array = pvs.depth;
+	GSPerViewSampling::Apply(pipe.ps, pvs);
 	pipe.ps.key_lo = config.ps.key_lo;
 	pipe.dss.key = config.ps.HasDepthROV() ? GSHWDrawConfig::DepthStencilSelector::NoDepth().key : config.depth.key;
 	pipe.bs.key = config.ps.HasColorROV() ? GSHWDrawConfig::BlendState().key : config.blend.key;

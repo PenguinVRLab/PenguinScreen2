@@ -27,10 +27,6 @@ namespace VR::ScreenProjector
 
 	inline bool MatchEyeRects(const vrsp_fov located[2], int width, int height, vrsp_rect rect[2], vrsp_fov declared[2])
 	{
-#ifdef VR_EYE_RECTS_PLANTED_FAULT_NO_MATCH
-		if (rect[0].w > 0 && rect[1].w > 0)
-			return false;
-#endif
 		const int w = std::max(rect[0].w, rect[1].w);
 		const int h = std::max(rect[0].h, rect[1].h);
 		if (w <= 0 || h <= 0)

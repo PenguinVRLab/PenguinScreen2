@@ -10,6 +10,9 @@
 #include "QtUtils.h"
 #include "SettingWidgetBinder.h"
 #include "SettingsWindow.h"
+#ifdef ENABLE_VR
+#include "pcsx2/VR/VRMods.h"
+#endif
 
 static constexpr int MINIMUM_EE_CYCLE_RATE = -3;
 static constexpr int MAXIMUM_EE_CYCLE_RATE = 3;
@@ -69,6 +72,17 @@ EmulationSettingsWidget::EmulationSettingsWidget(SettingsWindow* settings_dialog
 				.arg(m_ui.eeCycleRate->itemText(
 					std::clamp(Host::GetBaseIntSettingValue("EmuCore/Speedhacks", "EECycleRate", DEFAULT_EE_CYCLE_RATE) - MINIMUM_EE_CYCLE_RATE,
 						0, MAXIMUM_EE_CYCLE_RATE - MINIMUM_EE_CYCLE_RATE))));
+#ifdef ENABLE_VR
+		if (const std::optional<VR::Mods::ShippedRate> shipped = VR::Mods::ShippedOverclock(dialog()->getSerial(), dialog()->getDiscCRC()))
+		{
+			m_ui.eeCycleRate->setItemText(0,
+				tr("As Shipped [%1]")
+					.arg(m_ui.eeCycleRate->itemText(
+						1 + std::clamp(shipped->rate - MINIMUM_EE_CYCLE_RATE, 0, MAXIMUM_EE_CYCLE_RATE - MINIMUM_EE_CYCLE_RATE))));
+			m_ui.eeCycleRate->setItemData(0, tr("Shipped with the vr-mods entry '%1'. Pick another value to override it for this game.")
+				.arg(QString::fromStdString(shipped->name)), Qt::ToolTipRole);
+		}
+#endif
 
 		m_ui.systemSettingsLayout->removeWidget(m_ui.cheats);
 		m_ui.cheats->hide();

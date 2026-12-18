@@ -23,6 +23,48 @@ struct GSVertex;
 
 namespace VR::HandCapture
 {
+	inline std::string GameHandsStateLine(std::string_view serial, bool enabled, bool profile_on)
+	{
+		const std::string s(serial);
+		if (!enabled)
+			return "(VR) HandCapture: game hands are off for " + s +
+				" (VR/GameHands false; the quick menu's Game Hands row turns them on)";
+		return "(VR) HandCapture: game hands are on for " + s +
+			(profile_on ? std::string(" (the profile's hands: game; the quick menu's Game Hands row turns them off)") :
+						  std::string(" (VR/GameHands true; the quick menu's Game Hands row turns them off)"));
+	}
+
+	struct NoTrackedHandWatch
+	{
+		double seconds = 10.0;
+		bool Step(double now_s, bool any_active, bool watching)
+		{
+			if (m_said)
+				return false;
+			if (any_active || !watching)
+			{
+				m_have_since = false;
+				return false;
+			}
+			if (!m_have_since)
+			{
+				m_since = now_s;
+				m_have_since = true;
+			}
+			if (now_s - m_since < seconds)
+				return false;
+			m_said = true;
+			return true;
+		}
+
+	private:
+		double m_since = 0.0;
+		bool m_have_since = false;
+		bool m_said = false;
+	};
+	inline constexpr const char* kNoTrackedHandLine =
+		"(VR) Hand tracking: no tracked hand seen for 10 s (controllers held, or hands out of view)";
+
 	struct Box
 	{
 		std::array<double, 3> lo{0, 0, 0};
@@ -108,8 +150,10 @@ namespace VR::HandCapture
 		std::array<Box, 2> side_box{};
 		std::array<WristFrame, 2> wrist{};
 		std::array<BackRank, 2> back{BackRank::Nearest, BackRank::Nearest};
+		bool wrist_as_given = false;
 		bool has_trim = false;
 		Box trim_box{};
+		std::array<std::vector<std::array<double, 6>>, 2> cuff_ring{};
 		double metres_per_unit = 1.0;
 		OtherSide other_side = OtherSide::Capture;
 		HideMode hide_mode = HideMode::Split;
@@ -153,6 +197,8 @@ namespace VR::HandCapture
 		u32 draws = 0;
 		u32 tfx = 0;
 		HandsGltf::HandTexture texture;
+		bool has_scissor = false;
+		s32 sc_x0 = 0, sc_x1 = 0, sc_y0 = 0, sc_y1 = 0;
 	};
 
 	enum class OrientRule : u8
@@ -198,14 +244,27 @@ namespace VR::HandCapture
 		std::array<Orientation, 2> orient{};
 		std::array<WristFit, 2> wrist{};
 		bool fit_refused = false;
+		bool fingerprint_refused = false;
+		bool q_refused = false;
+		u32 slot_faces_left_out = 0;
+		std::array<u32, 2> cuff_cut{0, 0};
+		bool cuff_refused = false;
 	};
 	constexpr u32 kFitRetries = 8;
 	constexpr s64 kFitRetryHoldFrames = 300;
 	constexpr u32 kTimeoutRetries = 4;
 	constexpr s64 kTimeoutRetryHoldFrames = 60;
+	constexpr u32 kFingerprintRetries = 8;
+	constexpr s64 kFingerprintRetryHoldFrames = kFitRetryHoldFrames;
+	constexpr u32 kQRetries = 8;
+	constexpr s64 kQRetryHoldFrames = kFitRetryHoldFrames;
+	constexpr u32 kCuffRetries = 8;
+	constexpr s64 kCuffRetryHoldFrames = kFitRetryHoldFrames;
+	constexpr double kCuffUvTol = 5e-5;
 	constexpr double kBackRankMinSpreadRatio = 1.15;
 	constexpr double kBackSignMaxDeg = 80.0;
 	BuildResult BuildHands(const Recipe& recipe, const Capture& capture, const std::array<const HandsGltf::HandAsset*, 2>& reference);
+
 
 	bool CheckHandAsset(const HandsGltf::HandAsset& hand, std::string* why);
 
@@ -296,24 +355,18 @@ namespace VR::HandCapture
 
 		void SetEnabled(bool enabled)
 		{
-#ifndef VR_HANDCAP_PLANTED_TOGGLE_KEEPS_RUN
 			if (!enabled)
 				m_toggle_reset.store(true, std::memory_order_release);
-#endif
-			m_enabled.store(enabled, std::memory_order_release);
+			[[maybe_unused]] const bool was = m_enabled.exchange(enabled, std::memory_order_acq_rel);
+			if (enabled && !was)
+				RearmOnToggle();
 		}
 		bool Enabled() const { return m_enabled.load(std::memory_order_acquire); }
 		bool HasRecipe() const { return m_has_recipe.load(std::memory_order_acquire); }
 
 		bool Active() const
 		{
-#if defined(VR_HANDCAP_PLANTED_WATCH_ALWAYS)
-			return true;
-#elif defined(VR_HANDCAP_PLANTED_HIDE_IGNORES_TOGGLE)
-			return m_active.load(std::memory_order_relaxed);
-#else
 			return m_active.load(std::memory_order_relaxed) && m_enabled.load(std::memory_order_relaxed);
-#endif
 		}
 		bool OnGsDraw(const GsDraw& draw);
 #if defined(ENABLE_VR) && defined(VR_HANDCAP_EXPERIMENT_TAP_IN_READY)
@@ -394,6 +447,11 @@ namespace VR::HandCapture
 		std::shared_ptr<Capture> m_capture;
 		Stats m_stats{};
 		u32 m_fit_retries = 0;
+		u32 m_fp_retries = 0;
+		u32 m_q_retries = 0;
+		u32 m_cuff_retries = 0;
+		bool m_armed_recipe = false;
+		void RearmOnToggle();
 		std::atomic<bool> m_retry_reset{false};
 		s64 m_retry_hold = 0;
 		void ResetRunForRetry(s64 hold);

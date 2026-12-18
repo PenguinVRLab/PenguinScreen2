@@ -13,7 +13,8 @@
     "-DXRT_IPC_MSG_SOCK_FILENAME=penguinscreen2-monado/comp_ipc",
     "-DXRT_IPC_SERVICE_PID_FILENAME=penguinscreen2-monado/monado.pid",
     "-DXRT_INSTALL_SYSTEMD_UNIT_FILES=OFF",
-    "-DXRT_BUILD_SAMPLES=OFF"
+    "-DXRT_BUILD_SAMPLES=OFF",
+    "-DXRT_BUILD_DRIVER_PENGUIN_RAYNEO=ON"
   ],
   "build-options": {
     "strip": true
@@ -33,12 +34,26 @@
       "type": "patch",
       "path": "../common/monado-bindings-deterministic-merge.patch",
       "use-git": true
+    },
+    {
+      "type": "git",
+      "url": "https://github.com/PenguinVRLab/PenguinLens.git",
+      "commit": "d389b73c90537c8973778715ae36b04ef0a57b59",
+      "dest": "penguinlens"
+    },
+    {
+      "type": "shell",
+      "commands": [
+        "python3 penguinlens/monado/apply-to-monado.py --drivers rayneo ."
+      ]
     }
   ],
   "post-install": [
     "install -Dm644 ../LICENSE \"${FLATPAK_DEST}/share/licenses/${FLATPAK_ID}/MONADO-LICENSE\"",
+    "install -Dm644 ../penguinlens/LICENSE \"${FLATPAK_DEST}/share/licenses/${FLATPAK_ID}/PENGUINLENS-LICENSE\"",
     "mkdir -p \"${FLATPAK_DEST}/share/penguinscreen2\"",
-    "echo ded98428a572b264eaea6917895c85f7d131bcbe > \"${FLATPAK_DEST}/share/penguinscreen2/monado.commit\""
+    "echo ded98428a572b264eaea6917895c85f7d131bcbe > \"${FLATPAK_DEST}/share/penguinscreen2/monado.commit\"",
+    "git -C ../penguinlens rev-parse HEAD > \"${FLATPAK_DEST}/share/penguinscreen2/penguinlens.commit\""
   ],
   "cleanup": [
     "/include",

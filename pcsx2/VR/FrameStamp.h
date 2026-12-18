@@ -80,10 +80,6 @@ namespace VR
 			LatchDecision decision;
 			if (!m_enabled || m_latch_open)
 				return decision;
-#ifdef VR_FRAMESTAMP_PLANTED_DEDUPE
-			if (m_seq != 0 && pose == m_latch.pose)
-				return decision;
-#endif
 
 			m_latch = FrameStamp<Pose>{++m_seq, display_time, pose};
 			m_latch_open = true;
@@ -118,14 +114,6 @@ namespace VR
 			PresentDecision<Pose> decision;
 			if (m_enabled)
 			{
-#ifdef VR_FRAMESTAMP_PLANTED_LIVELATCH
-				if (m_latch_open)
-				{
-					decision.source = StampSource::Keyed;
-					decision.stamp = m_latch;
-				}
-				else
-#endif
 				if (const Slot* slot = Find(key))
 				{
 					decision.source = StampSource::Keyed;
@@ -146,9 +134,6 @@ namespace VR
 				else
 				{
 					decision.source = StampSource::TooOld;
-#ifdef VR_FRAMESTAMP_PLANTED_TOOOLDLAST
-					m_last_declared = decision.stamp;
-#endif
 				}
 			}
 
@@ -164,15 +149,9 @@ namespace VR
 			m_latch_open = false;
 			m_last_declared = FrameStamp<Pose>{};
 			m_floor = m_seq;
-#ifdef VR_FRAMESTAMP_PLANTED_SEQRESET
-			m_seq = 0;
-			m_floor = 0;
-#endif
 			if (xr == XrFrameOnInvalidate::Drop)
 			{
-#ifndef VR_FRAMESTAMP_PLANTED_KEEPXR
 				m_xr_frame_open = false;
-#endif
 			}
 		}
 
@@ -186,9 +165,7 @@ namespace VR
 		{
 			if (m_enabled && !on)
 			{
-#ifndef VR_FRAMESTAMP_PLANTED_NOFORGET
 				Invalidate(XrFrameOnInvalidate::Keep);
-#endif
 			}
 			m_enabled = on;
 		}
@@ -203,11 +180,7 @@ namespace VR
 		{
 			if (stamp.latch_seq == 0 || stamp.latch_seq <= m_floor || stamp.latch_seq > m_seq)
 				return false;
-#ifdef VR_FRAMESTAMP_PLANTED_NOAGE
-			return true;
-#else
 			return m_seq - stamp.latch_seq <= m_max_age;
-#endif
 		}
 
 		void DropLatch() { m_latch_open = false; }

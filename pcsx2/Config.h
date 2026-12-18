@@ -1288,12 +1288,47 @@ struct Pcsx2Config
 
 		float ScreenDistance = 2.0f;
 		float ScreenHeight = 1.4f;
+		float FlatScreenDistance = 2.0f;
+		static bool PinFlatScreenDistance(SettingsInterface& si);
+		static bool CarryOverGameScreenDistance(SettingsInterface& game_layer);
+		static bool TieHeadCameraToShape(SettingsInterface& si, std::string_view shape_value);
+		static bool SaveShapeToGameSettings(const std::string& game_ini_path, std::string_view shape_value);
+		static bool SaveHeadCameraToGameSettings(const std::string& game_ini_path, bool head_camera);
+		static bool SaveGameHandsToGameSettings(const std::string& game_ini_path, bool game_hands);
+		enum class QuickMenuHeadCameraRowState : u8
+		{
+			NoGame,
+			Flat,
+			Curved,
+		};
+		static QuickMenuHeadCameraRowState QuickMenuHeadCameraRow(u32 game_crc, std::string_view running_shape);
+		enum class QuickMenuLayer : u8
+		{
+			AllGames,
+			ThisGame,
+		};
+		struct QuickMenuSavingRow
+		{
+			const char* key;
+			QuickMenuLayer layer;
+		};
+		static const QuickMenuSavingRow* QuickMenuSavingRows(size_t* count);
+		static QuickMenuLayer QuickMenuRowLayer(std::string_view key);
+		static const char* QuickMenuLayerLabel(QuickMenuLayer layer);
+		static const char* QuickMenuRowLabel(std::string_view key);
+		static constexpr const char* SCREEN_SIZES_SPLIT_KEY = "ScreenSizesSplit";
+		static float FlatScreenDistanceFallback(const SettingsInterface& si);
 
 		float ScreenVerticalOffset = 0.0f;
 
 		float ScreenArcDeg = 100.0f;
 
+		std::string ScreenShape = "flat";
+
 		float DisplayFitFill = 0.85f;
+
+		bool GlassesWorldFit = true;
+		bool GlassesWorldFollowPitch = false;
 
 		bool ScreenFollowsPatchAspect = false;
 
@@ -1309,9 +1344,12 @@ struct Pcsx2Config
 
 		bool HeadCamera = true;
 
-		bool GameFov = true;
+		bool PadMotion = true;
 
-		bool WorldProjection = false;
+		std::string PadXRGamepadTurn = "snap";
+		int PadXRSnapTurnDegrees = 45;
+
+		bool GameFov = true;
 
 		VROptions();
 		void LoadSave(SettingsWrapper& wrap);

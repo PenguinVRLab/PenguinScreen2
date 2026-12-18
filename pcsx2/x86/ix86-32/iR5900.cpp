@@ -513,8 +513,18 @@ static void recError(u32 error)
 			break;
 	}
 
+	VMManager::NoteCpuFault(fmt::format("R5900: {} (PC 0x{:08x})", error == 0 ? "jump to unmapped recLUT page" : "jump to unaligned address", cpuRegs.pc).c_str());
 	VMManager::SetPaused(true);
 	recExitExecution();
+}
+
+bool recEEPcIsMapped(u32 pc)
+{
+	if (recLutUnmapped.empty())
+		return true;
+	const BASEBLOCK* block = PC_GETBLOCK(pc);
+	const BASEBLOCK* lo = recLutUnmapped.data();
+	return !(block >= lo && block < lo + recLutUnmapped.size());
 }
 
 static __ri void ClearRecLUT(BASEBLOCK* base, int memsize)

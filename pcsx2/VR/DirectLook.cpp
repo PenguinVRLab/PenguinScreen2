@@ -17,12 +17,7 @@ namespace VR::CameraDriver
 		{
 			const float limit = limit_deg * (kPi / 180.0f);
 			const float a = std::isfinite(angle_rad) ? angle_rad : 0.0f;
-#ifndef VR_DIRECTLOOK_PLANTED_FAULT_NOCLAMP
 			return std::clamp(a, -limit, limit);
-#else
-			(void)limit;
-			return a;
-#endif
 		}
 	}
 

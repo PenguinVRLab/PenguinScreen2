@@ -15,6 +15,9 @@
 #include <vector>
 #include "VR/ScreenCurveMode.h"
 #include "VR/HandCapture.h"
+#include "VR/SeatAudioTs.h"
+#include "VR/SeatAudioTag.h"
+#include "VR/ViewTier.h"
 
 namespace VR::NearField
 {
@@ -88,6 +91,8 @@ namespace VR::ProfileDB
 		std::optional<StereoResolvedMap> map_override;
 
 		std::string label;
+
+		u32 hold_vsyncs = 0;
 	};
 
 	struct CollimateRule
@@ -139,6 +144,7 @@ namespace VR::ProfileDB
 		F32,
 		S16_12,
 		S32Angle,
+		F32Hi,
 	};
 
 	enum class CameraSource
@@ -207,7 +213,11 @@ namespace VR::ProfileDB
 		bool fitted_angles = true;
 		std::vector<CameraGuard> when;
 		bool head_only_projected = false;
+		std::optional<float> level;
+		u32 scene = 0;
 	};
+
+	const char* CameraLevelRefusal(const CameraWriteOp& op, float level);
 
 	enum class MatrixComposeOrder
 	{
@@ -259,6 +269,17 @@ namespace VR::ProfileDB
 
 	using IndexedRead32 = bool (*)(u32 address, u32* value);
 	std::optional<u32> ResolveIndexedBase(const CameraBase& spec, u32 index, IndexedRead32 read32);
+
+	struct CameraProfile;
+	using GuardListPredicate = bool (*)(const std::vector<CameraGuard>& guards, void* ctx);
+	u32 ActiveCameraScene(const CameraProfile& cam, GuardListPredicate pass, void* ctx);
+
+	struct CameraOpStep
+	{
+		size_t index = 0;
+		bool run = false;
+	};
+	std::vector<CameraOpStep> CameraScenePlan(const CameraProfile& cam, u32 scene);
 
 	struct CameraSilence
 	{
@@ -328,33 +349,34 @@ namespace VR::ProfileDB
 		bool fitted_angles = false;
 	};
 
+	struct CameraScene
+	{
+		std::string label;
+		std::vector<CameraGuard> when;
+		std::optional<CameraBase> base;
+		size_t first_write = 0;
+		size_t write_count = 0;
+	};
+
 	struct CameraProfile
 	{
 		std::vector<CameraWriteOp> writes;
 		std::vector<CameraMatrixOp> matrix_writes;
 		std::optional<CameraBase> base;
+		std::vector<CameraScene> scenes;
 		std::vector<CameraGuard> guards;
 		std::vector<CameraSilence> silence;
 		std::vector<CameraCodeHook> code_hooks;
 		std::optional<CameraPadLook> pad_look;
 		std::optional<CameraDirectLook> direct_look;
-		bool requires_world_projection = false;
-
-		bool ArmsWithWorldProjection(bool projection_on) const
-		{
-#if defined(VR_CAMERA_PLANTED_IGNORE_WORLDPROJ)
-			(void)projection_on;
-			return true;
-#else
-			return !requires_world_projection || projection_on;
-#endif
-		}
 	};
 
 	enum class FovModel
 	{
 		Tan,
 		InvTan,
+		Degrees,
+		Angle,
 	};
 
 	struct FovCalibration
@@ -363,6 +385,13 @@ namespace VR::ProfileDB
 		std::vector<std::pair<float, float>> pairs;
 		float k = 0.0f;
 		float fit_error_deg = 0.0f;
+	};
+
+	struct FovRate
+	{
+		u32 address = 0;
+		float stock = 0.0f;
+		float reference = 0.0f;
 	};
 
 	struct FovLever
@@ -374,6 +403,7 @@ namespace VR::ProfileDB
 		std::optional<FovCalibration> calibration;
 		bool has_readback = false;
 		u32 readback_address = 0;
+		std::vector<FovRate> rates;
 	};
 
 	enum class FovTargetKind
@@ -425,6 +455,17 @@ namespace VR::ProfileDB
 		float sweep_deg = 60.0f;
 		float arm_length = 0.20f;
 		bool upright = false;
+		SpatialControls::GripAxis grip_axis = SpatialControls::GripAxis::Arm;
+		float grip_roll_deg = 0.0f;
+		std::string model;
+		std::string model_left;
+		std::string model_right;
+		const std::string& ModelForSide(int side) const
+		{
+			if (!model.empty())
+				return model;
+			return side == 1 ? model_right : model_left;
+		}
 		float grab_radius = 0.05f;
 		float grab_length = 0.12f;
 		SpatialControls::GrabMode grab_mode = SpatialControls::GrabMode::Toggle;
@@ -442,6 +483,7 @@ namespace VR::ProfileDB
 		float steer_curve = 1.0f;
 		float steer_sign = 1.0f;
 		float output_floor = 0.0f;
+		SpatialControls::EndStopRumble end_stop_rumble;
 		float lock_to_lock_deg = 900.0f;
 		float rim_radius = 0.18f;
 		int gears = 6;
@@ -467,6 +509,35 @@ namespace VR::ProfileDB
 		int usb_port = -1;
 
 		bool operator==(const SpatialControlSpec&) const = default;
+	};
+
+	struct AudioXRCalcVol
+	{
+		bool enabled = false;
+		u32 hook = 0;
+		u32 expect = 0;
+		u32 window = 4;
+		SeatAudio::TsLayout layout;
+	};
+
+	struct AudioXRTag
+	{
+		bool enabled = false;
+		u32 hook = 0;
+		u32 expect = 0;
+		u32 window = 4;
+		u32 other_percent = 0;
+		SeatAudio::TagLayout layout;
+		std::vector<u32> shared;
+	};
+
+	enum class VoiceRoute : u8
+	{
+		Stream,
+	};
+	struct VoiceProfile
+	{
+		VoiceRoute route = VoiceRoute::Stream;
 	};
 
 	struct SplitParams
@@ -509,13 +580,23 @@ namespace VR::ProfileDB
 		{
 			if (!active.has_value() || !active->Hit(read(active.value())))
 				return false;
-#if !defined(VR_SPLIT_PLANTED_FIRST_PROBE_ONLY)
 			for (const Probe& p : also)
 				if (!p.Hit(read(p)))
 					return false;
-#endif
 			return true;
 		}
+		struct LayoutRow
+		{
+			u8 players = 2;
+			u8 kind = 0;
+			bool rects_explicit = false;
+			Rect rects[4];
+			u8 local_view = 0;
+			u8 multitap = 0;
+		};
+		std::vector<LayoutRow> layouts;
+		std::optional<Probe> players;
+
 		Mode mode = Mode::Focus;
 		float side_scale = 0.4f;
 		float side_angle_deg = 35.0f;
@@ -556,6 +637,7 @@ namespace VR::ProfileDB
 			Matrix = 1,
 			Hook = 2,
 			LookAt = 3,
+			HookAim = 4,
 		};
 		enum class HookBody : u8
 		{
@@ -572,6 +654,7 @@ namespace VR::ProfileDB
 		{
 			Degrees = 0,
 			Constant = 1,
+			Invtan = 2,
 		};
 
 		bool general = false;
@@ -579,6 +662,7 @@ namespace VR::ProfileDB
 		u32 yaw_address = 0;
 		std::optional<u32> pitch_address;
 		std::optional<u32> fov_readback;
+		bool fov_readback_relative = false;
 		std::vector<CameraGuard> when;
 		std::optional<u32> yaw_op;
 		std::optional<u32> pitch_op;
@@ -605,10 +689,67 @@ namespace VR::ProfileDB
 		HookBody hook_body = HookBody::Pre;
 		u32 lever_address = 0;
 		u32 visit_max_age = 4;
+		bool hold_configured = false;
+		u32 hold_frames = 0;
+		u32 hold_enter = 1;
 		std::vector<u32> frame_ages;
 		bool latch_first_draw = false;
 		u32 read_to_draw = 0;
 		bool latch_closing = false;
+		std::vector<std::string> unmeasured;
+		ScreenCurve::Shape fallback = ScreenCurve::Shape::Flat;
+		struct ShapeOverride
+		{
+			std::vector<CameraGuard> when;
+			ScreenCurve::Shape shape = ScreenCurve::Shape::Flat;
+		};
+		std::vector<ShapeOverride> overrides;
+		struct Scene
+		{
+			std::string label;
+			std::vector<CameraGuard> when;
+			CameraBase base;
+			u32 yaw_offset = 0;
+			std::optional<u32> pitch_offset;
+			u32 fov_readback_offset = 0;
+			u32 yaw_op = 0;
+			std::optional<u32> pitch_op;
+		};
+		std::vector<Scene> scenes;
+	};
+
+	enum class PadMotionDpad : u8
+	{
+		Auto,
+		LeftStick,
+		None,
+	};
+	enum class PadMotionRightStick : u8
+	{
+		Auto,
+		Game,
+		None,
+	};
+	struct PadXRMemberSpec
+	{
+		std::string kind;
+		std::vector<std::pair<std::string, std::string>> values;
+		std::vector<std::vector<std::pair<std::string, std::string>>> zones;
+		std::vector<CameraGuard> when;
+		bool operator==(const PadXRMemberSpec&) const = default;
+	};
+	struct PadXRProfile
+	{
+		std::optional<bool> pad_motion;
+		std::optional<PadMotionDpad> dpad;
+		std::optional<PadMotionRightStick> right_stick;
+		bool snap_turn = false;
+		std::vector<CameraGuard> snap_turn_when;
+		bool multitap_port1 = false;
+		bool has_seat_ports = false;
+		std::array<s8, 4> seat_ports{-1, -1, -1, -1};
+		std::array<s8, 4> seat_ports2{-1, -1, -1, -1};
+		std::vector<PadXRMemberSpec> members;
 	};
 
 	struct Profile
@@ -623,9 +764,9 @@ namespace VR::ProfileDB
 		ProfileTextures textures;
 		Tier tier = Tier::Screen;
 		std::optional<StereoParams> stereo;
-		std::optional<float> screen_distance;
-		std::optional<float> screen_height;
-		std::optional<float> screen_arc_deg;
+		std::optional<ScreenCurve::Shape> screen_shape;
+		std::vector<std::pair<std::string, ScreenCurve::Shape>> screen_scene_shapes;
+		std::optional<int> screen_shape_hold_ms;
 		std::optional<bool> screen_follow_head;
 		std::optional<float> screen_lag_ms;
 		std::optional<ScreenCurve::Fallback> screen_curve_fallback;
@@ -636,10 +777,25 @@ namespace VR::ProfileDB
 		std::optional<CameraClass> camera_class;
 		std::optional<FovProfile> fov;
 		std::optional<ProjectionProfile> projection;
+		bool projection_dropped_no_lever = false;
 		std::optional<SplitParams> split;
+		std::optional<AudioXRCalcVol> audioxr_calcvol;
+		bool audioxr_seatbuses = false;
+		std::optional<AudioXRTag> audioxr_tag;
+		std::optional<VoiceProfile> voice;
+		ViewTier::Listed tiers_listed;
+		ViewTier::Set OfferedTiers() const
+		{
+			ViewTier::Blocks b;
+			b.stereo = stereo.has_value();
+			b.camera = camera.has_value();
+			b.projection = projection.has_value();
+			return ViewTier::Offered(b, tiers_listed);
+		}
 		std::vector<SpatialControlSpec> controls;
 		VR::NearField::Hands hands{};
 		std::optional<VR::HandCapture::Recipe> game_hands;
+		std::optional<PadXRProfile> padxr;
 		std::string notes;
 		std::string source_path;
 		bool from_user_folder = false;
@@ -656,6 +812,15 @@ namespace VR::ProfileDB
 	};
 
 	const std::vector<LoadIssue>& ValidateAtLaunch();
+
+	inline bool LaunchIssuesUseDialog(bool has_issues, bool batch_mode)
+	{
+		return has_issues && !batch_mode;
+	}
+
+	const std::vector<std::string_view>& ProjectionLeverOwed();
+
+	bool IsProjectionLeverOwed(std::string_view serial);
 
 	enum class StereoRail
 	{
@@ -691,6 +856,7 @@ namespace VR::ProfileDB
 		std::vector<u32> crcs;
 		bool has_stereo = false;
 		bool has_camera = false;
+		std::optional<ScreenCurve::Shape> screen_shape;
 		float separation = 0.0f;
 		float convergence = 0.0f;
 		bool conversion = false;
@@ -730,11 +896,7 @@ namespace VR::ProfileDB
 			size_t plain = 0, only = 0;
 			for (size_t i = 0; i < count; i++)
 			{
-#ifdef VR_PROFILEDB_PLANTED_CONVERSION_BLIND
-				if (true)
-#else
 				if (!at(i).second)
-#endif
 				{
 					plain++;
 					only = i;
@@ -782,7 +944,27 @@ namespace VR::ProfileDB
 
 	std::optional<std::string> ConversionTitle(std::string_view serial, u32 crc);
 
+	struct NamedPack
+	{
+		std::string pack;
+		std::string source;
+	};
+	NamedPack TexturePackFor(std::string_view serial, u32 crc);
+	bool HasConversion(std::string_view serial);
+
 	const Profile* Lookup(const std::string_view serial, u32 crc);
+
+	std::optional<ScreenCurve::Shape> ScreenShapeForScene(const Profile& p, int scene_rule);
+
+	struct ComfortGeometry
+	{
+		bool curved = true;
+		ScreenCurve::ShapeSource source = ScreenCurve::ShapeSource::Setting;
+		float arcmin_per_ndc = 6000.0f;
+		float distance_m = 2.0f;
+	};
+	inline constexpr float kComfortFlatAspect = 16.0f / 9.0f;
+	ComfortGeometry ComfortGeometryForSite(const Profile& p, int scene_rule);
 
 	struct RequirementGap
 	{

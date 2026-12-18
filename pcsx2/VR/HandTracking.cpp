@@ -3,6 +3,7 @@
 
 #include "VR/HandTracking.h"
 
+#include "VR/HandCapture.h"
 #include "VR/VRInput.h"
 #include "VR/XRSession.h"
 
@@ -25,22 +26,12 @@ namespace VR::HandTracking
 
 		bool PositionValid(const XrHandJointLocationEXT& j)
 		{
-#ifdef VR_HANDTRACK_PLANTED_IGNORE_VALID_BITS
-			(void)j;
-			return true;
-#else
 			return (j.locationFlags & XR_SPACE_LOCATION_POSITION_VALID_BIT) != 0;
-#endif
 		}
 
 		bool PoseValid(const XrHandJointLocationEXT& j)
 		{
-#ifdef VR_HANDTRACK_PLANTED_IGNORE_VALID_BITS
-			(void)j;
-			return true;
-#else
 			return (j.locationFlags & kPoseValid) == kPoseValid;
-#endif
 		}
 
 		XrInstance s_instance = XR_NULL_HANDLE;
@@ -94,11 +85,7 @@ namespace VR::HandTracking
 				return std::string();
 			case ProfileCheck::Failed:
 			default:
-#ifdef VR_HANDTRACK_PLANTED_FAILED_CHECK_CLEARS
-				return std::string();
-#else
 				return std::string(previous);
-#endif
 		}
 	}
 
@@ -119,11 +106,6 @@ namespace VR::HandTracking
 			{
 				std::string s;
 				const XrResult str = probe.to_string(path, &s);
-#ifdef VR_HANDTRACK_PLANTED_STRING_FAIL_IS_NAMED
-				check = ProfileCheck::Named;
-				name = s;
-				(void)str;
-#else
 				if (XR_SUCCEEDED(str))
 				{
 					check = ProfileCheck::Named;
@@ -131,7 +113,6 @@ namespace VR::HandTracking
 				}
 				else
 					r.failure[hand] = str;
-#endif
 			}
 			r.checks[hand] = check;
 			r.names[hand] = NextProfileName(previous[hand], check, name);
@@ -148,10 +129,6 @@ namespace VR::HandTracking
 	void ProfileCheckSchedule::Done(bool failed)
 	{
 		m_since = 0;
-#ifdef VR_HANDTRACK_PLANTED_FAILED_CHECK_NO_RETRY
-		(void)failed;
-		m_retry_owed = false;
-#else
 		if (failed && m_retries < kMaxQuickRetries)
 		{
 			++m_retries;
@@ -163,7 +140,6 @@ namespace VR::HandTracking
 			if (!failed)
 				m_retries = 0;
 		}
-#endif
 	}
 
 	void ProfileCheckSchedule::Reset()
@@ -175,11 +151,7 @@ namespace VR::HandTracking
 
 	std::array<bool, 2> ControllersInHands(const VRInputSnapshot& snap, const std::array<std::string, 2>& profiles)
 	{
-#ifdef VR_HANDTRACK_PLANTED_PROFILES_SWAPPED
-		return {ControllerInHand(snap.hands[0], profiles[1]), ControllerInHand(snap.hands[1], profiles[0])};
-#else
 		return {ControllerInHand(snap.hands[0], profiles[0]), ControllerInHand(snap.hands[1], profiles[1])};
-#endif
 	}
 
 	std::array<std::string, 2> CurrentProfiles()
@@ -189,20 +161,12 @@ namespace VR::HandTracking
 
 	std::array<std::string, 2> ProfilesAtSessionStart()
 	{
-#ifdef VR_HANDTRACK_PLANTED_SESSION_STARTS_BARE
-		return {};
-#else
 		return {kProfileUnchecked, kProfileUnchecked};
-#endif
 	}
 
 	bool ControllerInHand([[maybe_unused]] const VRHandState& hand, [[maybe_unused]] std::string_view profile)
 	{
-#ifdef VR_HANDTRACK_PLANTED_POSE_MEANS_CONTROLLER
-		return hand.aim_pose.valid || hand.grip_pose.valid;
-#else
 		return IsControllerProfile(profile);
-#endif
 	}
 
 	bool PinchSource::Step(const std::array<WristPinch::HandJoints, 2>& hands, const VRPose& head,
@@ -212,10 +176,8 @@ namespace VR::HandTracking
 		for (int h = 0; h < 2; ++h)
 		{
 			WristPinch::HandJoints joints = hands[h];
-#ifndef VR_HANDTRACK_PLANTED_NO_CONTROLLER_GATE
 			if (controller_in_hand[h])
 				joints.tracked = false;
-#endif
 			m_last[h] = m_detectors[h].Step(joints, head, params);
 			held = held || m_last[h].held;
 		}
@@ -233,12 +195,7 @@ namespace VR::HandTracking
 
 	bool SystemForEvents(const PadXRActions::ActionState& state, bool pinch_held)
 	{
-#ifdef VR_HANDTRACK_PLANTED_PINCH_NOT_MERGED
-		(void)pinch_held;
-		return state.SystemHeld();
-#else
 		return state.SystemHeld() || pinch_held;
-#endif
 	}
 
 	void SetExtensionEnabled(XrInstance instance, bool enabled)
@@ -366,10 +323,8 @@ namespace VR::HandTracking
 		if (!HaveTrackers() || !s_xrLocateHandJointsEXT || display_time == 0)
 		{
 			s_joints = {};
-#ifndef VR_HANDTRACK_PLANTED_HELD_SURVIVES
 			s_source.Reset();
 			Publish(false);
-#endif
 			return false;
 		}
 
@@ -401,6 +356,14 @@ namespace VR::HandTracking
 			}
 			hands[h] = JointsFromLocations(locations.isActive == XR_TRUE, joints.data(), locations.jointCount);
 			s_joints[h] = JointSetFromLocations(locations.isActive == XR_TRUE, joints.data(), locations.jointCount);
+		}
+		{
+			static VR::HandCapture::NoTrackedHandWatch s_no_hand;
+			const double now_s = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+			VR::HandCapture::Module& cap = VR::HandCapture::Global();
+			const bool watching = cap.Enabled() && cap.GetState() == VR::HandCapture::State::Watching;
+			if (s_no_hand.Step(now_s, s_joints[0].active || s_joints[1].active, watching))
+				Console.WriteLn(VR::HandCapture::kNoTrackedHandLine);
 		}
 
 		VRPose head = snap.head_pose;
@@ -436,25 +399,6 @@ namespace VR::HandTracking
 		return s_joints;
 	}
 
-	void SetJointsForTest(const std::array<NearField::JointSet, 2>& sets)
-	{
-		s_joints = sets;
-	}
 
-	bool StepForTest(const std::array<WristPinch::HandJoints, 2>& hands, const VRPose& head,
-		const std::array<bool, 2>& controller_in_hand)
-	{
-		const bool held = s_source.Step(hands, head, controller_in_hand);
-		Publish(held);
-		return held;
-	}
 
-	void ResetForTest()
-	{
-		s_trackers = {XR_NULL_HANDLE, XR_NULL_HANDLE};
-		s_source.Reset();
-		s_locate_warned = false;
-		s_joints = {};
-		Publish(false);
-	}
 }

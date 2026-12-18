@@ -35,10 +35,13 @@
 #include "pcsx2/SPU2/spu2.h"
 #include "pcsx2/VMManager.h"
 #ifdef ENABLE_VR
+#include "pcsx2/VR/VRBigPicture.h"
+#include "pcsx2/VR/DisplayFit.h"
 #include "pcsx2/VR/VRManager.h"
 #include "pcsx2/VR/VRProfileDB.h"
 #include "pcsx2/VR/VRRelaunch.h"
 #include "pcsx2/VR/LegacyDataImport.h"
+#include "pcsx2/VR/QuickMenuPad.h"
 #endif
 
 #include "common/Assertions.h"
@@ -104,8 +107,6 @@ static std::unique_ptr<INISettingsInterface> s_base_settings_interface;
 static std::unique_ptr<INISettingsInterface> s_secrets_settings_interface;
 static bool s_batch_mode = false;
 static QStringList s_launch_arguments;
-static std::mutex s_last_boot_mutex;
-static std::optional<VMBootParameters> s_last_boot;
 #ifdef ENABLE_VR
 static VR::Relaunch::Pending s_restart;
 #endif
@@ -221,10 +222,6 @@ void EmuThread::startVM(std::shared_ptr<VMBootParameters> boot_params)
 	{
 		QMetaObject::invokeMethod(this, "startVM", Qt::QueuedConnection, Q_ARG(std::shared_ptr<VMBootParameters>, boot_params));
 		return;
-	}
-	{
-		std::unique_lock lock(s_last_boot_mutex);
-		s_last_boot = *boot_params;
 	}
 
 	m_is_rendering_to_main = shouldRenderToMain();
@@ -1283,31 +1280,7 @@ static void StartEmulatorRestart(bool to_game_list, const std::function<void(std
 	std::vector<std::string> original;
 	for (qsizetype i = 1; i < s_launch_arguments.size(); i++)
 		original.push_back(s_launch_arguments[i].toStdString());
-	VR::Relaunch::Boot boot;
-	if (to_game_list)
-		boot.source = VR::Relaunch::Boot::Source::None;
-	else
-	{
-		std::unique_lock lock(s_last_boot_mutex);
-		if (s_last_boot.has_value())
-		{
-			const VMBootParameters& b = s_last_boot.value();
-			boot.elf_override = b.elf_override;
-			boot.path = b.filename;
-			boot.fast_boot = b.fast_boot;
-			if (b.source_type == CDVD_SourceType::Disc)
-				boot.source = VR::Relaunch::Boot::Source::Disc;
-			else if (b.source_type == CDVD_SourceType::NoDisc)
-				boot.source = VR::Relaunch::Boot::Source::NoDisc;
-			else if (!b.filename.empty() || !b.elf_override.empty())
-			{
-				boot.source = VR::Relaunch::Boot::Source::File;
-				const std::string now = VMManager::GetDiscPath();
-				if (!now.empty() && b.elf_override.empty())
-					boot.path = now;
-			}
-		}
-	}
+	const VR::Relaunch::Boot boot = VR::Relaunch::RestartBoot(to_game_list, VMManager::GetDiscPath());
 	std::vector<std::string> args = VR::Relaunch::BuildArgs(original, boot);
 	const size_t count = args.size();
 	QString why;
@@ -1533,6 +1506,28 @@ bool QtHost::InitializeConfig()
 			s_base_settings_interface->Save();
 		}
 	}
+
+#ifdef ENABLE_VR
+	if (const VR::QuickMenuPad::HomeStepReport r = VR::QuickMenuPad::ApplyHomeStepOnce(*s_base_settings_interface); r.ran)
+	{
+		if (r.old_quick_menu_default_removed)
+			Console.WriteLn("(VR) Home button: the earlier build's quick menu binding (SDL-0..3/Guide) removed; Select + D-pad Down held 1 s opens the quick menu.");
+		if (!r.added_to_pause_menu.empty())
+			Console.WriteLn(fmt::format("(VR) Home button: added to the pause menu once ({}), beside its existing binding.",
+				StringUtil::JoinString(r.added_to_pause_menu.begin(), r.added_to_pause_menu.end(), ", ")));
+		else
+			Console.WriteLn("(VR) Home button: the pause menu already had it; nothing added.");
+		if (!r.analog_cleared.empty())
+			Console.WriteLn(fmt::format("(VR) Home button: taken off the analog toggle ({}); unbound now: {}.",
+				StringUtil::JoinString(r.analog_cleared.begin(), r.analog_cleared.end(), ", "),
+				r.analog_left_unbound.empty() ? std::string("none") :
+												StringUtil::JoinString(r.analog_left_unbound.begin(), r.analog_left_unbound.end(), ", ")));
+		for (const std::string& other : r.other_home_bindings)
+			Console.Warning(fmt::format("(VR) Home button: also bound to {}; left as it is (a home press does that too).", other));
+		if (r.changed)
+			s_base_settings_interface->Save();
+	}
+#endif
 
 	const std::string secrets_path = Path::Combine(EmuFolders::Settings, "secrets.ini");
 	const bool secrets_settings_exists = FileSystem::FileExists(secrets_path.c_str());
@@ -2252,6 +2247,7 @@ void QtHost::PrintCommandLineHelp(const std::string_view progname)
 	std::fprintf(stderr, "  -datapath <path>: Specify the directory to be used for all application data.\n");
 	std::fprintf(stderr, "  -elf <file>: Overrides the boot ELF with the specified filename.\n");
 	std::fprintf(stderr, "  -gameargs <string>: passes the specified quoted space-delimited string of launch arguments.\n");
+	std::fprintf(stderr, "  -texturepack <name>: Load this texture pack folder (or the one folder of this pack name) for the game started.\n");
 	std::fprintf(stderr, "  -disc <path>: Uses the specified host DVD drive as a source.\n");
 	std::fprintf(stderr, "  -logfile <path>: Writes the application log to path instead of emulog.txt.\n");
 	std::fprintf(stderr, "  -bios: Starts the BIOS (System Menu/OSDSYS).\n");
@@ -2275,6 +2271,7 @@ void QtHost::PrintCommandLineHelp(const std::string_view progname)
 #ifdef ENABLE_VR_SEATS
 	std::fprintf(stderr, "  --vr-seat <n>: Arm VR bound to XR seat n (1..4; 1 = default runtime). Implies --vr.\n");
 	std::fprintf(stderr, "  --vr-cast <n>: Also show the other split-screen player's view on XR seat n (2..4).\n");
+	std::fprintf(stderr, "  --vr-cast 2,3,4: Show player 1's picture on several XR seats (split/shared screen, 3-4 players).\n");
 	std::fprintf(stderr, "  --vr-seat-dirs <a:b:c>: Runtime dirs of XR seats 2..4 for this launch only\n"
 						 "    (replaces [VR] XrSeatRuntimeDirs for this run; never saved).\n");
 	std::fprintf(stderr, "  --vr-seat-jsons <a:b:c>: Runtime manifests of XR seats 2..4 for this launch only\n"
@@ -2283,6 +2280,8 @@ void QtHost::PrintCommandLineHelp(const std::string_view progname)
 	std::fprintf(stderr, "  --vr: Arm VR for THIS launch (explicit per-invocation signal; no environment\n"
 						 "    variable ever arms VR). Without it the binary runs flat and never creates\n"
 						 "    an OpenXR instance. The shipped launch-vr-session.sh passes it.\n");
+	std::fprintf(stderr, "  --vr-glasses: Player 1 is on AR glasses for THIS launch: world projection is fitted to their\n"
+						 "    narrow display. The shipped launch-vr-session.sh passes it for --runtime penguinlens.\n");
 	std::fprintf(stderr, "  -vr-info: Prints OpenXR runtime/headset information and exits.\n");
 #endif
 	std::fprintf(stderr, "  --: Signals that no more arguments will follow and the remaining\n"
@@ -2332,6 +2331,11 @@ bool QtHost::ParseCommandLineOptions(const QStringList& args, std::shared_ptr<VM
 				VR::SetLaunchRequestedVR(true);
 				continue;
 			}
+			else if (CHECK_ARG(QStringLiteral("--vr-glasses")) || CHECK_ARG(QStringLiteral("-vr-glasses")))
+			{
+				VR::DisplayFit::SetLaunchedAsGlasses(true);
+				continue;
+			}
 #ifndef ENABLE_VR_SEATS
 			else if (CHECK_ARG(QStringLiteral("--vr-seat")) || CHECK_ARG(QStringLiteral("-vr-seat")) ||
 					 CHECK_ARG(QStringLiteral("--vr-cast")) || CHECK_ARG(QStringLiteral("-vr-cast")) ||
@@ -2358,14 +2362,29 @@ bool QtHost::ParseCommandLineOptions(const QStringList& args, std::shared_ptr<VM
 			}
 			else if (CHECK_ARG_PARAM(QStringLiteral("--vr-cast")) || CHECK_ARG_PARAM(QStringLiteral("-vr-cast")))
 			{
-				bool cast_ok = false;
-				const int cseat = (++it)->toInt(&cast_ok);
-				if (!cast_ok || cseat < 2 || cseat > 4)
+				const QString cast_arg = *(++it);
+				if (!cast_arg.contains(QLatin1Char(',')))
 				{
-					std::fprintf(stderr, "--vr-cast wants a seat 2..4\n");
-					return false;
+					bool cast_ok = false;
+					const int cseat = cast_arg.toInt(&cast_ok);
+					if (!cast_ok || cseat < 2 || cseat > 4)
+					{
+						std::fprintf(stderr, "--vr-cast wants a seat 2..4\n");
+						return false;
+					}
+					VR::SetSeatCastTarget(cseat);
 				}
-				VR::SetSeatCastTarget(cseat);
+				else
+				{
+					unsigned cast_mask = 0;
+					std::string cast_why;
+					if (!VR::ParseCastList(cast_arg.toStdString(), &cast_mask, &cast_why))
+					{
+						std::fprintf(stderr, "--vr-cast: %s\n", cast_why.c_str());
+						return false;
+					}
+					VR::SetSeatCastMask(cast_mask);
+				}
 				VR::SetLaunchRequestedVR(true);
 				continue;
 			}
@@ -2449,6 +2468,18 @@ bool QtHost::ParseCommandLineOptions(const QStringList& args, std::shared_ptr<VM
 			else if (CHECK_ARG_PARAM(QStringLiteral("-gameargs")))
 			{
 				EmuConfig.CurrentGameArgs = (++it)->toStdString();
+				continue;
+			}
+			else if (CHECK_ARG_PARAM(QStringLiteral("-texturepack")))
+			{
+				const QString value = *(++it);
+				if (!VMManager::IsTexturePackName(value.toStdString()))
+				{
+					QMessageBox::critical(nullptr, QStringLiteral("Error"),
+						QStringLiteral("-texturepack '%1' is not a texture pack folder name").arg(value));
+					return false;
+				}
+				AutoBoot(autoboot)->texture_pack = value.toStdString();
 				continue;
 			}
 			else if (CHECK_ARG_PARAM(QStringLiteral("-disc")))
@@ -2741,7 +2772,14 @@ int main(int argc, char* argv[])
 			msg += QStringLiteral("These files are SKIPPED for this session. Where a shipped profile "
 								  "exists for the same game, it is used instead. Fix or remove the "
 								  "listed files — this check runs at every launch.");
-			QMessageBox::critical(nullptr, QStringLiteral("Invalid VR profiles"), msg);
+			if (VR::ProfileDB::LaunchIssuesUseDialog(!issues.empty(), s_batch_mode))
+				QMessageBox::critical(nullptr, QStringLiteral("Invalid VR profiles"), msg);
+			else
+			{
+				const std::string text = msg.toStdString();
+				std::fprintf(stderr, "(VR) ProfileDB: batch mode, no dialog: %s\n", text.c_str());
+				Console.ErrorFmt("(VR) ProfileDB: batch mode, no dialog: {}", text);
+			}
 		}
 
 		if (!s_batch_mode)
@@ -2785,8 +2823,21 @@ int main(int argc, char* argv[])
 		g_main_window->activateWindow();
 	}
 
-	if (s_start_big_picture_mode || Host::GetBaseBoolSettingValue("UI", "StartBigPictureMode", false))
-		g_emu_thread->startFullscreenUI(s_start_fullscreen || Host::GetBaseBoolSettingValue("UI", "StartFullscreen", false));
+	{
+		bool start_big_picture = s_start_big_picture_mode || Host::GetBaseBoolSettingValue("UI", "StartBigPictureMode", false);
+#ifdef ENABLE_VR
+		const bool vr_list = VR::BigPicture::VrListFor(VR::LaunchRequestedVR(), VR::GetLaunchSeat());
+		if (VR::BigPicture::ImpliedByVR(vr_list, start_big_picture, false, s_nogui_mode, s_batch_mode))
+		{
+			Console.WriteLn("(VR) Starting in Big Picture mode, so the game list shows in the headset.");
+			start_big_picture = true;
+		}
+		else if (VR::LaunchRequestedVR() && !vr_list)
+			Console.WriteLn("(VR) Player %d (--vr-seat): no game list of its own; player 1 picks the game.", VR::GetLaunchSeat());
+#endif
+		if (start_big_picture)
+			g_emu_thread->startFullscreenUI(s_start_fullscreen || Host::GetBaseBoolSettingValue("UI", "StartFullscreen", false));
+	}
 
 	if (s_boot_and_debug || DebuggerWindow::shouldShowOnStartup())
 	{

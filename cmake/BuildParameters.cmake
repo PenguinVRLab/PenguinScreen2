@@ -247,7 +247,7 @@ if(ENABLE_VR)
 	# therefore compiles the seat code out (pcsx2/CMakeLists.txt lists the seat
 	# sources under the same condition) and --vr-seat/--vr-cast refuse there.
 	if(NOT WIN32)
-		list(APPEND PCSX2_DEFS ENABLE_VR_SEATS)
+		list(APPEND PCSX2_DEFS ENABLE_VR_SEATS SK_HAVE_SEATS)
 	endif()
 endif()
 

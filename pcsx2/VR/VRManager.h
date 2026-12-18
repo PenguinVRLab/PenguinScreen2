@@ -4,6 +4,7 @@
 #pragma once
 
 #include <string>
+#include <string_view>
 
 class GSTexture;
 
@@ -27,8 +28,11 @@ namespace VR
 
 	void SetLaunchSeat(int seat);
 	void SetSeatCastTarget(int seat);
+	void SetSeatCastMask(unsigned seat_mask);
+	unsigned SeatCastMask();
 	int SeatCastTarget();
 	bool SeatCastArmed();
+	bool ParseCastList(std::string_view text, unsigned* seat_mask, std::string* why);
 	int GetLaunchSeat();
 	void SetLaunchSeatRuntimeDirs(std::string dirs);
 	std::string ResolveSeatRuntimeDir(int seat);
@@ -44,6 +48,8 @@ namespace VR
 	{
 		return (cfg_enable || launch_armed) && stereo_mode && profile_ok && (launch_armed || render_armed);
 	}
+
+	void OnGameEnded();
 
 	enum class SessionStatus
 	{

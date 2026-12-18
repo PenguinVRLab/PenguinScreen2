@@ -4,14 +4,21 @@
 #pragma once
 
 #include "VR/PadXRCore.h"
+#include "VR/PadXRMotion.h"
+#include "VR/PadXRSnapTurn.h"
 #include "VR/VRInputState.h"
 #include "VR/VRProfileDB.h"
 
 #include "common/Pcsx2Defs.h"
+#include "VR/PadXRSeatMap.h"
 
+#include <functional>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
+#include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 class MemoryInterface;
@@ -20,6 +27,7 @@ namespace VR::PadXR
 {
 	static constexpr u32 kPorts = 8;
 	static constexpr u32 kSeats = 4;
+	static_assert(kSeats == kSeatMapSeats, "the seat-to-port map (VR/PadXRSeatMap.h) covers every seat");
 
 	enum class DisarmReason : u8
 	{
@@ -46,6 +54,7 @@ namespace VR::PadXR
 		void stick(Axis axis, Claim mode, float value);
 		void stickOwnByte(Axis axis, u8 value);
 		void stickUnits(Axis axis, int units);
+		void stickYield(Axis axis, float value);
 		void pressure(int bit, u8 value, bool own = false);
 		void cue(const Cue& c);
 		void host(HostAction a);
@@ -115,8 +124,13 @@ namespace VR::PadXR
 	void OnPollByte(u32 port, size_t byte_index);
 	void OnTransaction(u32 port);
 	u32 Word(u32 port, u32 raw);
+	void Chord(u32 port, u32 buttons);
 	u8 Stick(u32 port, Axis axis, u8 real);
 	u8 PollStick(u32 port, Axis axis, u8 real);
+
+	static constexpr float kPlayerStickRest = 0.10f;
+	constexpr int StickOf(Axis a) { return (a == Axis::LX || a == Axis::LY) ? 0 : 1; }
+	bool PlayerStickMoved(u32 port, int stick);
 	int Pressure(u32 port, size_t poll_byte, u8 real);
 	bool PressureActive(u32 port);
 
@@ -125,6 +139,10 @@ namespace VR::PadXR
 	bool GatePass(GuestReadFn read, const std::vector<ProfileDB::CameraGuard>& guards);
 
 	bool SendCue(u32 seat, const Cue& c);
+	void GameRumble(u32 port, float large_motor, float small_motor);
+	void PauseRumble();
+	void HeadsetPadObserveUi();
+	void OnVMStopped();
 	struct CueCounts
 	{
 		u64 sent = 0;
@@ -170,12 +188,74 @@ namespace VR::PadXR
 		u8 (*probe_stick)(Axis axis, u8 real) = nullptr;
 		u8 (*probe_pressure)(int bit, u8 real) = nullptr;
 		void (*pulse)(int hand, float amplitude, float seconds, u8 locus) = nullptr;
+		bool (*seat_pulse)(u32 seat, int hand, float amplitude, float seconds, u8 locus) = nullptr;
+		void (*rumble)(u32 seat, float large, float small) = nullptr;
+		void (*pad_rumble)(u32 seat, float large, float small) = nullptr;
+		void (*seat_rumble)(u32 seat, float hand_large, float hand_small, float pad_large, float pad_small) = nullptr;
 		void (*log)(const char* line) = nullptr;
 		bool (*ui_owns_input)() = nullptr;
+		VRInputSnapshot (*seat_snapshot)(u32 seat) = nullptr;
+		Motion::Settings (*motion)() = nullptr;
+		bool (*pad_analog)(u32 port) = nullptr;
+		bool (*head_driven)() = nullptr;
+		bool (*camera_armed)() = nullptr;
+		const std::vector<ProfileDB::CameraGuard>* (*snap_turn_when)() = nullptr;
+		SnapTurn::TurnOption (*turn_option)() = nullptr;
+		bool (*motion_trace)() = nullptr;
+		u8 (*control_owned)(u32 seat, int hand) = nullptr;
+		SeatPortConfig (*seat_ports)() = nullptr;
+		void (*notice)(const char* text) = nullptr;
+		const std::vector<ProfileDB::PadXRMemberSpec>* (*padxr_members)() = nullptr;
+		bool (*seat1_live)() = nullptr;
+		unsigned (*extra_seats)() = nullptr;
+		void (*host)(HostAction a, int seat) = nullptr;
+		void (*host_seats)(HostAction a, unsigned seat_mask) = nullptr;
 	};
+
+	void PublishControlOwned(u32 seat, u8 left, u8 right);
+	u8 ControlOwned(u32 seat, int hand);
+
+	bool SeatToPort(u32 seat, u32* port);
+	SeatPortMap CurrentSeatMap();
+	bool SnapTurnWantedNow();
+
+	static constexpr std::string_view kPadMotionKind = "padMotion";
+	static constexpr std::string_view kSnapTurnKind = "snapTurn";
+	u8 PlayerStickByte(u32 port, Axis axis);
 
 	static constexpr u8 kUiRestStick = 0x7F;
 	bool UiOwnsInput();
+	static constexpr u32 kUiSeat = 0;
+	bool UiOwnsSeat(u32 seat);
+	bool UiOwnsPort(u32 port);
+	bool IsPlayerOnesDevice(u32 device_ports, bool lone_pad);
+	bool MenuTakesDevice(u32 device_ports, bool lone_pad = false);
+	bool MenuOpensFromDevice(u32 device_ports, bool lone_pad = false);
+	bool MenuHotkeyRefused(bool gamepad, bool vr_session_running, bool ui_owns_input, u32 device_ports, bool lone_pad);
+	struct ConnectedDevice
+	{
+		u32 id = 0;
+		u32 ports = 0;
+		bool gamepad = false;
+	};
+	bool IsLonePad(u32 device, const std::vector<ConnectedDevice>& connected, bool other_seat_live,
+		bool player_one_headset_pad = false);
+	class MenuHeld
+	{
+	public:
+		using Takes = std::function<bool(u32 device)>;
+		using Release = std::function<void(u32 device, u32 key, bool in_menus)>;
+		static constexpr u32 kAxisTag = 0x10000u;
+		static constexpr u32 AxisKey(u32 negative, u32 positive) { return kAxisTag | (negative << 8) | positive; }
+
+		std::optional<float> Value(u32 device, u32 key, float value, const Takes& takes);
+		void ReleaseRefused(const Takes& takes, const Release& release);
+		void Clear() { m_held.clear(); }
+
+	private:
+		bool TakenDeviceHolds(u32 except, u32 key, const Takes& takes) const;
+		std::unordered_map<u32, std::unordered_set<u32>> m_held;
+	};
 
 	Env DefaultEnv();
 
@@ -184,7 +264,8 @@ namespace VR::PadXR
 
 	u16 StepHolding(EdgeScheduler& s, u16 held);
 
-	void ResetForTest(const Env& env);
+
+	Motion::PadMap CurrentPadMap();
 }
 
 namespace VR::PadLook

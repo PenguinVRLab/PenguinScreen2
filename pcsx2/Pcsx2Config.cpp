@@ -13,6 +13,7 @@
 #include "CDVD/CDVDcommon.h"
 #include "Host.h"
 #include "Host/AudioStream.h"
+#include "INISettingsInterface.h"
 #include "SIO/Memcard/MemoryCardFile.h"
 #include "SIO/Pad/Pad.h"
 #include "USB/USB.h"
@@ -1914,6 +1915,27 @@ bool Pcsx2Config::AchievementsOptions::operator!=(const AchievementsOptions& rig
 	return !this->operator==(right);
 }
 
+namespace
+{
+	int SnapDegreesFromText(const std::string& typed)
+	{
+		size_t b = typed.find_first_not_of(" \t");
+		if (b == std::string::npos)
+			return 0;
+		const size_t e = typed.find_last_not_of(" \t");
+		const std::string core = typed.substr(b, e - b + 1);
+		size_t d = core[0] == '-' ? 1 : 0;
+		if (d >= core.size())
+			return 0;
+		for (size_t k = d; k < core.size(); k++)
+		{
+			if (core[k] < '0' || core[k] > '9')
+				return 0;
+		}
+		return StringUtil::FromChars<int>(core, 10).value_or(0);
+	}
+}
+
 Pcsx2Config::VROptions::VROptions() = default;
 
 void Pcsx2Config::VROptions::LoadSave(SettingsWrapper& wrap)
@@ -1923,9 +1945,14 @@ void Pcsx2Config::VROptions::LoadSave(SettingsWrapper& wrap)
 	SettingsWrapEntry(Enable);
 	SettingsWrapEntry(ScreenDistance);
 	SettingsWrapEntry(ScreenHeight);
+	wrap.Entry(CURRENT_SETTINGS_SECTION, "FlatScreenDistance", FlatScreenDistance,
+		wrap.IsLoading() ? FlatScreenDistanceFallback(wrap.GetSettingsInterface()) : FlatScreenDistance);
 	SettingsWrapEntry(ScreenVerticalOffset);
 	SettingsWrapEntry(ScreenArcDeg);
+	SettingsWrapEntry(ScreenShape);
 	SettingsWrapEntry(DisplayFitFill);
+	SettingsWrapEntry(GlassesWorldFit);
+	SettingsWrapEntry(GlassesWorldFollowPitch);
 	SettingsWrapEntry(ScreenFollowsPatchAspect);
 	SettingsWrapEntry(ScreenCurveFallback);
 	SettingsWrapEntry(ScreenForceFallback);
@@ -1936,14 +1963,23 @@ void Pcsx2Config::VROptions::LoadSave(SettingsWrapper& wrap)
 	SettingsWrapEntry(StereoSeparation);
 	SettingsWrapEntry(StereoConvergence);
 	SettingsWrapEntry(HeadCamera);
+	SettingsWrapEntry(PadMotion);
+	SettingsWrapEntry(PadXRGamepadTurn);
+	SettingsWrapEntry(PadXRSnapTurnDegrees);
+	if (wrap.IsLoading())
+	{
+		std::string typed = std::to_string(PadXRSnapTurnDegrees);
+		wrap.Entry(CURRENT_SETTINGS_SECTION, "PadXRSnapTurnDegrees", typed, typed);
+		PadXRSnapTurnDegrees = SnapDegreesFromText(typed);
+	}
 	SettingsWrapEntry(GameFov);
-	SettingsWrapEntry(WorldProjection);
 	SettingsWrapEntry(XrSeatRuntimeDirs);
 	SettingsWrapEntry(XrSeatRuntimeJsons);
 
 	if (wrap.IsLoading())
 	{
 		ScreenDistance = std::clamp(ScreenDistance, 0.5f, 10.0f);
+		FlatScreenDistance = std::clamp(FlatScreenDistance, 0.5f, 10.0f);
 		ScreenHeight = std::clamp(ScreenHeight, 0.3f, 6.0f);
 		ScreenVerticalOffset = std::clamp(ScreenVerticalOffset, -2.0f, 2.0f);
 		ScreenArcDeg = std::clamp(ScreenArcDeg, 0.0f, 270.0f);
@@ -1954,17 +1990,142 @@ void Pcsx2Config::VROptions::LoadSave(SettingsWrapper& wrap)
 	}
 }
 
+namespace
+{
+	bool CarryOldDistanceToFlat(SettingsInterface& si)
+	{
+		if (si.ContainsValue("VR", "FlatScreenDistance") || !si.ContainsValue("VR", "ScreenDistance") ||
+			si.GetBoolValue("VR", Pcsx2Config::VROptions::SCREEN_SIZES_SPLIT_KEY, false))
+			return false;
+		si.SetFloatValue("VR", "FlatScreenDistance", si.GetFloatValue("VR", "ScreenDistance", 2.0f));
+		return true;
+	}
+}
+
+bool Pcsx2Config::VROptions::PinFlatScreenDistance(SettingsInterface& si)
+{
+	if (!si.ContainsValue("VR", "FlatScreenDistance") && !si.ContainsValue("VR", "ScreenDistance"))
+	{
+		if (!si.ContainsValue("VR", SCREEN_SIZES_SPLIT_KEY))
+			si.SetBoolValue("VR", SCREEN_SIZES_SPLIT_KEY, true);
+		return false;
+	}
+	return CarryOldDistanceToFlat(si);
+}
+
+float Pcsx2Config::VROptions::FlatScreenDistanceFallback(const SettingsInterface& si)
+{
+	for (u32 i = 0; i < si.GetReadLayerCount(); i++)
+	{
+		const SettingsInterface* layer = si.GetReadLayer(i);
+		if (!layer || !layer->ContainsValue("VR", "ScreenDistance") || layer->GetBoolValue("VR", SCREEN_SIZES_SPLIT_KEY, false))
+			continue;
+		return std::clamp(layer->GetFloatValue("VR", "ScreenDistance", 2.0f), 0.5f, 10.0f);
+	}
+	return VROptions().FlatScreenDistance;
+}
+
+bool Pcsx2Config::VROptions::CarryOverGameScreenDistance(SettingsInterface& game_layer)
+{
+	return CarryOldDistanceToFlat(game_layer);
+}
+
+bool Pcsx2Config::VROptions::TieHeadCameraToShape(SettingsInterface& si, std::string_view shape_value)
+{
+	if (shape_value != "flat" && shape_value != "curved")
+		return false;
+	si.SetBoolValue("VR", "HeadCamera", shape_value == "curved");
+	return true;
+}
+
+bool Pcsx2Config::VROptions::SaveShapeToGameSettings(const std::string& game_ini_path, std::string_view shape_value)
+{
+	if (shape_value != "flat" && shape_value != "curved")
+		return false;
+	INISettingsInterface gsi(game_ini_path);
+	gsi.Load();
+	gsi.SetStringValue("VR", "ScreenShape", std::string(shape_value).c_str());
+	TieHeadCameraToShape(gsi, shape_value);
+	return gsi.Save();
+}
+
+bool Pcsx2Config::VROptions::SaveHeadCameraToGameSettings(const std::string& game_ini_path, bool head_camera)
+{
+	if (game_ini_path.empty())
+		return false;
+	INISettingsInterface gsi(game_ini_path);
+	gsi.Load();
+	gsi.SetBoolValue("VR", "HeadCamera", head_camera);
+	return gsi.Save();
+}
+
+bool Pcsx2Config::VROptions::SaveGameHandsToGameSettings(const std::string& game_ini_path, bool game_hands)
+{
+	if (game_ini_path.empty())
+		return false;
+	INISettingsInterface gsi(game_ini_path);
+	gsi.Load();
+	gsi.SetBoolValue("VR", "GameHands", game_hands);
+	return gsi.Save();
+}
+
+Pcsx2Config::VROptions::QuickMenuHeadCameraRowState Pcsx2Config::VROptions::QuickMenuHeadCameraRow(
+	u32 game_crc, std::string_view running_shape)
+{
+	if (game_crc == 0)
+		return QuickMenuHeadCameraRowState::NoGame;
+	return (running_shape == "curved") ? QuickMenuHeadCameraRowState::Curved : QuickMenuHeadCameraRowState::Flat;
+}
+
+static constexpr Pcsx2Config::VROptions::QuickMenuSavingRow s_quick_menu_saving_rows[] = {
+	{"FlatScreenDistance", Pcsx2Config::VROptions::QuickMenuLayer::AllGames},
+	{"ScreenHeight", Pcsx2Config::VROptions::QuickMenuLayer::AllGames},
+	{"ScreenDistance", Pcsx2Config::VROptions::QuickMenuLayer::AllGames},
+	{"ScreenVerticalOffset", Pcsx2Config::VROptions::QuickMenuLayer::AllGames},
+	{"ScreenShape", Pcsx2Config::VROptions::QuickMenuLayer::ThisGame},
+	{"ScreenArcDeg", Pcsx2Config::VROptions::QuickMenuLayer::AllGames},
+	{"StereoMode", Pcsx2Config::VROptions::QuickMenuLayer::AllGames},
+	{"HeadCamera", Pcsx2Config::VROptions::QuickMenuLayer::ThisGame},
+	{"GameHands", Pcsx2Config::VROptions::QuickMenuLayer::ThisGame},
+	{"Tier", Pcsx2Config::VROptions::QuickMenuLayer::ThisGame},
+};
+
+const Pcsx2Config::VROptions::QuickMenuSavingRow* Pcsx2Config::VROptions::QuickMenuSavingRows(size_t* count)
+{
+	*count = std::size(s_quick_menu_saving_rows);
+	return s_quick_menu_saving_rows;
+}
+
+Pcsx2Config::VROptions::QuickMenuLayer Pcsx2Config::VROptions::QuickMenuRowLayer(std::string_view key)
+{
+	for (const QuickMenuSavingRow& row : s_quick_menu_saving_rows)
+	{
+		if (key == row.key)
+			return row.layer;
+	}
+	return QuickMenuLayer::AllGames;
+}
+
+const char* Pcsx2Config::VROptions::QuickMenuLayerLabel(QuickMenuLayer layer)
+{
+	return (layer == QuickMenuLayer::ThisGame) ? "This game" : "All games";
+}
+
+const char* Pcsx2Config::VROptions::QuickMenuRowLabel(std::string_view key)
+{
+	return QuickMenuLayerLabel(QuickMenuRowLayer(key));
+}
+
 bool Pcsx2Config::VROptions::operator==(const VROptions& right) const
 {
-	return OpEqu(Enable) && OpEqu(ScreenDistance) && OpEqu(ScreenHeight) &&
+	return OpEqu(Enable) && OpEqu(ScreenDistance) && OpEqu(ScreenHeight) && OpEqu(FlatScreenDistance) &&
 	       OpEqu(ScreenVerticalOffset) &&
-	       OpEqu(ScreenArcDeg) && OpEqu(DisplayFitFill) && OpEqu(ScreenFollowsPatchAspect) && OpEqu(ScreenCurveFallback) && OpEqu(ScreenForceFallback) &&
+	       OpEqu(ScreenArcDeg) && OpEqu(ScreenShape) && OpEqu(DisplayFitFill) && OpEqu(GlassesWorldFit) && OpEqu(GlassesWorldFollowPitch) && OpEqu(ScreenFollowsPatchAspect) && OpEqu(ScreenCurveFallback) && OpEqu(ScreenForceFallback) &&
 	       OpEqu(ScreenProjectorSupersample) && OpEqu(ScreenProjectorDepth) &&
 	       OpEqu(StereoMode) && OpEqu(StereoUseProfile) &&
 	       OpEqu(StereoSeparation) && OpEqu(StereoConvergence) &&
-	       OpEqu(HeadCamera) &&
-	       OpEqu(GameFov) &&
-	       OpEqu(WorldProjection);
+	       OpEqu(HeadCamera) && OpEqu(PadMotion) && OpEqu(PadXRGamepadTurn) && OpEqu(PadXRSnapTurnDegrees) &&
+	       OpEqu(GameFov);
 }
 
 bool Pcsx2Config::VROptions::operator!=(const VROptions& right) const

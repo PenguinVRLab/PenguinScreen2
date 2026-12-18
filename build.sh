@@ -1,6 +1,4 @@
 #!/bin/bash
-# PenguinScreen2 — one-stop build. Run it, get a binary. No other steps.
-# Verbose docs: README.md + STACK.md (exact validated versions live there).
 set -euo pipefail
 cd "$(dirname "$0")"
 
@@ -15,11 +13,6 @@ if [ ${#missing[@]} -gt 0 ]; then
   exit 1
 fi
 
-# Library preflight: probe the required dev libraries BEFORE configure so the
-# failure names every missing piece at once instead of dying one find_package
-# at a time. pkg-config name -> human name. Versions are the cmake minimums;
-# STACK.md carries the exact validated set and where to get the newer-than-
-# distro ones (Qt 6.10, SDL3, ryml, KDDockWidgets, plutovg/plutosvg).
 declare -A libs=(
   [libpng]="libpng >= 1.6.40"
   [libjpeg]="libjpeg (turbo)"
@@ -49,7 +42,7 @@ if [ ${#missing_libs[@]} -gt 0 ]; then
   echo "  libshaderc-dev libx11-dev libxrandr-dev libwayland-dev"
   echo
   echo "Some requirements are NEWER than distro packages (Qt 6.10.1, SDL3,"
-  echo "ryml, KDDockWidgets 2.3, plutovg/plutosvg) — STACK.md documents how to"
+  echo "ryml, KDDockWidgets 2.3, plutovg/plutosvg): STACK.md documents how to"
   echo "provide them (prefix build + -DCMAKE_PREFIX_PATH). The flatpak build"
   echo "avoids all of this; this script is the from-source path."
   echo
@@ -61,7 +54,7 @@ cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DENABLE_VR=ON -DENABLE_TESTS
 ninja -C build
 
 echo
-echo "OK — binary at build/bin/pcsx2-qt"
+echo "OK: binary at build/bin/pscreen2-qt"
 echo "First run: see README.md (BIOS setup, headset/OpenXR runtime, profiles)."
-echo "Per-game VR profiles: resources/vr-profiles/ (shipped) — copy a file into"
+echo "Per-game VR profiles: resources/vr-profiles/ (shipped). Copy a file into"
 echo "your user vrprofiles/ folder to customize; user files override per game."

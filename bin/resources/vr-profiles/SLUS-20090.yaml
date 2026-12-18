@@ -1,17 +1,18 @@
 # SPDX-FileCopyrightText: 2026 Patrick Carey
 # SPDX-License-Identifier: CC-BY-NC-4.0
-# PenguinScreen2 shipped profile — generated, data only.
+# PenguinScreen2 shipped profile: generated, data only.
 # Copyright (c) 2026 Patrick Carey. Licensed CC BY-NC 4.0 (non-commercial
 # use/share/adapt with attribution); COMMERCIAL RIGHTS RESERVED. This is
-# DATA, not part of the GPL emulator — see LICENSE.md in this folder.
+# DATA, not part of the GPL emulator; see LICENSE.md in this folder.
 # To customize: COPY this file into your user profiles folder and edit
-# the copy — a user file for the same serial overrides this one at
+# the copy. A user file for the same serial overrides this one at
 # launch. Do not edit here (read-only in flatpak installs).
 
 SLUS-20090:
   name: "TimeSplitters"
   crcs: [0xB4A004F2]
   tier: stereo
+  tiers: [projection, immersive, stereo]
   stereo: { separation: 0.02, convergence: 2.0, uvDraws: screen, pinUniformQ: true }
   split:
     layout: horizontal
@@ -21,7 +22,47 @@ SLUS-20090:
     localView: 0
     localPadPort: 0
     mode: local
+  audioxr:
+    seatBuses: true
+    calcVol:
+      enabled: true
+      hook: 0x00205338
+      expect: 0x0080482D
+      window: 4
+      sounds: 0x00312EC0
+      numPlayers: 0x003A2A34
+      players: 0x003A40A0
+      currentPlayer: 0x003A40A4
+      master: 0x003485E0
+      soundOn: 0x00348590
+      frame: 0x003A4354
+      lastFrame: 0x003A2370
+      startedCount: 0x003A2374
+      startedList: 0x01FA9D00
+      fixedVoice: 0x003A2358
+      fixedCore: 0x003A2354
+      nextCore: 0x003A2368
+      nextVoice: 0x003A236C
+    tag:
+      enabled: true
+      hook: 0x00205338
+      expect: 0x0080482D
+      window: 4
+      otherPercent: 100
+      playerPointer: 0x003A40A4
+      playerOffset: 0
+      numPlayers: 0x003A2A34
+      sounds: 0x00312EC0
+      caller:
+        - { ra: 0x002052D0 }
+        - { sp: 0, equals: 0x0028AE54 }
+        - { sp: 48, equals: 0x0028BEC8 }
   screen: { follow: head }
+  padxr:
+    snapTurn: on
+    snapTurnWhen:
+      - { pointer: 0x003A40A4, offset: 0x14, notEquals: 0x2, width: 4 }
+      - { pointer: 0x003A40A4, offset: 0x14, notEquals: 0x3, width: 4 }
   camera:
     base: { pointer: 0x003A40A4 }
     guards:
@@ -30,4 +71,44 @@ SLUS-20090:
       - { address: 0x003A405C, equals: 0, width: 4 }
     writes:
       - { address: 0x114, relative: true, encoding: f32, source: head_yaw, compose: delta, wrap: deg360, scale: 57.29578, axisSign: 1 }
-      - { address: 0x11C, relative: true, encoding: f32, source: head_pitch, compose: delta, scale: 57.29578, axisSign: 1, clampMin: -50, clampMax: 50 }
+      - { address: 0x11C, relative: true, encoding: f32, source: head_pitch, compose: delta, scale: 57.29578, axisSign: 1, clampMin: -50, clampMax: 50, whileProjected: headOnly, level: 0 }
+  fov:
+    default: game
+    levers:
+      - name: zoom-target
+        address: 0x108
+        encoding: f32
+        base: { pointer: 0x003A40A4, validate: { offset: 0x10, equals: 0xDF } }
+        calibration:
+          model: angle
+          pairs: [[60.0, 75.18], [75.0, 91.31], [90.0, 106.26]]
+        rates:
+          - { address: 0x003A17CC, stock: 3.3333333, reference: 60.0 }
+          - { address: 0x003A17D4, stock: 1.6666666, reference: 60.0 }
+    scenes:
+      - label: first-person
+        lever: zoom-target
+        target: screen
+        ramp: 0.0
+        when:
+          - { address: 0x003A276C, equals: 0x3, width: 4 }
+          - { address: 0x003A405C, equals: 0x0, width: 4 }
+          - { address: 0x003A2A34, equals: 0x1, width: 4 }
+          - { pointer: 0x003A40A4, offset: 0x14, notEquals: 0x2, width: 4 }
+          - { pointer: 0x003A40A4, offset: 0x14, notEquals: 0x3, width: 4 }
+  projection:
+    fallback: flat
+    axes:
+      yaw:   { drawn: { lookAt: { eye: 0x98, target: 0xB0 } }, body: { minusOwn: 0 } }
+      pitch: { drawn: { lookAt: { eye: 0x98, target: 0xB0 } }, body: { minusOwn: 1 } }
+    frustum: { model: degrees, readback: { offset: 0x104 }, tanX: 1.333333, tanY: 1.0 }
+    timing: { close: shown, latch: firstDraw, readToDraw: 1, frameAge: 3, writeToRead: 1 }
+    when:
+      - { address: 0x003A276C, equals: 0x3, width: 4 }
+      - { address: 0x003A4374, equals: 0x0, width: 4 }
+      - { address: 0x003A405C, equals: 0x0, width: 4 }
+      - { address: 0x003A2A34, equals: 0x1, width: 4 }
+      - { pointer: 0x003A40A4, offset: 0x128, notEquals: 0x4, width: 4 }
+      - { pointer: 0x003A40A4, offset: 0x128, notEquals: 0x6, width: 4 }
+      - { pointer: 0x003A40A4, offset: 0x128, notEquals: 0x7, width: 4 }
+      - { address: 0x0027B3F4, equals: 0xC6000020, width: 4 }

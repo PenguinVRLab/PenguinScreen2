@@ -261,27 +261,100 @@ std::optional<TextureName> GSTextureReplacements::ParseReplacementName(const std
 }
 
 static std::mutex s_wanted_pack_mutex;
-static std::string s_wanted_pack;
+static GSTextureReplacements::PackChoice s_pack_choice;
+static GSTextureReplacements::PackChoice s_map_choice;
 
-void GSTextureReplacements::SetWantedPack(std::string pack)
+bool GSTextureReplacements::SamePack(const PackChoice& a, const PackChoice& b)
 {
-	std::lock_guard lock(s_wanted_pack_mutex);
-	s_wanted_pack = std::move(pack);
+	return a.wanted == b.wanted && a.allow_only_pack == b.allow_only_pack;
 }
 
-std::string GSTextureReplacements::GetWantedPack()
+bool GSTextureReplacements::SetPackChoice(PackChoice choice)
 {
 	std::lock_guard lock(s_wanted_pack_mutex);
-	return s_wanted_pack;
+	const bool changed = !SamePack(s_pack_choice, choice);
+	s_pack_choice = std::move(choice);
+	return changed;
 }
 
-std::optional<std::string> GSTextureReplacements::SelectPackDirectory(const std::string& replacement_dir, std::string_view wanted, std::string* note)
+GSTextureReplacements::PackChoice GSTextureReplacements::GetPackChoice()
+{
+	std::lock_guard lock(s_wanted_pack_mutex);
+	return s_pack_choice;
+}
+
+GSTextureReplacements::PackChoice GSTextureReplacements::ChoosePack(std::string_view serial, u32 crc, const LaunchPack& launch,
+	std::string_view profile_pack, std::string_view profile_source, bool allow_only_pack)
+{
+	[[maybe_unused]] const bool launch_disc = launch.bound && launch.serial == serial && launch.crc == crc;
+	if (!launch.pack.empty() && launch_disc)
+		return {launch.pack, false, kLaunchPackSource};
+	if (!profile_pack.empty())
+		return {std::string(profile_pack), false, profile_source.empty() ? std::string("the profile") : std::string(profile_source)};
+	return {std::string(), allow_only_pack, "none named"};
+}
+
+bool GSTextureReplacements::MapIsCurrent(std::string_view map_serial, const PackChoice& map_choice, std::string_view serial, const PackChoice& choice)
+{
+	return map_serial == serial && SamePack(map_choice, choice);
+}
+
+static const std::regex& PackFolderRegex()
+{
+	static const std::regex pack_re("^[a-z0-9]+(?:-[a-z0-9]+)*--v[0-9][0-9a-z.\\-]*$");
+	return pack_re;
+}
+
+bool GSTextureReplacements::IsPackFolderName(std::string_view name)
+{
+	return std::regex_match(name.begin(), name.end(), PackFolderRegex());
+}
+
+bool GSTextureReplacements::IsPackBaseName(std::string_view name)
+{
+	static const std::regex base_re("^[a-z0-9]+(?:-[a-z0-9]+)*$");
+	return std::regex_match(name.begin(), name.end(), base_re);
+}
+
+bool GSTextureReplacements::PackPathLess(std::string_view a, std::string_view b)
+{
+	const auto is_sep = [](char c) { return c == '/' || c == '\\'; };
+	const auto up = [](char c) { return static_cast<unsigned char>((c >= 'a' && c <= 'z') ? (c - 'a' + 'A') : c); };
+	size_t i = 0, j = 0;
+	while (i < a.size() && j < b.size())
+	{
+		const bool sa = is_sep(a[i]), sb = is_sep(b[j]);
+		if (sa && sb)
+		{
+			i++;
+			j++;
+			continue;
+		}
+		if (sa != sb)
+			return sa;
+		const unsigned char ca = up(a[i]), cb = up(b[j]);
+		if (ca != cb)
+			return ca < cb;
+		i++;
+		j++;
+	}
+	return (a.size() - i) < (b.size() - j);
+}
+
+void GSTextureReplacements::SortPackFiles(std::vector<FILESYSTEM_FIND_DATA>& files)
+{
+	std::stable_sort(files.begin(), files.end(),
+		[](const FILESYSTEM_FIND_DATA& x, const FILESYSTEM_FIND_DATA& y) { return PackPathLess(x.FileName, y.FileName); });
+}
+
+std::optional<std::string> GSTextureReplacements::SelectPackDirectory(const std::string& replacement_dir, std::string_view wanted, std::string* note,
+	bool allow_only_pack, bool named_by_launch)
 {
 	if (note)
 		note->clear();
 	if (!FileSystem::DirectoryExists(replacement_dir.c_str()))
 		return std::nullopt;
-	static const std::regex pack_re("^[a-z0-9]+(?:-[a-z0-9]+)*--v[0-9][0-9a-z.\\-]*$");
+	const std::regex& pack_re = PackFolderRegex();
 	FileSystem::FindResultsArray entries;
 	FileSystem::FindFiles(replacement_dir.c_str(), "*", FILESYSTEM_FIND_FILES | FILESYSTEM_FIND_FOLDERS, &entries);
 	std::vector<std::string> packs;
@@ -291,11 +364,7 @@ std::optional<std::string> GSTextureReplacements::SelectPackDirectory(const std:
 		const std::string name(Path::GetFileName(fd.FileName));
 		if (name.empty() || name[0] == '.')
 			continue;
-#ifdef GS_TEXPACK_PLANTED_ANYFOLDER
-		if (fd.Attributes & FILESYSTEM_FILE_ATTRIBUTE_DIRECTORY)
-#else
 		if ((fd.Attributes & FILESYSTEM_FILE_ATTRIBUTE_DIRECTORY) && std::regex_match(name, pack_re))
-#endif
 			packs.push_back(name);
 		else
 			loose++;
@@ -311,8 +380,41 @@ std::optional<std::string> GSTextureReplacements::SelectPackDirectory(const std:
 	{
 		if (std::find(packs.begin(), packs.end(), wanted) != packs.end())
 			return Path::Combine(replacement_dir, wanted);
-		if (note)
+		if (IsPackBaseName(wanted))
+		{
+			std::vector<std::string> versions;
+			for (const std::string& p : packs)
+			{
+				if (p.size() > wanted.size() + 3 && p.compare(0, wanted.size(), wanted) == 0 && p.compare(wanted.size(), 3, "--v") == 0)
+					versions.push_back(p);
+			}
+			if (versions.size() == 1)
+				return Path::Combine(replacement_dir, versions.front());
+			if (versions.size() > 1)
+			{
+				if (note)
+				{
+					std::string names;
+					for (const std::string& v : versions)
+						names += (names.empty() ? "" : ", ") + v;
+					*note = fmt::format("{} holds several versions of the texture pack {} ({}). Keep one, or name the folder "
+										"in the profile's textures.pack.", replacement_dir, wanted, names);
+				}
+				return std::nullopt;
+			}
+		}
+		if (note && named_by_launch)
+			*note = fmt::format("The -texturepack launch option names the texture pack {}, which is not in {} (packs there: {}).", wanted,
+				replacement_dir, list());
+		else if (note)
 			*note = fmt::format("The game's profile names the texture pack {}, which is not in {} (packs there: {}).", wanted, replacement_dir, list());
+		return std::nullopt;
+	}
+	if (!allow_only_pack)
+	{
+		if (note && !packs.empty())
+			*note = fmt::format("{} holds texture packs ({}) but this game has conversions, so a disc whose pack nobody names loads "
+								"none. Name the pack in the profile's textures.pack or with -texturepack.", replacement_dir, list());
 		return std::nullopt;
 	}
 	if (packs.size() == 1)
@@ -409,15 +511,26 @@ void GSTextureReplacements::Initialize()
 	ReloadReplacementMap();
 }
 
-void GSTextureReplacements::GameChanged()
+bool GSTextureReplacements::GameChanged()
 {
 	std::string new_serial = VMManager::GetDiscSerial();
-	if (s_current_serial == new_serial)
-		return;
+	if (MapIsCurrent(s_current_serial, s_map_choice, new_serial, GetPackChoice()))
+		return false;
 
+	const bool serial_changed = (s_current_serial != new_serial);
 	s_current_serial = std::move(new_serial);
 	ReloadReplacementMap();
-	ClearDumpedTextureList();
+	if (serial_changed)
+		ClearDumpedTextureList();
+	return !serial_changed;
+}
+
+bool GSTextureReplacements::ReloadIfChoiceChanged()
+{
+	if (MapIsCurrent(s_current_serial, s_map_choice, s_current_serial, GetPackChoice()))
+		return false;
+	ReloadReplacementMap();
+	return true;
 }
 
 static bool GetWrongCasePath(std::string* output, const char* dir, std::string_view file, FileSystem::FindResultsArray* reuseme)
@@ -455,6 +568,9 @@ void GSTextureReplacements::ReloadReplacementMap()
 		s_async_loaded_textures.clear();
 	}
 
+	const PackChoice choice = GetPackChoice();
+	s_map_choice = choice;
+
 	if (s_current_serial.empty() || !GSConfig.LoadTextureReplacements)
 		return;
 
@@ -479,10 +595,11 @@ void GSTextureReplacements::ReloadReplacementMap()
 	}
 
 	std::string pack_note;
-	const std::optional<std::string> pack_dir = SelectPackDirectory(replacement_dir, GetWantedPack(), &pack_note);
+	const bool by_launch = (choice.source == kLaunchPackSource);
+	const std::optional<std::string> pack_dir = SelectPackDirectory(replacement_dir, choice.wanted, &pack_note, choice.allow_only_pack, by_launch);
 	if (!pack_note.empty())
 	{
-		Console.Warning(fmt::format("Texture replacements: {}", pack_note));
+		Console.Warning(fmt::format("{}{}", by_launch ? "Texture pack choice: " : "Texture replacements: ", pack_note));
 		Host::AddKeyedOSDMessage("TextureReplacementPack", pack_note, Host::OSD_WARNING_DURATION);
 	}
 	if (!pack_dir.has_value())
@@ -492,6 +609,7 @@ void GSTextureReplacements::ReloadReplacementMap()
 	files.clear();
 	if (!FileSystem::FindFiles(pack_dir->c_str(), "*", FILESYSTEM_FIND_FILES | FILESYSTEM_FIND_HIDDEN_FILES | FILESYSTEM_FIND_RECURSIVE, &files))
 		return;
+	SortPackFiles(files);
 
 	std::string filename;
 	for (FILESYSTEM_FIND_DATA& fd : files)
@@ -573,6 +691,7 @@ void GSTextureReplacements::Shutdown()
 	StopWorkerThread();
 
 	std::string().swap(s_current_serial);
+	s_map_choice = {};
 	ClearReplacementTextures();
 	ClearDumpedTextureList();
 }

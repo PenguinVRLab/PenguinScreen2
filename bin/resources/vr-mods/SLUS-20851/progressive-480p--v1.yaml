@@ -1,0 +1,25 @@
+# SPDX-FileCopyrightText: 2026 Patrick Carey <patrickfcarey@gmail.com>
+# SPDX-License-Identifier: CC-BY-NC-4.0
+# Original vr-mods DATA (not GPL program code; not derived from PCSX2 or any game). Non-commercial
+# use/share/adapt with attribution; COMMERCIAL RIGHTS RESERVED. See vr-mods/LICENSE.md.
+SLUS-20851:
+  - name: "480p progressive"
+    description: "Runs the game in 480p: a steady picture with no interlace shimmer."
+    origin: PenguinVR
+    kind: fix
+    version: "1"
+    crcs: [0x39B574F0]
+    enabled: false
+    restart_required: true
+    netplay:
+      effect: screen_only
+      runs_in: [offline]
+    guards:
+      - { address: 0x00326760, equals: 0x0C0CB0DE, width: 4 }
+      - { address: 0x00326798, equals: 0x0C0CB18C, width: 4 }
+    ee:
+      - { address: 0x00326754, value: 0x24060050, original: 0x0062300A }
+      - { address: 0x00326758, value: 0x0000382D, original: 0x0007382B }
+      - { address: 0x0032675C, value: 0x0000282D, original: 0x30A50001 }
+      - { address: 0x00326790, value: 0x240701C0, original: 0x86E70182 }
+      - { address: 0x003267A0, value: 0x0000102D, original: 0x86E2017C }

@@ -537,11 +537,19 @@ void GSThrottlePresentation()
 
 void GSGameChanged()
 {
-	if (GSIsHardwareRenderer())
-		GSTextureReplacements::GameChanged();
+	if (GSIsHardwareRenderer() && GSTextureReplacements::GameChanged() && g_gs_renderer)
+		g_gs_renderer->PurgeTextureCache(true, false, true);
 
 	if (!VMManager::HasValidVM() && GSCapture::IsCapturing())
 		GSCapture::EndCapture();
+}
+
+void GSTexturePackChoiceChanged()
+{
+	if (!g_gs_renderer || !GSIsHardwareRenderer() || !GSConfig.LoadTextureReplacements)
+		return;
+	if (GSTextureReplacements::ReloadIfChoiceChanged())
+		g_gs_renderer->PurgeTextureCache(true, false, true);
 }
 
 bool GSHasDisplayWindow()

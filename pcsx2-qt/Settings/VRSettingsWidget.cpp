@@ -6,11 +6,13 @@
 #include "SettingsWindow.h"
 #include "QtHost.h"
 
+#include "pcsx2/Config.h"
 #include "pcsx2/Host.h"
 #include "pcsx2/VMManager.h"
 #include "pcsx2/VR/VRManager.h"
 #include "pcsx2/VR/VRProfileDB.h"
 
+#include <QtCore/QSignalBlocker>
 #include <QtWidgets/QLabel>
 
 #include <algorithm>
@@ -23,9 +25,55 @@ VRSettingsWidget::VRSettingsWidget(SettingsWindow* settings_dialog, QWidget* par
 	setupTab(m_ui, tr("Virtual Reality"));
 
 	SettingWidgetBinder::BindWidgetToBoolSetting(sif, m_ui.enable, "VR", "Enable", false);
+	if (sif)
+	{
+		if (Pcsx2Config::VROptions::PinFlatScreenDistance(*sif))
+			sif->Save();
+	}
+	else
+	{
+		bool pinned;
+		{
+			auto lock = Host::GetSettingsLock();
+			pinned = Pcsx2Config::VROptions::PinFlatScreenDistance(*Host::Internal::GetBaseSettingsLayer());
+		}
+		if (pinned)
+			Host::CommitBaseSettingChanges();
+	}
+	SettingWidgetBinder::BindWidgetToFloatSetting(sif, m_ui.flatScreenDistance, "VR", "FlatScreenDistance", 2.0f);
 	SettingWidgetBinder::BindWidgetToFloatSetting(sif, m_ui.screenDistance, "VR", "ScreenDistance", 2.0f);
 	SettingWidgetBinder::BindWidgetToFloatSetting(sif, m_ui.screenHeight, "VR", "ScreenHeight", 1.4f);
 	SettingWidgetBinder::BindWidgetToFloatSetting(sif, m_ui.screenArc, "VR", "ScreenArcDeg", 100.0f);
+	if (sif)
+	{
+		connect(m_ui.screenShape, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this, sif](int index) {
+			if (!m_screen_shape_bound || index <= 0)
+				return;
+			const bool curved = (index == 2);
+			Pcsx2Config::VROptions::TieHeadCameraToShape(*sif, curved ? "curved" : "flat");
+			QSignalBlocker block(m_ui.headCamera);
+			m_ui.headCamera->setCheckState(curved ? Qt::Checked : Qt::Unchecked);
+		});
+	}
+	static const char* s_shape_names[] = {
+		QT_TRANSLATE_NOOP("VRSettingsWidget", "Flat"), QT_TRANSLATE_NOOP("VRSettingsWidget", "Curved"), nullptr};
+	static const char* s_shape_values[] = {"flat", "curved", nullptr};
+	SettingWidgetBinder::BindWidgetToEnumSetting(
+		sif, m_ui.screenShape, "VR", "ScreenShape", s_shape_names, s_shape_values, "flat", "VRSettingsWidget");
+	if (sif)
+	{
+		m_ui.screenShape->setItemText(1, tr("Flat (turns head-look off)"));
+		m_ui.screenShape->setItemText(2, tr("Curved (turns head-look on)"));
+		const std::vector<VR::ProfileDB::Summary> rows = VR::ProfileDB::ListProfiles();
+		const std::optional<size_t> bound = dialog()->getSerial().empty() ? std::nullopt :
+			VR::ProfileDB::BoundSummaryRow(rows, dialog()->getSerial(), dialog()->getDiscCRC());
+		if (bound.has_value() && rows[bound.value()].screen_shape.has_value())
+		{
+			m_ui.screenShape->setItemText(0, (rows[bound.value()].screen_shape.value() == VR::ScreenCurve::Shape::Curved) ?
+				tr("Use profile setting (curved)") : tr("Use profile setting (flat)"));
+		}
+	}
+	m_screen_shape_bound = true;
 	SettingWidgetBinder::BindWidgetToBoolSetting(sif, m_ui.stereoMode, "VR", "StereoMode", true);
 	SettingWidgetBinder::BindWidgetToBoolSetting(sif, m_ui.stereoUseProfile, "VR", "StereoUseProfile", true);
 	SettingWidgetBinder::BindWidgetToFloatSetting(sif, m_ui.stereoSeparation, "VR", "StereoSeparation", 0.02f);
@@ -39,16 +87,25 @@ VRSettingsWidget::VRSettingsWidget(SettingsWindow* settings_dialog, QWidget* par
 		   "for you without changing this setting, so leaving it unchecked still gives you VR when you start from "
 		   "the VR shortcut."));
 
-	dialog()->registerWidgetHelp(m_ui.screenDistance, tr("Screen Distance"), tr("2.0 m"),
-		tr("Sets how far in front of you the virtual screen is placed, in metres."));
+	dialog()->registerWidgetHelp(m_ui.flatScreenDistance, tr("Flat Screen Distance"), tr("2.0 m"),
+		tr("How far in front of you the flat screen is placed, in metres."));
 
-	dialog()->registerWidgetHelp(m_ui.screenHeight, tr("Screen Height"), tr("1.4 m"),
-		tr("Sets the physical height of the virtual screen, in metres. The width follows from the game's aspect ratio."));
+	dialog()->registerWidgetHelp(m_ui.screenHeight, tr("Flat Screen Height"), tr("1.4 m"),
+		tr("The height of the flat screen, in metres. The width follows from the game's aspect ratio."));
 
-	dialog()->registerWidgetHelp(m_ui.screenArc, tr("Screen Curve"), tr("100°"),
-		tr("Curves the virtual screen into a cylinder section wrapping around you, in degrees of arc. 0 keeps the screen "
-		   "flat. The arc governs the screen's width (height follows the aspect ratio); Screen Distance becomes the "
-		   "cylinder radius. Requires runtime support (falls back to the flat screen otherwise). Takes effect immediately."));
+	dialog()->registerWidgetHelp(m_ui.screenDistance, tr("Curved Screen Distance"), tr("2.0 m"),
+		tr("How far the curved screen is from you, in metres (the radius of the curve)."));
+
+	dialog()->registerWidgetHelp(m_ui.screenShape, tr("Screen Shape"), tr("Flat"),
+		tr("Flat by default. A game is curved while its head-look camera drives; otherwise this setting decides. A game's "
+		   "own page overrides this one. A game's profile may set a shape, per scene (curved in play, flat in menus); "
+		   "a game's own page overrides the profile, and the profile overrides this page."));
+
+	dialog()->registerWidgetHelp(m_ui.screenArc, tr("Curved Screen Width"), tr("100°"),
+		tr("How wide the curved screen is, in degrees of arc wrapping around you (height follows the aspect ratio); the "
+		   "curved Distance is the curve's radius. Used only while the screen is curved (Screen Shape decides that); a "
+		   "width under 5° is drawn 5° wide. Requires runtime support (falls back to the flat screen otherwise). Takes "
+		   "effect immediately."));
 
 	dialog()->registerWidgetHelp(m_ui.stereoMode, tr("Enable Stereoscopic 3D"), tr("Checked"),
 		tr("Renders the game with per-eye depth on the virtual screen, like a 3D movie. The right values for Separation "
@@ -75,6 +132,28 @@ VRSettingsWidget::VRSettingsWidget(SettingsWindow* settings_dialog, QWidget* par
 		   "size instead of the edge of a picture. Requires a per-game profile with a measured field-of-view block; "
 		   "does nothing for games without one. The game's own value is given back when you leave a view, and when "
 		   "this is switched off. Takes effect immediately."));
+
+	static const char* s_headset_audio_names[] = {
+		QT_TRANSLATE_NOOP("VRSettingsWidget", "PC and Headset"),
+		QT_TRANSLATE_NOOP("VRSettingsWidget", "PC Only"),
+		QT_TRANSLATE_NOOP("VRSettingsWidget", "Headset Only"), nullptr};
+	static const char* s_headset_audio_values[] = {"both", "pc", "headset", nullptr};
+	SettingWidgetBinder::BindWidgetToEnumSetting(sif, m_ui.headsetAudio, "VR", "HeadsetAudio", s_headset_audio_names,
+		s_headset_audio_values, "both", "VRSettingsWidget");
+	if (dialog()->isPerGameSettings())
+		m_ui.headsetAudio->setEnabled(false);
+	dialog()->registerWidgetHelp(m_ui.headsetAudio, tr("Game Sound"), tr("PC and Headset"),
+		tr("Where the game's sound plays when you start it from the VR launcher: from the PC's usual output and the "
+		   "headset at the same time, from the PC only, or from the headset only (the PC plays it while no headset "
+		   "is connected). The desktop's own output setting is never changed. Takes effect the next time you start "
+		   "a game from the VR launcher. This is a global setting."));
+
+	SettingWidgetBinder::BindWidgetToBoolSetting(sif, m_ui.perPlayerSound, "VR", "PerPlayerSound", false);
+	dialog()->registerWidgetHelp(m_ui.perPlayerSound, tr("Per-Player Sound"), tr("Unchecked"),
+		tr("For one game played by several people in VR (started from the VR launcher with --vr-seat-audio): each "
+		   "player's headset gets that player's own sound of the game where the game's VR profile supports it, while "
+		   "the PC plays the whole game. Off, every headset hears the whole game. Takes effect "
+		   "the next time the game starts."));
 
 	dialog()->registerWidgetHelp(m_ui.profileBrowser, tr("Per-Game Profiles"), tr("N/A"),
 		tr("Browses the profiles bundled in vr-profiles.yaml. Profiles apply automatically to the matching game — this "

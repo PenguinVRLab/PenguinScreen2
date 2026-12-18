@@ -1,0 +1,47 @@
+# SPDX-FileCopyrightText: 2026 Patrick Carey <patrickfcarey@gmail.com>
+# SPDX-License-Identifier: CC-BY-NC-4.0
+# Original vr-mods DATA (not GPL program code; not derived from PCSX2 or any game). Non-commercial
+# use/share/adapt with attribution; COMMERCIAL RIGHTS RESERVED. See vr-mods/LICENSE.md.
+# About, not of (vr-mods/LICENSE.md, "Not ours"): the 60 fps behaviour is the [60 FPS] section of
+# SLUS-20946_2C6BE434.pnach by someother1ne, in the community patches archive that ships with the emulator
+# (resources/patches.zip; see patches.LICENSE.txt beside it). This entry switches that section on and carries
+# none of its words; without patches.zip it does not apply.
+SLUS-20946:
+  - name: "60 fps"
+    description: "Runs the game at 60 frames per second. Needs a strong PC; the Steam Deck runs it below full speed."
+    origin: PenguinVR
+    kind: fix
+    version: "4"
+    crcs: [0x2C6BE434]
+    enabled: false
+    patches: ["60 FPS"]
+    settings:
+      eeCycleRate: 2
+    netplay:
+      effect: respecting
+      runs_in: [offline]
+    guards:
+      - { address: 0x0027B7B4, equals: 0x44051000, width: 4 }
+      - { address: 0x0027B7B8, equals: 0x10000007, width: 4 }
+      - { address: 0x0027B7F4, equals: 0xAF830924, width: 4 }
+    ee:
+      - { address: 0x0027B7B0, value: 0x0803CA00, original: 0x460010A4 }
+      - { address: 0x000F2800, value: 0x3C08000F, original: 0x00000000 }
+      - { address: 0x000F2804, value: 0x8D092900, original: 0x00000000 }
+      - { address: 0x000F2808, value: 0x15200008, original: 0x00000000 }
+      - { address: 0x000F280C, value: 0x00000000, original: 0x00000000 }
+      - { address: 0x000F2810, value: 0xE5022904, original: 0x00000000 }
+      - { address: 0x000F2814, value: 0x46001024, original: 0x00000000 }
+      - { address: 0x000F2818, value: 0x44050000, original: 0x00000000 }
+      - { address: 0x000F281C, value: 0xAD052908, original: 0x00000000 }
+      - { address: 0x000F2820, value: 0x24090001, original: 0x00000000 }
+      - { address: 0x000F2824, value: 0x0809EDEE, original: 0x00000000 }
+      - { address: 0x000F2828, value: 0xAD092900, original: 0x00000000 }
+      - { address: 0x000F282C, value: 0xC5002904, original: 0x00000000 }
+      - { address: 0x000F2830, value: 0x46020000, original: 0x00000000 }
+      - { address: 0x000F2834, value: 0x46000024, original: 0x00000000 }
+      - { address: 0x000F2838, value: 0x44050000, original: 0x00000000 }
+      - { address: 0x000F283C, value: 0x8D092908, original: 0x00000000 }
+      - { address: 0x000F2840, value: 0xAD002900, original: 0x00000000 }
+      - { address: 0x000F2844, value: 0x0809EDEE, original: 0x00000000 }
+      - { address: 0x000F2848, value: 0x00A92823, original: 0x00000000 }

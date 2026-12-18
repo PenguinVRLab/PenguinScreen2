@@ -1,121 +1,11 @@
 #!/usr/bin/env bash
-# PenguinScreen2 — VR session launcher.
-#
-# Brings the WiVRn server up on the RIGHT GPU, points OpenXR at it, then
-# launches the emulator. Connect the headset from its WiVRn app once this
-# is running.
-#
-# GPU selection (the part you never want to think about):
-#   The whole VR chain follows whichever GPU the WiVRn server initializes —
-#   the emulator asks the runtime for its device (OpenXR vulkan_enable2), so
-#   pinning WiVRn pins everything. On single-GPU machines (Steam Deck class)
-#   nothing is forced. On hybrid laptops (iGPU + discrete), WiVRn's default
-#   of "first Vulkan device" often lands on the iGPU, whose video encoder
-#   produces a macroblocky, smeary stream under load — so we force the
-#   discrete GPU:
-#     - NVIDIA discrete: expose only the NVIDIA Vulkan driver to WiVRn
-#       (VK_DRIVER_FILES) + NVIDIA PRIME offload env.
-#     - AMD/Intel discrete: Mesa's device-select layer (MESA_VK_DEVICE_SELECT).
-#   Override with:  PSCREEN2_GPU=off        (never force anything)
-#                   PSCREEN2_GPU=vvvv:dddd  (force a specific PCI vid:did)
-#
-# Players:
-#   Run from a terminal, the launcher asks how many players (1-4). One player
-#   is the ordinary session below, unchanged. With more, every player gets a
-#   seat: a WiVRn server of their own, on its own port (9757 for player 1,
-#   9758 for player 2, and so on). Then:
-#     same game   one game in split screen; player 2 sees the other half of
-#                 the split screen (2 players)
-#     own game    one game per player, each in its own emulator window, and
-#                 each player with memory cards and saves of their own
-#   Flags answer the questions for scripts and the Deck:
-#     --seats N          number of players, 1-4
-#     --mode cast        everyone in one game (2 players)
-#     --mode separate    one game per player; give --game PATH once per player,
-#                        in player order
-#   With no terminal and no flags: one player, exactly as before.
-#
-# Headsets (the VR runtime):
-#   WiVRn is the default and everything above is about it. Two more headsets
-#   use Monado, a VR runtime that runs on this PC:
-#     --runtime wivrn          Quest and other WiVRn headsets (the default)
-#     --runtime monado-psvr2   PS VR2 on its PC adapter, through Monado
-#     --runtime penguinlens    PenguinLens glasses, through Monado and the
-#                              glasses' head-tracking service ("glasses" is
-#                              accepted as the older name of this runtime)
-#   The runtime is PLAYER 1's headset. Players 2-4 always wear WiVRn headsets,
-#   each on a seat of their own, whatever player 1 wears: every mode above works
-#   with a PS VR2 or the glasses on player 1 (same game: player 1 sees the split
-#   screen in their headset, player 2 their half in the Quest; own game each:
-#   player 1 on the Monado headset, the others on WiVRn). Run from a terminal
-#   with Monado installed, the launcher asks which headset player 1 wears, right
-#   after how many players. With no terminal and no --runtime: WiVRn, exactly as
-#   before. With a Monado headset on player 1 none of the WiVRn steps for PLAYER
-#   1 happen (no GPU forcing for them, no WiVRn server, no USB tether, no
-#   pairing); the other players' WiVRn seats are set up as always, and their
-#   headsets pair on their own seat's server.
-#   Where Monado is looked for (the first that has bin/monado-service):
-#     PS VR2    PSCREEN2_MONADO_PREFIX, else the PenguinScreen2 flatpak's OWN Monado
-#               (the PS VR2 driver is built into every flatpak since 2026-10-15: its
-#               service runs as a second instance of the app, on a Vulkan driver
-#               built into the flatpak as well, RADV at a known Mesa version), else
-#               ~/opt/monado-psvr2, else ~/distrobox/monado/opt/monado-psvr2
-#               (SteamOS: inside a distrobox)
-#     PSCREEN2_MESA=auto|bundled|runtime   which Vulkan driver drives the PS VR2
-#               (auto, the default): the GPU that owns the headset's DisplayPort
-#               decides. AMD (the Steam Machine, the Deck, a PC's headset port):
-#               the RADV built into the flatpak. NVIDIA: the flatpak RUNTIME's driver,
-#               the org.freedesktop.Platform.GL.nvidia-<version> extension flatpak
-#               installs to match the host's driver (they must match, as for WiVRn;
-#               the launcher says so when they do not), and a PS VR2 on an NVIDIA GPU
-#               is a path we have not run ourselves. `runtime` on an AMD GPU is the
-#               runtime's Mesa (Flathub's GL.default, kept current by `flatpak update`)
-#               for a GPU newer than our RADV knows; a Mesa older than 25.3 is refused
-#               there (the PS VR2 picture is wrong on it). ONE Vulkan driver per
-#               sandbox: the service and the game both run on the built-in RADV, or
-#               both on the runtime's drivers, never one each.
-#   The PS VR2 is OFFERED in the headset question only when one is plugged in (USB
-#   054c:0cde in /sys): the driver being built in says nothing about who owns a
-#   PS VR2. --runtime monado-psvr2 names it, plugged in or not.
-#     PenguinLens  PSCREEN2_PENGUINLENS_PREFIX (or the older PSCREEN2_GLASSES_PREFIX),
-#               else ~/opt/monado-penguinlens, ~/opt/monado-glasses, else the same two
-#               under ~/distrobox/monado/opt
-#     PSCREEN2_MONADO_HOST=1   SteamOS: run a prefix that lives in the distrobox ON THE
-#               HOST instead (the host's Vulkan driver), never `distrobox enter`; the
-#               service gets LD_LIBRARY_PATH=<prefix>/lib:<prefix>/hostlibs (filled by
-#               psvr2-display-probe.sh hostlibs). The box's Mesa drives the
-#               PS VR2 through a display path the host's Mesa no longer uses; this is
-#               the switch that compares the two. RADV_DEBUG, when set, reaches the
-#               service either way.
-#   PenguinLens, and the PS VR2 on the flatpak's own Monado: the Monado service this
-#   launch started is stopped when the game closes (the glasses: its window is the
-#   side-by-side panel's size; once the glasses fall back to 2D it would overhang the
-#   desktop; the PS VR2: the service holds the headset's
-#   display). A service of a Monado build in a prefix is left running, as before.
-#     PSCREEN2_PENGUINLENS_DAEMON=DIR   a head-tracking service to start when none is
-#               running: DIR/xr_driver/bin/xrDriver with DIR/xr_driver_lib, its
-#               config/state/data under DIR (the test layout; the installed
-#               service is a systemd user unit and needs nothing here)
-#
-# The emulator:
-#     PSCREEN2_EXE=PATH   run this executable (a test AppImage, a build's
-#                         pcsx2-qt) instead of the installed flatpak
-#
-# A desktop shortcut (SteamOS Desktop Mode: double-click, a terminal opens):
-#     bash launch-vr-session.sh --install-desktop [--runtime NAME]
-#   writes ~/Desktop/PenguinScreen2-VR[-NAME].sh, which runs this launcher with
-#   that runtime and with the PSCREEN2_* settings in force at install time.
 
 set -u
 
 APP_ID="com.penguinvrlabs.penguinscreen2"
-# The id the app had before its rename: on a machine with only that older install, find_emu uses it.
 OLD_APP_ID="org.penguinvr.penguinscreen2"
 GPU_MODE="${PSCREEN2_GPU:-auto}"
 
-# ---------------------------------------------------------------------------
-# 0. Players: how many, and how they play
-# ---------------------------------------------------------------------------
 usage() {
 	echo "Usage: bash launch-vr-session.sh [--runtime NAME] [--seats N] [--mode cast|separate] [--game PATH ...]"
 	echo "  --runtime NAME   player 1's headset: wivrn (default), monado-psvr2 (PS VR2) or penguinlens"
@@ -126,40 +16,71 @@ usage() {
 	echo "  --pads auto|LIST each player's controller, checked before anything starts (2-4 players: always):"
 	echo "                   auto = the order the system lists them; LIST = one per player, in order,"
 	echo "                   each an eventN or part of the controller's name (e.g. --pads dualsense,8bitdo)"
-	echo "  --install-desktop  write ~/Desktop/PenguinScreen2-VR[-NAME].sh (with --runtime NAME) and exit"
+	echo "  --install-desktop  write ~/Desktop/PenguinScreen2-VR[-NAME][-Nplayer(s)].sh (with --runtime NAME"
+	echo "                   and --seats N, kept in the shortcut) and exit"
+	echo "  --audio both|pc|headset  where the game's sound plays: the PC and the headset (both, the default),"
+	echo "                   the PC only, or the headset only; without it, the VR settings page's choice"
+	echo "  --audio-sink NAME  player 1's headset audio output by PipeWire node name (a headset whose"
+	echo "                   audio is not WiVRn's: PS VR2, glasses)"
+	echo "  --vr-seat-audio  one game for 2-4 players (--mode cast): each player's headset gets that player's own"
+	echo "                   output of the game (AudioXR per-player sound); the PC keeps the whole game. Off unless"
+	echo "                   given; a player without a known headset output turns it off for the session"
 	echo "  --headset-only   start WiVRn and connect your headset (over the USB-C cable when one is plugged in:"
 	echo "                   the WiVRn app opens on the headset by itself), then stop: no game starts"
+	echo "  --glasses-pitch DEG  the glasses' pitch, -90 to 90 (not with the head tracker's route,"
+	echo "                   PSCREEN2_PENGUINLENS_ROUTE=tracker); left out, the glasses driver's default"
+	echo "  --glasses-fov DEG    the glasses' diagonal field of view, 1 to 179 (the same route); left out, its default"
 }
 SEATS=""
 MODE=""
+AUDIO_FLAG=""
+AUDIO_SINK=""
+SEAT_AUDIO=""
 GAMES=()
 RUNTIME=""
 INSTALL_DESKTOP=""
 HEADSET_ONLY=""
 PADS=""
+PAD_PROFILE=""
+GL_PITCH=""; GL_PITCH_SET=""
+GL_FOV=""; GL_FOV_SET=""
 while [ $# -gt 0 ]; do
 	case "$1" in
 		--install-desktop) INSTALL_DESKTOP=1; shift ;;
+		--glasses-pitch|--glasses-fov)
+			if [ $# -lt 2 ]; then
+				echo "!! $1 needs a value (degrees)."; usage; exit 2
+			fi
+			if [ "$1" = --glasses-pitch ]; then GL_PITCH="$2"; GL_PITCH_SET=1; else GL_FOV="$2"; GL_FOV_SET=1; fi
+			shift 2 ;;
+		--glasses-pitch=*) GL_PITCH="${1#*=}"; GL_PITCH_SET=1; shift ;;
+		--glasses-fov=*) GL_FOV="${1#*=}"; GL_FOV_SET=1; shift ;;
 		--headset-only) HEADSET_ONLY=1; shift ;;
+		--vr-seat-audio) SEAT_AUDIO=1; shift ;;
 		--pads|--pads=*)
 			if [ "$1" = --pads ]; then PADS="${2:-}"; [ $# -gt 1 ] && shift; else PADS="${1#*=}"; fi
 			shift
 			[ -n "$PADS" ] || { echo "!! --pads wants 'auto' or a list of controllers."; usage; exit 2; } ;;
-		--seats|--mode|--game|--runtime)
+		--seats|--mode|--game|--runtime|--pad-profile|--audio|--audio-sink)
 			if [ $# -lt 2 ]; then
 				echo "!! $1 needs a value."; usage; exit 2
 			fi
 			case "$1" in
+				--pad-profile) PAD_PROFILE="$2" ;;
 				--seats) SEATS="$2" ;;
 				--mode) MODE="$2" ;;
 				--game) GAMES+=("$2") ;;
 				--runtime) RUNTIME="$2" ;;
+				--audio) AUDIO_FLAG="$2" ;;
+				--audio-sink) AUDIO_SINK="$2" ;;
 			esac
 			shift 2 ;;
 		--seats=*) SEATS="${1#*=}"; shift ;;
 		--mode=*) MODE="${1#*=}"; shift ;;
 		--game=*) GAMES+=("${1#*=}"); shift ;;
 		--runtime=*) RUNTIME="${1#*=}"; shift ;;
+		--audio=*) AUDIO_FLAG="${1#*=}"; shift ;;
+		--audio-sink=*) AUDIO_SINK="${1#*=}"; shift ;;
 		-h|--help) usage; exit 0 ;;
 		*) echo "!! Unknown option: $1"; usage; exit 2 ;;
 	esac
@@ -174,34 +95,56 @@ case "$MODE" in
 esac
 case "$RUNTIME" in
 	""|wivrn|monado-psvr2|penguinlens) ;;
-	glasses) RUNTIME="penguinlens" ;; # the name before the product had one
+	glasses) RUNTIME="penguinlens" ;;
 	*) echo "!! --runtime wants wivrn, monado-psvr2 or penguinlens (got: $RUNTIME)."; exit 2 ;;
 esac
-# --headset-only: sections 1-3
-# exactly as a launch runs them (the server on the right GPU, the USB-C tether, the WiVRn app opened over the cable,
-# pairing), then an exit before section 4: one WiVRn headset, no game. The server keeps running (setsid), so a game
-# launched afterwards finds it.
+case "$AUDIO_FLAG" in
+	""|both|pc|headset) ;;
+	*) echo "!! --audio wants both, pc or headset (got: $AUDIO_FLAG)."; exit 2 ;;
+esac
+case "$AUDIO_SINK" in
+	*[[:space:]\"\']*) echo "!! --audio-sink wants a PipeWire node name (got: $AUDIO_SINK)."; exit 2 ;;
+esac
+PENGUINLENS_ROUTE="${PSCREEN2_PENGUINLENS_ROUTE:-direct}"
+case "$PENGUINLENS_ROUTE" in
+	tracker|direct) ;;
+	*) echo "!! PSCREEN2_PENGUINLENS_ROUTE wants tracker or direct (got: $PENGUINLENS_ROUTE). Nothing was launched."; exit 2 ;;
+esac
+glasses_opt_check() {
+	local re='^[+-]?[0-9]+([.][0-9]+)?$'
+	if ! [[ "$2" =~ $re ]] || ! awk -v v="$2" -v lo="$3" -v hi="$4" 'BEGIN { exit !(v + 0 >= lo && v + 0 <= hi) }'; then
+		echo "!! $1 wants a number of degrees from $3 to $4 (got: '$2'). Nothing was launched."
+		exit 2
+	fi
+	if [ "$RUNTIME" != penguinlens ]; then
+		echo "!! $1 is for the PenguinLens glasses: give it with --runtime penguinlens. Nothing was launched."
+		exit 2
+	fi
+	if [ "$PENGUINLENS_ROUTE" != direct ]; then
+		echo "!! $1 is for the glasses through the flatpak's own Monado; the head tracker's route"
+		echo "!! (PSCREEN2_PENGUINLENS_ROUTE=tracker) keeps its own settings. Nothing was launched."
+		exit 2
+	fi
+}
+[ -n "$GL_PITCH_SET" ] && glasses_opt_check --glasses-pitch "$GL_PITCH" -90 90
+[ -n "$GL_FOV_SET" ] && glasses_opt_check --glasses-fov "$GL_FOV" 1 179
 if [ -n "$HEADSET_ONLY" ]; then
 	case "$RUNTIME" in ""|wivrn) RUNTIME=wivrn ;; *) echo "!! --headset-only connects a WiVRn headset (not --runtime $RUNTIME)."; exit 2 ;; esac
 	case "$SEATS" in ""|1) SEATS=1 ;; *) echo "!! --headset-only connects one headset (not --seats $SEATS)."; exit 2 ;; esac
 	[ -z "$MODE" ] && [ ${#GAMES[@]} -eq 0 ] || { echo "!! --headset-only starts no game: drop --mode and --game."; exit 2; }
 fi
-# A Monado runtime names player 1's headset and nothing else: --seats, --mode
-# and --game are taken with it, and players 2-4 are WiVRn seats.
-# A mode names how several players play; with no terminal to ask how many,
-# it must come with --seats, or it would quietly become a one-player launch.
 if [ -n "$MODE" ] && [ -z "$SEATS" ] && [ ! -t 0 ]; then
 	echo "!! --mode $MODE needs --seats N as well (for example: --seats 2 --mode $MODE)."
 	exit 2
 fi
 
-# --install-desktop: a double-click shortcut. It reopens itself in a terminal
-# (the launcher asks questions and prints what it did), exports the PSCREEN2_*
-# settings that were set when it was written, and runs this launcher by its
-# absolute path with the runtime given here. Nothing else is started.
 if [ -n "$INSTALL_DESKTOP" ]; then
 	self=$(readlink -f -- "$0")
-	out="$HOME/Desktop/PenguinScreen2-VR${RUNTIME:+-$RUNTIME}.sh"
+	seats_tag=""
+	case "$SEATS" in 1) seats_tag="-1player" ;; [2-4]) seats_tag="-${SEATS}players" ;; esac
+	route_tag=""
+	[ "$RUNTIME" = penguinlens ] && route_tag="${PSCREEN2_PENGUINLENS_ROUTE:+-$PENGUINLENS_ROUTE}"
+	out="$HOME/Desktop/PenguinScreen2-VR${RUNTIME:+-$RUNTIME}${route_tag}${seats_tag}.sh"
 	mkdir -p "$HOME/Desktop" || exit 1
 	{
 		printf '#!/usr/bin/env bash\n'
@@ -213,35 +156,53 @@ if [ -n "$INSTALL_DESKTOP" ]; then
 		printf '\tcommand -v notify-send >/dev/null 2>&1 && notify-send "PenguinScreen2 VR" "konsole not found: run $me from a terminal"\n'
 		printf '\texit 1\n'
 		printf 'fi\n'
-		for v in PSCREEN2_EXE PSCREEN2_PENGUINLENS_PREFIX PSCREEN2_GLASSES_PREFIX PSCREEN2_MONADO_PREFIX PSCREEN2_PENGUINLENS_DAEMON PSCREEN2_GPU PSCREEN2_MESA PSCREEN2_POSE_RECORD; do
+		for v in PSCREEN2_EXE PSCREEN2_PENGUINLENS_PREFIX PSCREEN2_GLASSES_PREFIX PSCREEN2_MONADO_PREFIX PSCREEN2_PENGUINLENS_DAEMON PSCREEN2_PENGUINLENS_KEEP_TRACKER PSCREEN2_PENGUINLENS_ROUTE PSCREEN2_GPU PSCREEN2_MESA PSCREEN2_POSE_RECORD; do
 			[ -n "${!v:-}" ] && printf 'export %s=%q\n' "$v" "${!v}"
 		done
 		printf 'exec bash %q' "$self"
 		[ -n "$RUNTIME" ] && printf ' --runtime %q' "$RUNTIME"
+		[ -n "$SEATS" ] && printf ' --seats %q' "$SEATS"
+		[ -n "$GL_PITCH_SET" ] && printf ' --glasses-pitch %q' "$GL_PITCH"
+		[ -n "$GL_FOV_SET" ] && printf ' --glasses-fov %q' "$GL_FOV"
 		printf ' "$@"\n'
 	} > "$out" && chmod +x "$out" || { echo "!! Could not write $out."; exit 1; }
 	bash -n "$out" || { echo "!! $out does not parse; not installed."; rm -f -- "$out"; exit 1; }
 	echo ">> Desktop shortcut written: $out"
-	echo ">>   runs: bash $self${RUNTIME:+ --runtime $RUNTIME}"
-	for v in PSCREEN2_EXE PSCREEN2_PENGUINLENS_PREFIX PSCREEN2_GLASSES_PREFIX PSCREEN2_MONADO_PREFIX PSCREEN2_PENGUINLENS_DAEMON PSCREEN2_GPU PSCREEN2_MESA PSCREEN2_POSE_RECORD; do
+	echo ">>   runs: bash $self${RUNTIME:+ --runtime $RUNTIME}${SEATS:+ --seats $SEATS}${GL_PITCH_SET:+ --glasses-pitch $GL_PITCH}${GL_FOV_SET:+ --glasses-fov $GL_FOV}"
+	for v in PSCREEN2_EXE PSCREEN2_PENGUINLENS_PREFIX PSCREEN2_GLASSES_PREFIX PSCREEN2_MONADO_PREFIX PSCREEN2_PENGUINLENS_DAEMON PSCREEN2_PENGUINLENS_KEEP_TRACKER PSCREEN2_PENGUINLENS_ROUTE PSCREEN2_GPU PSCREEN2_MESA PSCREEN2_POSE_RECORD; do
 		[ -n "${!v:-}" ] && echo ">>   with $v=${!v}"
 	done
 	exit 0
 fi
 
-# One launch at a time for this user. A launch takes this lock before it asks
-# or starts anything, and the session keeps it until the launcher and every
-# game it started have closed. A second launch meanwhile would find the first
-# one's servers and Monado service up and reuse them under a headset that is
-# in use: it is refused instead. (A service started outside this launcher
-# cannot be told from an idle one.)
-# The lock is a plain file in the session's runtime dir, held by ONE small
-# watcher process and by nothing else: the launcher closes its own descriptor
-# at once, so no program it starts (the emulators and their sandbox, the
-# servers, the Monado service, adb's background server, any helper that
-# daemonises) inherits it. The watcher lets go when the launcher's process
-# (player 1's emulator, which replaces it) and the games listed in the file
-# have all exited; a launch that stops without starting a game lets go at once.
+LAUNCH_LOG=""
+LAUNCH_LOG_TEE=""
+launch_log_open() {
+	local want="${PSCREEN2_LAUNCH_LOG:-$HOME/launch-vr-session.log}" i
+	[ "$want" = off ] && return 0
+	command -v tee >/dev/null 2>&1 || return 0
+	for i in 3 2 1; do
+		[ -e "$want.$i" ] && mv -f -- "$want.$i" "$want.$((i + 1))" 2>/dev/null
+	done
+	[ -e "$want" ] && mv -f -- "$want" "$want.1" 2>/dev/null
+	( : > "$want" ) 2>/dev/null || return 0
+	LAUNCH_LOG="$want"
+	exec > >(trap '' HUP INT TERM; exec tee -i -a -- "$LAUNCH_LOG") 2>&1
+	LAUNCH_LOG_TEE=$!
+	printf '>> This launch'\''s messages are also kept in %s (%(%F %T)T).\n' "$LAUNCH_LOG" -1
+}
+launch_log_close() {
+	local i
+	[ -n "$LAUNCH_LOG_TEE" ] || return 0
+	exec >&- 2>&-
+	for i in 1 2 3 4 5 6 7 8 9 10; do
+		kill -0 "$LAUNCH_LOG_TEE" 2>/dev/null || return 0
+		sleep 0.1
+	done
+	return 0
+}
+launch_log_open
+
 LAUNCH_LOCK="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/penguinscreen2-launch.lock"
 LAUNCH_LOCK_HOLDER=""
 lock_refuse() {
@@ -251,7 +212,6 @@ lock_refuse() {
 	exit 1
 }
 command -v flock >/dev/null 2>&1 || lock_refuse "flock is not installed (util-linux)"
-# tested in a subshell first: a failed redirection on `exec` ends a POSIX-mode shell silently
 ( : >> "$LAUNCH_LOCK" ) 2>/dev/null || lock_refuse "the file cannot be opened"
 exec 9>>"$LAUNCH_LOCK"
 if ! flock -n 9; then
@@ -259,8 +219,7 @@ if ! flock -n 9; then
 	echo "!! Close that game (or let that launch finish), then re-run. Nothing was started."
 	exit 1
 fi
-: > "$LAUNCH_LOCK"   # this session's game pids, one per line (players 2-N)
-# the watcher: it alone keeps fd 9; its own sleeps do not
+: > "$LAUNCH_LOCK"
 bash -c 'trap "" INT HUP
 	while :; do
 		alive=0
@@ -272,11 +231,10 @@ bash -c 'trap "" INT HUP
 	done' "$$" "$LAUNCH_LOCK" < /dev/null > /dev/null 2>&1 &
 LAUNCH_LOCK_HOLDER=$!
 exec 9>&-
-# launch_lock_release: on every exit of this script (not on the exec of player
-# 1's emulator, which keeps its pid): no game of this session still running
-# means the lock is free now.
 launch_lock_release() {
 	local p
+	[ -n "${USB_KEEPER:-}" ] && kill "$USB_KEEPER" 2>/dev/null
+	[ -n "${LAUNCH_LOG_TEE:-}" ] && launch_log_close
 	for p in $(cat "$LAUNCH_LOCK" 2>/dev/null); do kill -0 "$p" 2>/dev/null && return 0; done
 	kill "$LAUNCH_LOCK_HOLDER" 2>/dev/null
 	wait "$LAUNCH_LOCK_HOLDER" 2>/dev/null
@@ -284,8 +242,6 @@ launch_lock_release() {
 }
 trap 'launch_lock_release' EXIT
 
-# ask <question> : one answer into ASK. Only ever called with a terminal on
-# stdin; bounded, so a launcher left at the question does not wait forever.
 ASK=""
 ask() {
 	ASK=""
@@ -293,17 +249,7 @@ ask() {
 	read -r -t 300 ASK || { ASK=""; echo; }
 }
 
-# ---------------------------------------------------------------------------
-# 0a. Controllers
-# ---------------------------------------------------------------------------
-# The launcher cannot pair a controller. The emulator numbers the ones it finds
-# SDL-0, SDL-1, ... and a port's settings bind one of those numbers (player 1:
-# SDL-0; player 2 sharing one game: SDL-1). Here: every controller the system
-# has (an input device with a joystick handler; a pad's motion sensors and
-# touchpad are not one), in the order the system lists them (by device path),
-# and which one is each player's. A player without one stops the launch.
 INPUT_DEVICES="${PSCREEN2_INPUT_DEVICES:-/proc/bus/input/devices}"
-# pads_scan: PAD_NAME[i] and PAD_INFO[i] ("USB, event21") of every controller, in that order
 pads_scan() {
 	local _s bus ev name
 	PAD_NAME=(); PAD_INFO=()
@@ -324,11 +270,6 @@ pads_list() {
 	[ "${#PAD_NAME[@]}" -gt 0 ] || { echo "!!   (no controllers found)"; return 0; }
 	for i in "${!PAD_NAME[@]}"; do echo "!!   $((i + 1)) = ${PAD_NAME[$i]} (${PAD_INFO[$i]})"; done
 }
-# pads_assign: PAD_OF[n] = player n's controller (an index into PAD_NAME; past
-# its end = none), from --pads. Players 2-N with a game each run on data roots
-# of their own, where seed_player binds their port to their controller; every
-# other player gets the one the emulator gives them, the n-th, so a list that
-# names another one for them is refused, with the system's order.
 pads_assign() {
 	local n i k spec list=()
 	PAD_OF=()
@@ -368,9 +309,6 @@ pads_assign() {
 		PAD_OF[n]=$k
 	done
 }
-# pads_check [loud]: every player's controller. Quiet when all is well, unless
-# loud (after the headsets step: the table the players read). 1 = a player has
-# none, or --pads is wrong.
 pads_check() {
 	local n k missing="" s=""
 	pads_scan
@@ -383,9 +321,9 @@ pads_check() {
 	for n in $(seq 1 "$SEATS"); do
 		k=${PAD_OF[n]}
 		if [ "$k" -lt "${#PAD_NAME[@]}" ]; then
-			echo ">>   Player $n  <-  ${PAD_NAME[$k]} (${PAD_INFO[$k]})"
+			echo ">>   Player $n:  ${PAD_NAME[$k]} (${PAD_INFO[$k]})"
 		else
-			echo "!!   Player $n  <-  NO CONTROLLER"
+			echo "!!   Player $n:  NO CONTROLLER"
 		fi
 	done
 	if [ -n "$missing" ]; then
@@ -396,46 +334,20 @@ pads_check() {
 	echo "========================================================="
 }
 
-# ---------------------------------------------------------------------------
-# 0b. The headset: WiVRn (everything below this block) or a Monado runtime
-# ---------------------------------------------------------------------------
-# >>> runtime: functions (definitions only)
-# Monado serves its apps on ONE socket in the session's runtime dir, and its
-# process is always named monado-service. Liveness is both at once, as for
-# WiVRn: the process by EXACT name (never by command line: this script's own
-# argv names the binary) AND the socket (a crashed service leaves it behind).
 MON_RUN="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
 MSOCK="$MON_RUN/monado_comp_ipc"
 MON_LOG="$HOME/monado.log"
-# SteamOS keeps its system read-only, so Monado is built and run inside a
-# distrobox named "monado" whose home is ~/distrobox/monado. That home is
-# mounted at the same absolute path inside the box, so a prefix under it has
-# ONE absolute path on both sides; "~" does not (on the host it is the host's
-# home, inside the box it is the box's).
 MON_BOX="monado"
 MON_BOX_HOME="$HOME/distrobox/$MON_BOX"
-# The flatpak's OWN Monado (the PS VR2 driver vendored into every PenguinScreen2
-# flatpak): its install is a prefix like any other (bin/monado-service,
-# share/openxr/1/openxr_monado.json under the app's deploy dir, flatpak_files),
-# but its service is a second instance of the app, its socket lives in a dir of
-# its own (compiled in: XRT_IPC_MSG_SOCK_FILENAME=penguinscreen2-monado/comp_ipc,
-# one host dir the two instances share), the manifest the game binds is a
-# sandbox path, and the Vulkan driver under both is the one built into the
-# flatpak (share/vulkan/icd.d/radeon_icd.x86_64.json: RADV at the Mesa version in
-# share/penguinscreen2/mesa-radv.version) unless PSCREEN2_MESA=runtime.
 MON_FP_SOCK_DIR="penguinscreen2-monado"
 MON_FP_JSON="/app/share/openxr/1/openxr_monado.json"
 MON_FP_ICD="/app/share/vulkan/icd.d/radeon_icd.x86_64.json"
 MESA_MODE="${PSCREEN2_MESA:-auto}"
-# Where the PS VR2 is looked for: the USB devices in sysfs, a read only; and
-# where its GPU is looked for: the DRM connectors and cards in sysfs.
 USB_SYSFS="${PSCREEN2_USB_SYSFS:-/sys/bus/usb/devices}"
 DRM_SYSFS="${PSCREEN2_DRM_SYSFS:-/sys/class/drm}"
 NVIDIA_VERSION_FILE="${PSCREEN2_NVIDIA_VERSION_FILE:-/sys/module/nvidia/version}"
-# The glasses' head-tracking service publishes the head pose here.
 POSE_RECORD="${PSCREEN2_POSE_RECORD:-/dev/shm/penguin_pose_v1}"
 
-# abs_path <path>: a leading ~ becomes $HOME, a relative path becomes absolute.
 abs_path() {
 	local p="$1"
 	case "$p" in
@@ -448,18 +360,12 @@ abs_path() {
 	esac
 	printf '%s\n' "${p%/}"
 }
-# runtime_prefix <monado-psvr2|glasses>: the install prefix of that runtime's
-# Monado, or nothing. A prefix set by its variable is the ONLY candidate: an
-# explicit setting that silently fell back to another build would be worse
-# than an error.
 runtime_prefix() {
 	local c fp set_by=""
 	case "$1" in
 		monado-psvr2)
 			set_by="${PSCREEN2_MONADO_PREFIX:-}"
 			set -- "$HOME/opt/monado-psvr2" "$MON_BOX_HOME/opt/monado-psvr2"
-			# the flatpak's own Monado first, when the flatpak is this launch's
-			# emulator (its client library loads only inside that sandbox)
 			[ "${EMU:-}" = "flatpak" ] && fp=$(flatpak_files) && set -- "$fp" "$@" ;;
 		penguinlens)
 			set_by="${PSCREEN2_PENGUINLENS_PREFIX:-${PSCREEN2_GLASSES_PREFIX:-}}"
@@ -483,9 +389,6 @@ runtime_label() {
 		*) echo "WiVRn" ;;
 	esac
 }
-# flatpak_files: the installed PenguinScreen2 flatpak's files dir (a user install
-# first, then a system one), or nothing. The deploy path through current/active
-# is one string for every version installed (wivrn_manifest's pattern).
 flatpak_files() {
 	local d
 	for d in "$HOME/.local/share/flatpak" /var/lib/flatpak; do
@@ -496,27 +399,19 @@ flatpak_files() {
 	done
 	return 1
 }
-# mon_in_flatpak <prefix>: is that prefix the flatpak's own Monado?
 mon_in_flatpak() {
 	case "$1" in */app/"$APP_ID"/current/active/files) return 0 ;; esac
 	return 1
 }
-# mon_sock_for <prefix>: the socket that prefix's service serves on.
 mon_sock_for() {
 	if mon_in_flatpak "$1"; then printf '%s\n' "$MON_RUN/$MON_FP_SOCK_DIR/comp_ipc"
 	else printf '%s\n' "$MON_RUN/monado_comp_ipc"; fi
 }
-# mon_stop_at_end: is the Monado service this run started stopped when the game
-# closes? The glasses' always (see the header); the flatpak's own (it holds the
-# headset's display); a prefix's service is left running for the next launch.
 mon_stop_at_end() {
 	[ -n "$MON_STARTED" ] || return 1
 	[ "${RUNTIME:-}" = "penguinlens" ] && return 0
 	mon_in_flatpak "${MON_PREFIX:-}"
 }
-# psvr2_detected: is a PS VR2 plugged in? Its PC adapter enumerates on USB as
-# Sony 054c:0cde; sysfs is read, nothing is opened. This is the ONLY thing that
-# offers the PS VR2 kind by itself: the driver being installed never does.
 psvr2_detected() {
 	local d
 	for d in "$USB_SYSFS"/*/; do
@@ -525,11 +420,221 @@ psvr2_detected() {
 	done
 	return 1
 }
-# usb_quest_dir: the sysfs directory of a Meta/Oculus headset on USB (idVendor 2833: Quest 2/3/Pro all enumerate
-# under it), or nothing. usb_adb_iface <dir>: does that device expose an ADB interface (USB class ff, subclass 42,
-# protocol 01: what `adb` binds)? A Quest with USB debugging OFF exposes only its own vendor interfaces (on a
-# Quest 3: ff/8a, ff/8b, ff/8c and no ff/42), so adb lists NOTHING, not even
-# "unauthorized". That is the first-connect trap: read it from sysfs and say it, never stay silent.
+glasses_detected() {
+	local d
+	for d in "$USB_SYSFS"/*/; do
+		[ "$(cat "${d}idVendor" 2>/dev/null)" = "1bbb" ] || continue
+		[ "$(cat "${d}idProduct" 2>/dev/null)" = "af50" ] && return 0
+	done
+	return 1
+}
+GLASSES_REC="$MON_RUN/$MON_FP_SOCK_DIR/penguin_pose_v1"
+GLASSES_REC_T0=""
+DIRECT_SVC=""
+direct_on() { [ "${RUNTIME:-}" = penguinlens ] && [ "${PENGUINLENS_ROUTE:-direct}" = direct ]; }
+direct_files_ok() {
+	[ -s "$1/share/penguinscreen2/penguinlens.commit" ] && [ -x "$1/bin/monado-service" ] && [ -x "$1/bin/penguinlens-2d" ]
+}
+direct_installed() {
+	local fp
+	[ "${EMU:-}" = flatpak ] || return 1
+	fp=$(flatpak_files) || return 1
+	direct_files_ok "$fp"
+}
+host_trackers() {
+	local n p
+	for n in xrDriver penguinlens; do
+		for p in $(pgrep -x -u "$(id -u)" "$n"); do echo "$n $p"; done
+	done
+}
+rec_is_pose() {
+	[ "$(head -c 4 "$1" 2>/dev/null)" = "PPOS" ] && [ "$(od -An -tu2 -j4 -N2 "$1" 2>/dev/null | tr -d ' ')" = "1" ]
+}
+rec_flags() { local f; f=$(od -An -tu4 -j12 -N4 "$1" 2>/dev/null | tr -d ' '); echo "${f:-0}"; }
+rec_host_time() { local t; t=$(od -An -tu8 -j16 -N8 "$1" 2>/dev/null | tr -d ' '); echo "${t:-none}"; }
+rec_counter() { od -An -tu8 -j24 -N8 "$1" 2>/dev/null | tr -d ' '; }
+direct_rec_foreign() {
+	local c1 c2
+	rec_is_pose "$GLASSES_REC" || return 1
+	echo ">> A glasses status record is already there: checking for 1 s that no other program is writing it..."
+	c1=$(rec_counter "$GLASSES_REC")
+	sleep 1
+	rec_is_pose "$GLASSES_REC" || return 1
+	c2=$(rec_counter "$GLASSES_REC")
+	counter_rose "$c1" "$c2"
+}
+rec_holders() {
+	local rec p
+	rec=$(readlink -f -- "$1" 2>/dev/null) || rec="$1"
+	{
+		find /proc/[0-9]*/fd -maxdepth 1 -lname "$rec" 2>/dev/null | cut -d/ -f3
+		grep -F -- "$rec" /proc/[0-9]*/maps 2>/dev/null | awk '$2 ~ /^.w/ { split($1, a, "/"); print a[3] }'
+	} | sort -un | while read -r p; do
+		[ "$p" = "$$" ] && continue
+		echo "$(cat "/proc/$p/comm" 2>/dev/null || echo unknown) (pid $p)"
+	done
+}
+proc_live() {
+	local s
+	s=$(cat "/proc/$1/stat" 2>/dev/null) || return 1
+	s=${s##*) }
+	[ "${s%% *}" != "Z" ]
+}
+direct_refuse() {
+	local fp t name pid pids="" unit units=""
+	if [ "${EMU:-}" != "flatpak" ]; then
+		echo "!! The glasses run on the PenguinScreen2 flatpak's own Monado,"
+		echo "!! so the emulator must be the flatpak; this launch's is ${PSCREEN2_EXE:-pscreen2-qt on PATH}."
+		echo "!! Unset PSCREEN2_EXE (or install the flatpak), or set PSCREEN2_PENGUINLENS_ROUTE=tracker for the head tracker's route."
+		echo "!! Nothing was launched."
+		return 1
+	fi
+	if [ -n "${PSCREEN2_PENGUINLENS_PREFIX:-}${PSCREEN2_GLASSES_PREFIX:-}" ]; then
+		echo "!! PSCREEN2_PENGUINLENS_PREFIX or PSCREEN2_GLASSES_PREFIX names a Monado build for the head tracker's"
+		echo "!! route; the direct route uses the flatpak's own Monado only. Unset it, or set"
+		echo "!! PSCREEN2_PENGUINLENS_ROUTE=tracker for the head tracker's route. Nothing was launched."
+		return 1
+	fi
+	if ! fp=$(flatpak_files) || ! direct_files_ok "$fp"; then
+		echo "!! This PenguinScreen2 flatpak has no glasses driver in its Monado (an older build): update it"
+		echo "!! (flatpak update), or set PSCREEN2_PENGUINLENS_ROUTE=tracker for the head tracker's route."
+		echo "!! Nothing was launched."
+		return 1
+	fi
+	if ! glasses_detected; then
+		echo "!! No PenguinLens glasses on USB: plug them in (USB-C), wait a few seconds, re-run."
+		echo "!! Nothing was launched."
+		return 1
+	fi
+	t=$(host_trackers)
+	if [ -n "$t" ]; then
+		echo "!! A glasses head-tracking service is running, and the direct route drives the glasses itself:"
+		while read -r name pid; do
+			echo "!!    $name (pid $pid)"
+			pids="$pids $pid"
+		done <<<"$t"
+		if command -v systemctl >/dev/null 2>&1; then
+			for unit in xr-driver penguinlens; do
+				[ "$(systemctl --user is-active "$unit" 2>/dev/null)" = "active" ] && units="$units $unit"
+			done
+		fi
+		if [ -n "$units" ]; then
+			echo "!! Stop it, then re-run:  systemctl --user stop${units}"
+		else
+			echo "!! Stop it, then re-run:  kill${pids}"
+		fi
+		echo "!! This launcher stops nothing of it. Nothing was launched."
+		return 1
+	fi
+	if [ -n "$(monado_pids)" ]; then
+		echo "!! A Monado service is already running (pid $(monado_pids | tr '\n' ' ' | sed 's/ $//')). The direct route starts its"
+		echo "!! own, with the glasses driver switched on, and never reuses one: a running service cannot take"
+		echo "!! this session's settings. With its headset idle, stop it, then re-run. This launcher did not"
+		echo "!! start it and will not stop it. Nothing was launched."
+		return 1
+	fi
+	if direct_rec_foreign; then
+		echo "!! Another program is writing the glasses' status record ($GLASSES_REC):"
+		echo "!! its counter rose while nothing of this launch was running, so it would pass for this session's head tracking."
+		t=$(rec_holders "$GLASSES_REC")
+		if [ -n "$t" ]; then
+			echo "!! Open in:"
+			printf '%s\n' "$t" | sed 's/^/!!    /'
+		else
+			echo "!! No process this user can see has it open. A program inside a flatpak may be writing it:"
+			echo "!! flatpak ps lists the running ones (inside a flatpak every process shows pid 2 in the record)."
+		fi
+		echo "!! Close it, then re-run. This launcher stops nothing of it. Nothing was launched."
+		return 1
+	fi
+	[ -n "${PSCREEN2_PENGUINLENS_DAEMON:-}" ] && echo ">> PSCREEN2_PENGUINLENS_DAEMON is set: the direct route does not use it."
+	[ -n "${PSCREEN2_PENGUINLENS_KEEP_TRACKER:-}" ] && echo ">> PSCREEN2_PENGUINLENS_KEEP_TRACKER is set: the direct route does not use it."
+	return 0
+}
+DIRECT_OPTS=()
+direct_service_opts() {
+	local n
+	DIRECT_OPTS=("--env=PENGUIN_RAYNEO_ENABLE=1" "--env=PENGUIN_RAYNEO_STATUS=$GLASSES_REC")
+	[ -n "${GL_PITCH_SET:-}" ] && DIRECT_OPTS+=("--env=PENGUIN_RAYNEO_PITCH_DEG=$GL_PITCH")
+	[ -n "${GL_FOV_SET:-}" ] && DIRECT_OPTS+=("--env=PENGUIN_RAYNEO_FOV_DIAG_DEG=$GL_FOV")
+	for n in $(compgen -e | LC_ALL=C sort); do
+		case "$n" in
+			PENGUIN_RAYNEO_ENABLE|PENGUIN_RAYNEO_STATUS) continue ;;
+			PENGUIN_RAYNEO_PITCH_DEG) [ -n "${GL_PITCH_SET:-}" ] && continue ;;
+			PENGUIN_RAYNEO_FOV_DIAG_DEG) [ -n "${GL_FOV_SET:-}" ] && continue ;;
+			PENGUIN_RAYNEO_*|PENGUIN_IMU_FULL|PENGUIN_IMU_LOG) ;;
+			*) continue ;;
+		esac
+		DIRECT_OPTS+=("--env=$n=${!n}")
+		echo ">> Passed to the glasses' service: $n=${!n}"
+	done
+	return 0
+}
+glasses_direct_ready() {
+	local flags
+	for _ in $(seq 1 50); do rec_is_pose "$GLASSES_REC" && break; sleep 0.1; done
+	if ! rec_is_pose "$GLASSES_REC"; then
+		echo "!! The flatpak's Monado started but its glasses driver did not write its record ($GLASSES_REC):"
+		echo "!! it was not enabled, or another writer's record was fresh. Its log is $MON_LOG (look for penguin_rayneo)."
+		return 1
+	fi
+	if ! POSE_RECORD="$GLASSES_REC" glasses_wait_live 15; then
+		flags=$(rec_flags "$GLASSES_REC")
+		if [ $(( flags & 128 )) -ne 0 ]; then
+			echo "!! The glasses are on USB but could not be opened: another program may hold them (close it),"
+			echo "!! or this user may not open them (see the setup notes)."
+		else
+			echo "!! The glasses' driver sees no glasses: unplug them for 5 seconds, plug them back in, re-run."
+		fi
+		return 1
+	fi
+	flags=$(rec_flags "$GLASSES_REC")
+	if [ $(( flags & 2 )) -eq 0 ]; then
+		echo ">> The glasses are calibrating: keep them still (on a flat surface) for a moment..."
+		for _ in $(seq 1 40); do
+			sleep 0.5
+			flags=$(rec_flags "$GLASSES_REC")
+			[ $(( flags & 2 )) -ne 0 ] && break
+		done
+		if [ $(( flags & 2 )) -eq 0 ]; then
+			echo "!! The glasses are still calibrating after 20 s. Leave them still until"
+			echo "!! calibration ends, then re-run."
+			return 1
+		fi
+		echo ">> Calibrated."
+	fi
+	echo ">> Glasses head tracking is live (the PenguinScreen2 flatpak's own Monado)."
+	return 0
+}
+glasses_direct_release() {
+	local alive="$1" rc="$2" flags out trc cmd
+	[ -n "$DIRECT_SVC" ] || return 0
+	DIRECT_SVC=""
+	case "$rc" in
+		""|0) ;;
+		139) echo ">> The glasses' service ended with exit 139: its own shutdown crashed while the game was still connected (expected when it is stopped before the game closed)." ;;
+		*) echo ">> The glasses' service ended with exit $rc." ;;
+	esac
+	if [ -n "$alive" ]; then
+		echo "!! The glasses' service (pid $alive) is still running: not touching the glasses while it runs."
+		return 0
+	fi
+	rec_is_pose "$GLASSES_REC" || return 0
+	[ "$(rec_host_time "$GLASSES_REC")" != "$GLASSES_REC_T0" ] || return 0
+	flags=$(rec_flags "$GLASSES_REC")
+	[ $(( flags & 16 )) -ne 0 ] || [ $(( flags & 1 )) -ne 0 ] || return 0
+	echo ">> The glasses' service ended without putting them back in 2D: asking them now..."
+	cmd=(env -u PENGUIN_RAYNEO_ENABLE flatpak run --command=penguinlens-2d "$APP_ID")
+	command -v timeout >/dev/null 2>&1 && cmd=(timeout 20 "${cmd[@]}")
+	out=$("${cmd[@]}" < /dev/null 2>&1); trc=$?
+	[ -n "$out" ] && printf '%s\n' "$out" >> "$MON_LOG"
+	if [ "$trc" -eq 0 ]; then
+		echo ">> 2D check: $(printf '%s\n' "$out" | tail -n 1)"
+	else
+		echo "!! The glasses could not be put back in 2D ($(printf '%s\n' "$out" | tail -n 1)): unplug them and plug them back in; they start in 2D."
+	fi
+	return 0
+}
 usb_quest_dir() {
 	local d
 	for d in "$USB_SYSFS"/*/; do
@@ -544,9 +649,6 @@ usb_adb_iface() {
 	done
 	return 1
 }
-# usb_net_iface <dir>: the network interface a headset in WiVRn's "USB networking" mode (26.9+, Horizon OS 2.6+)
-# presents on that USB device (a cdc_ncm adapter: an interface with a net/ directory), or nothing. That link needs
-# no adb and no developer mode; the headset then finds this PC by discovery over the cable.
 usb_net_iface() {
 	local n
 	for n in "$1"*:*/net/*/; do
@@ -554,9 +656,6 @@ usb_net_iface() {
 	done
 	return 1
 }
-# headset_transport: how the headset connected to player 1's server is reaching this PC, from the peer address of
-# the established connection on :9757: "cable" (a link-local IPv6 scoped to a USB interface, or 127.0.0.1 = the adb
-# tether), "wifi" (any other address), or "" (no client). On a Deck, Wi-Fi is the path that dips and drops.
 headset_transport() {
 	local peer
 	have_ss || return 1
@@ -567,15 +666,10 @@ headset_transport() {
 		*) echo "wifi $peer" ;;
 	esac
 }
-# usb_cable_fault: the kernel's own verdict on a dead cable in the last 15 minutes ("usb usbN-portM: Cannot enable.
-# Maybe the USB cable is bad?", which the kernel logs when a headset falls off the cable and nothing
-# said so). Prints the line, or nothing.
 usb_cable_fault() {
 	command -v journalctl >/dev/null 2>&1 || return 1
 	journalctl -k --since "-15min" --no-pager 2>/dev/null | grep -F "Maybe the USB cable is bad" | tail -1 | grep .
 }
-# edid_maker <edid file>: the three-letter maker id in an EDID (bytes 8-9), e.g.
-# SNY for Sony; nothing when the file is empty (no display on that connector).
 edid_maker() {
 	local b1 b2 w a="@ABCDEFGHIJKLMNOPQRSTUVWXYZ"
 	read -r b1 b2 < <(od -An -tu1 -j8 -N2 "$1" 2>/dev/null) || return 1
@@ -583,15 +677,11 @@ edid_maker() {
 	w=$((b1 * 256 + b2))
 	printf '%s%s%s\n' "${a:$((w >> 10 & 31)):1}" "${a:$((w >> 5 & 31)):1}" "${a:$((w & 31)):1}"
 }
-gpu_vendor() {  # <card dir> -> the PCI vendor id without 0x (1002 AMD, 10de NVIDIA, 8086 Intel)
+gpu_vendor() {
 	local v
 	v=$(cat "$1/device/vendor" 2>/dev/null) || return 1
 	printf '%s\n' "${v#0x}"
 }
-# headset_gpu_vendor: the vendor of the GPU that owns the PS VR2's DisplayPort: the
-# connected DP connector whose display is Sony's; when the headset is not plugged
-# in yet, an AMD GPU if the machine has one (the headset's port is on it on every
-# machine we know), else the first GPU. Nothing when sysfs shows no GPU. Reads only.
 headset_gpu_vendor() {
 	local c card v first="" amd=""
 	for c in "$DRM_SYSFS"/card*-DP-*; do
@@ -610,12 +700,8 @@ headset_gpu_vendor() {
 	[ -n "$first" ] && { printf '%s\n' "$first"; return 0; }
 	return 1
 }
-# mesa_resolve <prefix>: which Vulkan driver drives the PS VR2 through the flatpak's
-# own Monado: MESA_USE = bundled (the RADV built into the flatpak) or runtime (the
-# flatpak runtime's drivers: the NVIDIA extension, or Flathub's Mesa); MESA_GPU =
-# the headset GPU's vendor as found; MESA_WHY = one line. PSCREEN2_MESA names it
-# outright; auto reads the GPU. A flatpak without a RADV of its own is runtime.
 MESA_USE=""; MESA_GPU=""; MESA_WHY=""
+MESA_HS="the PS VR2"; MESA_HS_GPU="the PS VR2's GPU"
 mesa_resolve() {
 	MESA_GPU=$(headset_gpu_vendor) || MESA_GPU=""
 	if [ ! -f "$1/share/vulkan/icd.d/radeon_icd.x86_64.json" ]; then
@@ -627,18 +713,14 @@ mesa_resolve() {
 		runtime) MESA_USE=runtime; MESA_WHY="PSCREEN2_MESA=runtime" ;;
 		*)
 			case "$MESA_GPU" in
-				1002) MESA_USE=bundled; MESA_WHY="the PS VR2's GPU is AMD" ;;
+				1002) MESA_USE=bundled; MESA_WHY="$MESA_HS_GPU is AMD" ;;
 				"") MESA_USE=bundled; MESA_WHY="no GPU found in $DRM_SYSFS; the flatpak's own driver is the default" ;;
-				10de) MESA_USE=runtime; MESA_WHY="the PS VR2's GPU is NVIDIA: our RADV cannot drive it" ;;
-				*) MESA_USE=runtime; MESA_WHY="the PS VR2's GPU (vendor $MESA_GPU) is not AMD: our RADV cannot drive it" ;;
+				10de) MESA_USE=runtime; MESA_WHY="$MESA_HS_GPU is NVIDIA: our RADV cannot drive it" ;;
+				*) MESA_USE=runtime; MESA_WHY="$MESA_HS_GPU (vendor $MESA_GPU) is not AMD: our RADV cannot drive it" ;;
 			esac ;;
 	esac
 	return 0
 }
-# mesa_opts <prefix>: MESA_OPTS = the `flatpak run` options that put the PS VR2's
-# service AND game on the flatpak's own RADV: the one Vulkan driver file, by
-# name, for both instances (one driver per sandbox, never a mix). Empty for a
-# prefix's Monado and when the runtime's drivers are used (mesa_resolve).
 MESA_OPTS=()
 mesa_opts() {
 	MESA_OPTS=()
@@ -647,9 +729,6 @@ mesa_opts() {
 	[ "$MESA_USE" = "bundled" ] || return 0
 	MESA_OPTS=("--env=VK_DRIVER_FILES=$MON_FP_ICD")
 }
-# nvidia_ext_check: on an NVIDIA GPU the sandbox's driver is the GL.nvidia-<version>
-# extension and it must match the host's driver exactly (the WiVRn lesson, three
-# times); 1 = they do not, with the fix named.
 nvidia_ext_check() {
 	local hv ext
 	hv=$(cat "$NVIDIA_VERSION_FILE" 2>/dev/null) || { echo ">>   (the host's NVIDIA driver version could not be read from $NVIDIA_VERSION_FILE)"; return 0; }
@@ -664,8 +743,6 @@ nvidia_ext_check() {
 	echo "!! Nothing was launched."
 	return 1
 }
-# gl_ext_branch: the branch of the GL extension the app's runtime mounts (KDE
-# 6.10 -> 24.08), from the runtime's own metadata; nothing when it cannot be read.
 gl_ext_branch() {
 	local rt
 	rt=$(flatpak info --show-metadata "$APP_ID" 2>/dev/null | sed -n 's/^runtime=//p' | head -n 1)
@@ -678,37 +755,30 @@ gl_ext_branch() {
 		}
 		END { if (!p && v != "") print v }'
 }
-# gl_ext_mesa_version <branch>: the Mesa version of the installed GL extension on
-# that branch (what the runtime's RADV is), or nothing.
 gl_ext_mesa_version() {
 	[ -n "$1" ] || return 1
 	flatpak info "org.freedesktop.Platform.GL.default//$1" 2>/dev/null | sed -n 's/^[[:space:]]*Version:[[:space:]]*//p' | head -n 1
 }
-# mesa_at_least <version> <major> <minor>
 mesa_at_least() {
 	local maj min
 	maj=${1%%.*}; min=${1#*.}; min=${min%%.*}
 	case "$maj$min" in *[!0-9]*|"") return 1 ;; esac
 	[ "$maj" -gt "$2" ] || { [ "$maj" -eq "$2" ] && [ "$min" -ge "$3" ]; }
 }
-# mesa_report <prefix>: which Mesa is under the PS VR2's compositor, said before
-# anything starts; 1 = refused (a runtime Mesa older than 25.3: the PS VR2's
-# picture on it is flat and blocky). Only the flatpak's own
-# Monado is judged here: a prefix's service runs on the host's Mesa.
 mesa_report() {
 	local v br
 	mon_in_flatpak "$1" || return 0
 	mesa_resolve "$1"
 	if [ "$MESA_USE" = "bundled" ]; then
 		v=$(cat "$1/share/penguinscreen2/mesa-radv.version" 2>/dev/null)
-		echo ">> Vulkan driver under the PS VR2: the flatpak's own RADV ${v:-(version unknown)}, for the service and the game both ($MESA_WHY)."
+		echo ">> Vulkan driver under $MESA_HS: the flatpak's own RADV ${v:-(version unknown)}, for the service and the game both ($MESA_WHY)."
 		echo ">>   PSCREEN2_MESA=runtime uses the flatpak runtime's drivers instead: an NVIDIA GPU, or an AMD GPU newer than that build knows."
 		if [ "$MESA_GPU" = "10de" ]; then
-			echo "!! The PS VR2's GPU is NVIDIA and RADV cannot drive it: expect the service not to come up (PSCREEN2_MESA=bundled was asked for)."
+			echo "!! ${MESA_HS_GPU^} is NVIDIA and RADV cannot drive it: expect the service not to come up (PSCREEN2_MESA=bundled was asked for)."
 		fi
 		return 0
 	fi
-	echo ">> Vulkan driver under the PS VR2: the flatpak runtime's, for the service and the game both ($MESA_WHY)."
+	echo ">> Vulkan driver under $MESA_HS: the flatpak runtime's, for the service and the game both ($MESA_WHY)."
 	if [ "$MESA_GPU" = "10de" ]; then
 		echo ">>   An NVIDIA GPU: the sandbox's driver is flatpak's NVIDIA extension. We have not run a PS VR2 on NVIDIA ourselves yet: tell us how it goes."
 		nvidia_ext_check || return 1
@@ -727,20 +797,12 @@ mesa_report() {
 	return 0
 }
 
-# This user's monado-service processes only: another user's service serves
-# another runtime dir and is none of this launch's business.
 monado_pids() { pgrep -x -u "$(id -u)" monado-service; }
 monado_up() { [ -n "$(monado_pids)" ] && [ -S "$MSOCK" ]; }
-# mon_listening: 0 = something LISTENS on the socket, 1 = nothing does,
-# 2 = cannot tell (no `ss`). `ss` prints a socket's path as it is, spaces and
-# all, followed by its inode: matched as a whole string, never field by field.
 mon_listening() {
 	command -v ss >/dev/null 2>&1 || return 2
 	ss -xl 2>/dev/null | SOCK_AT=" $MSOCK " awk 'index($0 " ", ENVIRON["SOCK_AT"]) { f = 1 } END { exit !f }'
 }
-# mon_is_prefix <pid> <prefix>: is that process the service of that prefix?
-# Judged by the executable and by argv[0] (a service started inside the
-# distrobox may show its executable through the box's mounts).
 mon_is_prefix() {
 	local want real exe a0 w
 	want="$2/bin/monado-service"
@@ -751,9 +813,6 @@ mon_is_prefix() {
 		[ -n "$w" ] || continue
 		{ [ "$exe" = "$w" ] || [ "$a0" = "$w" ]; } && return 0
 	done
-	# the flatpak's service runs inside an instance of the app: the host sees
-	# its executable as the sandbox's /app/bin/monado-service, and the
-	# instance's own .flatpak-info names the app
 	if mon_in_flatpak "$2"; then
 		case "$exe|$a0" in
 			"/app/bin/monado-service|"*|*"|/app/bin/monado-service"|*"|monado-service")
@@ -762,8 +821,6 @@ mon_is_prefix() {
 	fi
 	return 1
 }
-# mon_known_prefixes: every Monado prefix this launcher knows (each runtime's
-# default places and the PSCREEN2_* settings), one per line.
 mon_known_prefixes() {
 	local v fp
 	printf '%s\n' "$HOME/opt/monado-psvr2" "$MON_BOX_HOME/opt/monado-psvr2" \
@@ -774,10 +831,6 @@ mon_known_prefixes() {
 		[ -n "${!v:-}" ] && abs_path "${!v}"
 	done
 }
-# mon_identify <pid> <prefix>: 0 = that prefix's service; 1 = POSITIVELY the
-# service of another prefix this launcher knows; 2 = cannot tell (a service
-# whose executable and argv[0] name no known prefix: inside a distrobox they
-# may show the box's own view of the path). Only 1 is "another build".
 mon_identify() {
 	local c IFS=$'\n'
 	mon_is_prefix "$1" "$2" && return 0
@@ -787,13 +840,6 @@ mon_identify() {
 	done
 	return 2
 }
-# mon_refuse_other <prefix> <label>: no running service may be another known
-# prefix's. A service left running by another headset's launch (the service
-# outlives the game) would otherwise drive the wrong headset. Refuse, name it,
-# and say how to stop it; never stop it here. A service that cannot be
-# identified is refused the same way, never called
-# another build; only for a prefix inside the distrobox (in_box), where the
-# service may show the box's own view of its path, is it named and used.
 mon_refuse_other() {
 	local p bad="" anon="" rc
 	for p in $(monado_pids); do
@@ -827,16 +873,6 @@ mon_refuse_other() {
 	return 1
 }
 
-# monado_guard: make a start safe, and never touch a live service.
-#   - a socket file nothing listens on, with NO monado-service process, is a
-#     crashed service's leftover: cleared (it can only mislead);
-#   - a socket something LISTENS on with no monado-service process is never
-#     removed: under systemd socket activation (Monado ships monado.socket)
-#     systemd holds it and starts the service on the first connection. Which
-#     Monado build would answer cannot be told, so it is refused, not reused;
-#   - a monado-service with NO socket was not started by this run (it may be
-#     starting, stuck, or someone else's): given a few seconds, then refused,
-#     never stopped. Returns 0 = safe (or it came up meanwhile), 2 = refused.
 monado_guard() {
 	local pids who rc
 	pids=$(monado_pids | tr '\n' ' '); pids=${pids% }
@@ -865,29 +901,7 @@ monado_guard() {
 	return 2
 }
 
-# The environment the service is started with. A service started from a
-# terminal over the network has no WAYLAND_DISPLAY, and Monado needs the
-# desktop's Wayland connection to lease the headset's display: take it from
-# the session's runtime dir when it is not set. Passed by name, so it also
-# reaches a service inside the distrobox.
-#
-# On the X11 desktop (Plasma X11 on the Steam Machine) there is no Wayland:
-# the service gets the X display and its authority, and for the PS VR2 the
-# switch that takes the headset through X's RandR lease. That is the route
-# SteamOS needs; the Wayland lease is refused
-# inside Valve's KWin. A Wayland socket file left from an earlier Wayland
-# session is never used in an X11 session.
 MON_RT=""
-#
-# Monado's own tuning variables reach a service inside the distrobox only by
-# name, so the few a test sets are passed on when set, and only then:
-# XRT_COMPOSITOR_DESIRED_MODE (which of the headset's modes, by index in the
-# kernel's mode list: on the PS VR2 0 = 4000x2040@119.88, 1 = 1920x1080@60,
-# 2 = 4000x2040@89.91), XRT_COMPOSITOR_PRINT_MODES (Monado logs that list) and
-# XRT_COMPOSITOR_LOG (its log level). RADV_DEBUG (Mesa's RADV switches, e.g.
-# nodcc / nodisplaydcc) the same way, and
-# PSVR2_LOG (the PS VR2 driver's log level: info prints the headset's DP RX status
-# with the dprx-log patch; the driver's default is warn).
 MON_PASS_VARS="XRT_COMPOSITOR_DESIRED_MODE XRT_COMPOSITOR_PRINT_MODES XRT_COMPOSITOR_LOG RADV_DEBUG PSVR2_LOG"
 monado_env() {
 	local w v
@@ -910,8 +924,6 @@ monado_env() {
 	done
 	return 0
 }
-# in_box <prefix>: true when that prefix lives inside the distrobox's home and
-# distrobox is installed (the SteamOS layout).
 in_box() {
 	command -v distrobox >/dev/null 2>&1 || return 1
 	case "$1/" in
@@ -919,10 +931,6 @@ in_box() {
 	esac
 	return 1
 }
-# monado_command <prefix>: MON_CMD = how to run that prefix's service. Inside
-# the distrobox it is entered by name with the service's ABSOLUTE path.
-# PSCREEN2_MONADO_HOST=1 runs a box prefix's service on the host instead, with
-# the box-built libraries the host lacks from <prefix>/hostlibs (see the header).
 host_run() { in_box "$1" && [ -n "${PSCREEN2_MONADO_HOST:-}" ]; }
 monado_command() {
 	local svc pfx e front=() opts=()
@@ -930,12 +938,6 @@ monado_command() {
 	svc="$pfx/bin/monado-service"
 	monado_env
 	if mon_in_flatpak "$pfx"; then
-		# A second instance of the app. The desktop's display variables go to
-		# flatpak ITSELF (it binds the X or Wayland socket it finds through them
-		# and writes the sandbox's own authority file; an --env=XAUTHORITY would
-		# point the service at a host file it cannot see); Monado's own variables
-		# go into the sandbox with --env. --socket=x11 is said on an X11 desktop
-		# (explicit over the inferred fallback-x11). One Vulkan driver (MESA_OPTS).
 		for e in "${MON_ENV[@]}"; do
 			case "$e" in
 				DISPLAY=*|XAUTHORITY=*|WAYLAND_DISPLAY=*) front+=("$e") ;;
@@ -943,6 +945,10 @@ monado_command() {
 			esac
 		done
 		mesa_opts "$pfx"
+		if direct_on; then
+			direct_service_opts
+			opts+=("${DIRECT_OPTS[@]}")
+		fi
 		MON_CMD=(env "${front[@]}" flatpak run --command=monado-service)
 		[ "${XDG_SESSION_TYPE:-}" = "x11" ] && [ -n "${DISPLAY:-}" ] && MON_CMD+=(--socket=x11)
 		MON_CMD+=("${MESA_OPTS[@]}" "${opts[@]}" "$APP_ID")
@@ -954,19 +960,16 @@ monado_command() {
 	else
 		MON_CMD=(env "${MON_ENV[@]}" "$svc")
 	fi
+	if direct_on && mon_in_flatpak "$pfx"; then
+		MON_CMD=(env -u XRT_NO_STDIN "${MON_CMD[@]}")
+	else
+		[ -n "${PENGUIN_RAYNEO_ENABLE:-}${PENGUIN_RAYNEO_REPLAY:-}" ] \
+			&& echo ">> PENGUIN_RAYNEO_ENABLE / PENGUIN_RAYNEO_REPLAY are not passed to this Monado service (they are the glasses' direct route's)."
+		MON_CMD=(env -u PENGUIN_RAYNEO_ENABLE -u PENGUIN_RAYNEO_REPLAY "${MON_CMD[@]}")
+	fi
 }
-# monado_start <prefix>: start the service detached, its stdin held open (it
-# exits on end of input), and wait for it to serve. MON_STARTED is the process
-# group this call made; MON_PRE the monado-service pids that existed before it.
-# The service is registered in STARTED at once, so an interrupt or a failure
-# at any later point stops it. Returns 0 once THIS run's service serves, 1 when
-# it does not come up, 2 when a service of another build came up meanwhile (it
-# must never be the one that serves this launch; mon_refuse_other names it).
 MON_STARTED=""
 MON_PRE=""
-# box_warm: after a reboot the distrobox is stopped, and its first `enter`
-# starts the container and runs its setup, which can take tens of seconds: do
-# that first, bounded, so the service's own wait below is only the service's.
 box_warm() {
 	local st
 	st=$(podman container inspect -f '{{.State.Running}}' "$MON_BOX" 2>/dev/null)
@@ -984,8 +987,6 @@ monado_start() {
 	MON_PRE=" $(monado_pids | tr '\n' ' ')"
 	MON_START_PREFIX="$1"
 	in_box "$1" && ! host_run "$1" && box_warm
-	# the flatpak's service meets the game through this one host dir: made
-	# before the service starts (flatpak skips an absent xdg-run path)
 	mon_in_flatpak "$1" && mkdir -p "$MON_RUN/$MON_FP_SOCK_DIR"
 	monado_command "$1"
 	setsid nohup bash -c 'sleep infinity | "$@"' monado-feeder "${MON_CMD[@]}" \
@@ -998,9 +999,6 @@ monado_start() {
 				mon_identify "$p" "$1"; [ $? -eq 1 ] && return 2
 			done
 			[ -n "$(monado_mine)" ] && return 0
-			# inside the distrobox a service of this start may show a path no
-			# known prefix has: new since the start and serving, it is taken
-			# as this start's (it is stopped through the start's input)
 			if in_box "$1"; then
 				for p in $(monado_pids); do
 					case "$MON_PRE " in *" $p "*) continue ;; esac
@@ -1015,14 +1013,6 @@ monado_start() {
 	done
 	return 1
 }
-# monado_mine: the monado-service pids THIS run's monado_start started, and no
-# other: new since the start (never a pid that existed before it), and either
-# in the process group the start made, or the service of THIS prefix (inside
-# the distrobox the service is the box's process; and a service that daemonises,
-# forking into a session of its own, leaves the group). Never a service of
-# another build, nor one of no known prefix outside the start's group. (With
-# the launch lock, a second launch cannot start one meanwhile; a service of
-# this same build started by hand during the start wait would count.)
 monado_mine() {
 	local p st
 	[ -n "$MON_STARTED" ] || return 0
@@ -1033,7 +1023,6 @@ monado_mine() {
 			continue
 		fi
 		in_box "$MON_START_PREFIX" && continue
-		# /proc/<pid>/stat after the name: state, parent, process group
 		st=$(cat "/proc/$p/stat" 2>/dev/null) || continue
 		st=${st##*) }
 		# shellcheck disable=SC2086
@@ -1041,12 +1030,8 @@ monado_mine() {
 		[ "${3:-}" = "$MON_STARTED" ] && echo "$p"
 	done
 }
-# monado_stop_started: stop only what monado_start started. End its input
-# first (the service then exits by itself), then its process group, then its
-# service by pid (inside a distrobox the service is not in this run's process
-# group). Never a pid that existed before, never anyone else's service.
 monado_stop_started() {
-	local p mine
+	local p mine left="" src=""
 	[ -n "$MON_STARTED" ] || return 0
 	mine=$(monado_mine | tr '\n' ' ')
 	pkill -P "$MON_STARTED" -x sleep 2>/dev/null
@@ -1060,16 +1045,24 @@ monado_stop_started() {
 	sleep 1
 	for p in $mine; do kill -0 "$p" 2>/dev/null && kill -KILL "$p" 2>/dev/null; done
 	kill -KILL -- "-$MON_STARTED" 2>/dev/null
+	if [ -n "$DIRECT_SVC" ]; then
+		for _ in $(seq 1 20); do
+			left=""
+			for p in $mine $MON_STARTED; do proc_live "$p" && left="$left $p"; done
+			[ -z "$left" ] && break
+			sleep 0.1
+		done
+		if ! proc_live "$MON_STARTED"; then
+			wait "$MON_STARTED" 2>/dev/null; src=$?
+			[ "$src" = 127 ] && src=""
+		fi
+	fi
 	MON_STARTED=""
+	glasses_direct_release "${left# }" "$src"
 	return 0
 }
-# monado_interrupted <exit code>: the launcher was stopped (Ctrl+C, or its
-# terminal window closed) while it waits for the glasses' game, in the
-# foreground (launch_player1): nothing else would ever stop the Monado service
-# this launch started, so stop it here. Before the game, an interrupt stops
-# everything this run started (launch_interrupted, §2).
 monado_interrupted() {
-	trap '' INT HUP TERM   # a second interrupt must not cut the stopping short
+	trap '' INT HUP TERM
 	echo
 	if [ -n "$MON_STARTED" ]; then
 		monado_stop_started
@@ -1078,11 +1071,6 @@ monado_interrupted() {
 	exit "$1"
 }
 
-# glasses_ready: is the glasses' head tracking live? The record's header is
-# read in place: bytes 0-3 "PPOS", 4-5 version (1), 12-15 flags (bit 0 glasses
-# connected, bit 2 service disabled), 24-31 a counter the service raises with
-# every head sample. A counter that does not move is a stale record: the
-# glasses would show a frozen picture, so that is a refusal too.
 glasses_ready() {
 	local st="" magic ver flags c1 c2
 	command -v systemctl >/dev/null 2>&1 && st=$(systemctl --user is-active xr-driver 2>/dev/null)
@@ -1108,7 +1096,7 @@ glasses_ready() {
 	c1=$(od -An -tu8 -j24 -N8 "$POSE_RECORD" 2>/dev/null | tr -d ' ')
 	sleep 0.4
 	c2=$(od -An -tu8 -j24 -N8 "$POSE_RECORD" 2>/dev/null | tr -d ' ')
-	if [ $(( flags & 1 )) -eq 0 ] || [ -z "$c1" ] || [ "$c1" = "$c2" ]; then
+	if [ $(( flags & 1 )) -eq 0 ] || ! counter_rose "$c1" "$c2"; then
 		if [ $(( flags & 1 )) -eq 0 ]; then
 			echo "!! The glasses service sees no glasses: plug them in (USB-C), wait a few seconds."
 		else
@@ -1117,8 +1105,6 @@ glasses_ready() {
 		glasses_fix "$st"
 		return 1
 	fi
-	# Before the service's calibration ends the pose is fixed straight ahead:
-	# wait for it (flags bit 1), bounded.
 	if [ $(( flags & 2 )) -eq 0 ]; then
 		echo ">> The glasses are calibrating: keep them still (on a flat surface) for a moment..."
 		for _ in $(seq 1 40); do
@@ -1135,13 +1121,6 @@ glasses_ready() {
 	fi
 	return 0
 }
-# glasses_daemon_start: with PSCREEN2_PENGUINLENS_DAEMON=DIR (the test layout, no
-# systemd unit), start that head-tracking service when no record is live.
-# Started detached from this launcher's terminal session (SteamOS ends every
-# process of an ssh session at logout, so this is for a desktop terminal),
-# logged to DIR/daemon.log; a service already running is never started twice.
-# Returns 0 when a live record was seen or nothing had to be done; 1 when the
-# service could not be started (glasses_ready then says what is missing).
 glasses_daemon_start() {
 	local d="${PSCREEN2_PENGUINLENS_DAEMON:-}" c1 c2 flags
 	[ -n "$d" ] || return 0
@@ -1150,7 +1129,7 @@ glasses_daemon_start() {
 		c1=$(od -An -tu8 -j24 -N8 "$POSE_RECORD" 2>/dev/null | tr -d ' ')
 		sleep 0.4
 		c2=$(od -An -tu8 -j24 -N8 "$POSE_RECORD" 2>/dev/null | tr -d ' ')
-		[ -n "$c1" ] && [ "$c1" != "$c2" ] && return 0
+		counter_rose "$c1" "$c2" && return 0
 	fi
 	if pgrep -x -u "$(id -u)" xrDriver >/dev/null 2>&1; then
 		echo "!! A glasses service (xrDriver) is already running but $POSE_RECORD is not live."
@@ -1164,15 +1143,97 @@ glasses_daemon_start() {
 	echo ">> Starting the glasses' head-tracking service from $d (log: $d/daemon.log)..."
 	setsid nohup env XDG_CONFIG_HOME="$d/config" XDG_STATE_HOME="$d/state" XDG_DATA_HOME="$d/data" \
 		LD_LIBRARY_PATH="$d/xr_driver_lib" "$d/xr_driver/bin/xrDriver" > "$d/daemon.log" 2>&1 < /dev/null &
-	for _ in $(seq 1 30); do
-		sleep 0.5
-		flags=$(od -An -tu4 -j12 -N4 "$POSE_RECORD" 2>/dev/null | tr -d ' ')
-		[ $(( ${flags:-0} & 1 )) -ne 0 ] && return 0
-	done
+	glasses_wait_live 15 && return 0
 	echo ">> (The service is up but reports no glasses yet; checking the record now.)"
 	return 0
 }
+glasses_record_live() {
+	local flags c1 c2
+	[ -f "$POSE_RECORD" ] || return 1
+	c1=$(od -An -tu8 -j24 -N8 "$POSE_RECORD" 2>/dev/null | tr -d ' ')
+	sleep 0.4
+	c2=$(od -An -tu8 -j24 -N8 "$POSE_RECORD" 2>/dev/null | tr -d ' ')
+	counter_rose "$c1" "$c2" || return 1
+	flags=$(od -An -tu4 -j12 -N4 "$POSE_RECORD" 2>/dev/null | tr -d ' ')
+	[ $(( ${flags:-0} & 1 )) -ne 0 ]
+}
+counter_rose() {
+	[ -n "$1" ] && [ -n "$2" ] && [ "$2" -gt "$1" ] 2>/dev/null
+}
+glasses_wait_live() {
+	local end=$((SECONDS + $1))
+	while [ "$SECONDS" -lt "$end" ]; do
+		glasses_record_live && return 0
+		sleep 0.1
+	done
+	return 1
+}
+glasses_record_readers() {
+	local rec maps st
+	rec=$(readlink -f -- "$POSE_RECORD" 2>/dev/null) || rec="$POSE_RECORD"
+	printf -v maps '%s\n' /proc/[0-9]*/maps
+	xargs -d '\n' grep -F -H -- "$rec" 2>/dev/null <<< "${maps%$'\n'}" |
+		awk -v self="$$" '{
+			f = $0; sub(/:.*/, "", f); pid = f; sub(/^\/proc\//, "", pid); sub(/\/maps$/, "", pid)
+			if (pid != self && $2 ~ /^r-/ && !seen[pid]++) print pid
+		}'
+	st="${PIPESTATUS[0]} ${PIPESTATUS[1]}"
+	case "$st" in "0 0"|"123 0") return 0 ;; esac
+	echo "!! The glasses' process scan could not run (xargs and awk status: $st)." >&2
+	return 1
+}
+glasses_fresh_tracker() {
+	local d="${PSCREEN2_PENGUINLENS_DAEMON:-}" flags readers pids st=""
+	[ "${PSCREEN2_PENGUINLENS_KEEP_TRACKER:-}" = 1 ] && return 0
+	glasses_record_live || return 0
+	flags=$(od -An -tu4 -j12 -N4 "$POSE_RECORD" 2>/dev/null | tr -d ' ')
+	[ $(( ${flags:-0} & 2 )) -ne 0 ] || return 0
+	if ! readers=$(glasses_record_readers); then
+		echo ">> Could not check whether anyone is using the glasses' head tracking: keeping it as it is."
+		return 0
+	fi
+	readers=${readers//$'\n'/ }
+	if [ -n "$readers" ]; then
+		echo ">> The glasses' head tracking is in use (pid ${readers% }): keeping it as it is."
+		return 0
+	fi
+	command -v systemctl >/dev/null 2>&1 && st=$(systemctl --user is-active xr-driver 2>/dev/null)
+	if [ "$st" = active ]; then
+		echo ">> Restarting the glasses' head tracking for a fresh start..."
+		if ! systemctl --user restart xr-driver >/dev/null 2>&1; then
+			echo "!! It could not be restarted (systemctl); going on with the running one."
+			return 0
+		fi
+		glasses_wait_live 20 || echo ">> (It is back up but reports no glasses yet; checking the record now.)"
+		return 0
+	fi
+	pids=$(pgrep -x -u "$(id -u)" xrDriver | tr '\n' ' ')
+	if [ -n "$d" ] && [ -n "$pids" ]; then
+		echo ">> Restarting the glasses' head tracking for a fresh start (pid ${pids% })..."
+		kill -TERM $pids 2>/dev/null
+		for _ in $(seq 1 25); do
+			pgrep -x -u "$(id -u)" xrDriver >/dev/null 2>&1 || return 0
+			sleep 0.2
+		done
+		kill -KILL $pids 2>/dev/null
+		sleep 0.5
+		return 0
+	fi
+	[ -n "$pids" ] && echo ">> The glasses' head tracking (pid ${pids% }) was not started by this launcher or its service: keeping it as it is."
+	return 0
+}
 glasses_fix() {
+	local d="${PSCREEN2_PENGUINLENS_DAEMON:-}"
+	if [ -n "$d" ]; then
+		d=$(abs_path "$d")
+		echo "!! The head tracker is the test layout's ($d), not the xr-driver service."
+		echo "!! Its log: $d/state/xr_driver/driver.log (its output: $d/daemon.log)."
+		echo "!! Check the glasses are plugged in (USB-C): unplug them for about 5 seconds,"
+		echo "!! plug them back in, then re-run. Nothing was launched: without head tracking"
+		echo "!! the game would show in the glasses with a frozen view."
+		[ -n "$LAUNCH_LOG" ] && echo "!! This launch's messages: $LAUNCH_LOG"
+		return 0
+	fi
 	if [ -n "$1" ] && [ "$1" != "active" ]; then
 		echo "!! The glasses service (xr-driver) is not running (systemctl: $1). Start it with:"
 		echo "!!    systemctl --user enable --now xr-driver"
@@ -1182,10 +1243,6 @@ glasses_fix() {
 	echo "!! Then re-run. Nothing was launched: without head tracking the game would"
 	echo "!! show in the glasses with a frozen view."
 }
-# glasses_installed: is the glasses' head-tracking service on this computer (the
-# contract's "installed?" for PenguinLens, with the prefix)? Its pose record, its
-# systemd user unit, or PSCREEN2_PENGUINLENS_DAEMON's service (the test layout).
-# Without one the glasses are not offered: the game would show a frozen view.
 glasses_installed() {
 	local d="${PSCREEN2_PENGUINLENS_DAEMON:-}"
 	[ -f "$POSE_RECORD" ] && return 0
@@ -1194,15 +1251,6 @@ glasses_installed() {
 	[ "$(systemctl --user show -p LoadState --value xr-driver 2>/dev/null)" = "loaded" ]
 }
 
-# monado_prepare <runtime>: player 1's Monado headset, in place of player 1's
-# WiVRn steps (the server, the tether, the pairing). It brings the runtime's
-# service up (or reuses it), checks the glasses' head tracking, and leaves
-# MON_PREFIX and MON_JSON (the manifest player 1's emulator binds, exported for
-# it in §4 only: the other players' WiVRn servers, started before that, never
-# see it); the other players' WiVRn seats are untouched by it. A service it
-# started is registered in STARTED, so a launch that fails half way takes it
-# down again (the one that keeps running after a game is a launch that worked).
-# Exits, with nothing else started, when the headset cannot be served.
 MON_PREFIX=""
 MON_JSON=""
 monado_prepare() {
@@ -1213,7 +1261,11 @@ monado_prepare() {
 		auto|bundled|runtime) ;;
 		*) echo "!! PSCREEN2_MESA wants auto, bundled or runtime (got: $MESA_MODE). Nothing was launched."; exit 2 ;;
 	esac
-	if ! prefix=$(runtime_prefix "$rt"); then
+	if direct_on; then
+		direct_refuse || exit 1
+		prefix=$(flatpak_files)
+		MESA_HS="the glasses"; MESA_HS_GPU="the glasses' GPU"
+	elif ! prefix=$(runtime_prefix "$rt"); then
 		echo "!! $(runtime_label "$rt") is not installed: no bin/monado-service in"
 		if [ "$rt" = "penguinlens" ]; then
 			echo "!!    ${PSCREEN2_PENGUINLENS_PREFIX:-${PSCREEN2_GLASSES_PREFIX:-~/opt/monado-penguinlens, ~/opt/monado-glasses or the same under ~/distrobox/monado}}"
@@ -1239,23 +1291,18 @@ monado_prepare() {
 		json="$prefix/share/openxr/1/openxr_monado.json"
 		echo ">> Monado: $prefix"
 	fi
-	if [ "$rt" = "penguinlens" ]; then
+	if [ "$rt" = "penguinlens" ] && ! direct_on; then
+		glasses_fresh_tracker
 		glasses_daemon_start
 		glasses_ready || exit 1
 		echo ">> Glasses head tracking is live."
 	fi
-	# The headset's own GPU drives it (the one its display is plugged into):
-	# nothing is forced, and PSCREEN2_GPU (a WiVRn setting) does not apply to
-	# it. With more players it applies to THEIR WiVRn seats (§1), so it is only
-	# "not used" when nobody wears a WiVRn headset.
 	if [ "${SEATS:-1}" -le 1 ]; then
 		case "$GPU_MODE" in
 			auto|off) ;;
 			*) echo ">> PSCREEN2_GPU=$GPU_MODE is for WiVRn only; not used for $(runtime_label "$rt")." ;;
 		esac
 	fi
-	# a running service of ANOTHER known build (a prefix's, or the flatpak's own, on
-	# its own socket) is refused and named first, whatever socket it serves
 	[ -n "$(monado_pids)" ] && { mon_refuse_other "$prefix" "$(runtime_label "$rt")" || exit 1; }
 	if monado_up; then
 		echo ">> Monado service already running (pid $(monado_pids | tr '\n' ' ' | sed 's/ $//'); log: $MON_LOG)."
@@ -1266,6 +1313,10 @@ monado_prepare() {
 			echo ">> Monado service came up (pid $(monado_pids | tr '\n' ' ' | sed 's/ $//'))."
 		else
 			echo ">> Starting the Monado service (log: $MON_LOG)..."
+			if direct_on; then
+				GLASSES_REC_T0=$(rec_host_time "$GLASSES_REC")
+				DIRECT_SVC=1
+			fi
 			monado_start "$prefix"; rc=$?
 			if [ "$rc" -eq 2 ]; then
 				mon_refuse_other "$prefix" "$(runtime_label "$rt")"
@@ -1273,7 +1324,7 @@ monado_prepare() {
 				echo "!! Stopped the Monado service this run started."
 				exit 1
 			elif [ "$rc" -ne 0 ]; then
-				echo "!! The Monado service did not come up — last lines of $MON_LOG:"
+				echo "!! The Monado service did not come up: last lines of $MON_LOG:"
 				tail -n 8 "$MON_LOG" 2>/dev/null | sed 's/^/!!   /'
 				monado_stop_started
 				echo "!! Stopped the Monado service this run started. Nothing was launched."
@@ -1281,6 +1332,11 @@ monado_prepare() {
 			fi
 			echo ">> Monado service running (pid $(monado_mine | tr '\n' ' ' | sed 's/ $//'))."
 		fi
+	fi
+	if [ -n "$DIRECT_SVC" ] && ! glasses_direct_ready; then
+		monado_stop_started
+		echo "!! Stopped the Monado service this run started. Nothing was launched."
+		exit 1
 	fi
 	if [ -n "${XR_RUNTIME_JSON:-}" ] && [ "$XR_RUNTIME_JSON" != "$json" ]; then
 		echo ">> Replacing XR_RUNTIME_JSON=$XR_RUNTIME_JSON for this launch."
@@ -1303,14 +1359,6 @@ monado_prepare() {
 	fi
 	return 0
 }
-# find_emu: which emulator this launch runs, decided ONCE for every path and
-# before anything is started, so a wrong PSCREEN2_EXE costs nothing:
-#   exe      PSCREEN2_EXE (a test AppImage, a build's pcsx2-qt)
-#   flatpak  the installed flatpak (APP_ID)
-#            or, when only the older install is there, that one (OLD_APP_ID), said in one line
-#   native   pcsx2-qt on PATH
-# EMU names it; EMU_CMD runs it (the flatpak's per-launch options go between
-# `flatpak run` and the app id, see §4). Returns 1, having said why, when none.
 EMU=""
 EMU_CMD=()
 find_emu() {
@@ -1326,34 +1374,25 @@ find_emu() {
 		echo ">> Using the older PenguinScreen2 install ($OLD_APP_ID): $APP_ID is not installed."
 		APP_ID="$OLD_APP_ID"
 		EMU=flatpak; EMU_CMD=(flatpak run "$APP_ID")
-	elif command -v pcsx2-qt >/dev/null 2>&1; then
-		EMU=native; EMU_CMD=(pcsx2-qt)
+	elif command -v pscreen2-qt >/dev/null 2>&1; then
+		EMU=native; EMU_CMD=(pscreen2-qt)
 	else
-		echo "!! Emulator not found (PSCREEN2_EXE, flatpak $APP_ID or pcsx2-qt on PATH)."
+		echo "!! Emulator not found (PSCREEN2_EXE, flatpak $APP_ID or pscreen2-qt on PATH)."
 		return 1
 	fi
 	return 0
 }
-# The WiVRn server's installed version, from flatpak, or "unknown". The headset's
-# WiVRn app must be the SAME version (the two refuse each other otherwise), and the
-# server is a plain unpinned Flathub install: a headset app that updated itself
-# leaves the PC behind until the PC runs `flatpak update`. A server that was
-# already running when the update landed keeps the OLD code until it is stopped.
 wivrn_server_version() {
 	local v
 	v=$(flatpak info io.github.wivrn.wivrn 2>/dev/null | sed -n 's/^[[:space:]]*Version:[[:space:]]*//p' | head -1)
 	printf '%s\n' "${v:-unknown}"
 }
-wivrn_update_hint() {  # <installed version>
+wivrn_update_hint() {
 	echo ">> WiVRn server $1 installed. The headset's WiVRn app must be the same version."
 	echo ">>   If the headset says the versions are incompatible, update the PC side too:"
 	echo ">>     flatpak update --user io.github.wivrn.wivrn"
 	echo ">>   then headset off, pkill -f wivrn-server, and launch again (a running server keeps the old code)."
 }
-# wivrn_manifest: the installed WiVRn's OpenXR runtime manifest, or nothing
-# (returns 1): WiVRn is installed when it has one (the contract's "installed?").
-# Canonical deploy paths first — an unscoped find over whole flatpak trees walks
-# the OSTree object store (multi-second stall, and it can pin a stale scope).
 wivrn_manifest() {
 	local d j
 	for d in "$HOME/.local/share/flatpak" /var/lib/flatpak; do
@@ -1365,14 +1404,370 @@ wivrn_manifest() {
 		-name openxr_wivrn.json 2>/dev/null | head -1)
 	[ -n "$j" ] && printf '%s\n' "$j"
 }
-# <<< runtime: functions
 
-# The emulator, decided here for every path (one player, same game, own game
-# each; WiVRn or Monado on player 1), before any question is asked (the
-# flatpak's own Monado is a candidate only for the flatpak) and before any
-# service is started.
+AUDIO_MODE="${AUDIO_MODE:-}"
+AUDIO_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/penguinscreen2-audio"
+AUDIO_LOG="$HOME/penguinscreen2-audio.log"
+AUDIO_VS_PREFIX="penguinscreen2.vr-audio"
+AUDIO_TOOLS="pw-loopback pw-cli pw-metadata"
+audio_say() {
+	echo ">> Headset audio: $*"
+	printf '%s %s\n' "$(date '+%F %T')" "$*" >> "$AUDIO_LOG" 2>/dev/null
+}
+audio_ini_mode() {
+	awk '
+		{ sub(/\r$/, "") }
+		/^[[:space:]]*\[/ { vr = ($0 ~ /^[[:space:]]*\[VR\][[:space:]]*$/); next }
+		vr && /^[[:space:]]*HeadsetAudio[[:space:]]*=/ {
+			v = $0; sub(/^[^=]*=[[:space:]]*/, "", v); sub(/[[:space:]]+$/, "", v)
+			print tolower(v); exit
+		}' "$1" 2>/dev/null
+}
+audio_resolve_mode() {
+	local v
+	if [ -n "$AUDIO_FLAG" ]; then AUDIO_MODE="$AUDIO_FLAG"; return 0; fi
+	v=$(audio_ini_mode "$1")
+	case "$v" in
+		both|pc|headset) AUDIO_MODE="$v" ;;
+		"") AUDIO_MODE=both ;;
+		*) AUDIO_MODE=both; echo ">> Headset audio: [VR] HeadsetAudio = $v is not both, pc or headset; using both." ;;
+	esac
+}
+audio_settings_ini() {
+	local d
+	if [ "$EMU" = "flatpak" ]; then
+		echo "$HOME/.var/app/$APP_ID/config/PenguinScreen2/inis/PenguinScreen2.ini"
+		return
+	fi
+	d=$(dirname -- "$(readlink -f -- "$(command -v "${EMU_CMD[0]}")")" 2>/dev/null)
+	if [ -n "$d" ] && { [ -e "$d/portable.ini" ] || [ -e "$d/portable.txt" ]; }; then
+		echo "$d/inis/PenguinScreen2.ini"
+	else
+		echo "${XDG_CONFIG_HOME:-$HOME/.config}/PenguinScreen2/inis/PenguinScreen2.ini"
+	fi
+}
+audio_graph() {
+	local o; o=$(pw-cli ls 2>/dev/null) && [ -n "$o" ] || return 1; printf '%s\n' "$o" | awk '
+		function flush() {
+			if (t == "Node" && nm != "") print "N", (ser == "" ? "-" : ser), (cl == "" ? "-" : cl), (mc == "" ? "-" : mc), nm
+			else if (t == "Client") print "C", id, (pid == "" ? "-" : pid)
+			t = ""
+		}
+		/^[[:space:]]*id [0-9]+, type / {
+			flush()
+			id = $2; sub(/,$/, "", id)
+			t = $4; sub(/^PipeWire:Interface:/, "", t); sub(/\/.*/, "", t)
+			ser = cl = nm = mc = pid = ""
+			next
+		}
+		{
+			l = $0; sub(/^[[:space:]]+/, "", l)
+			k = l; sub(/ = .*/, "", k)
+			v = l; sub(/^[^=]*= /, "", v); gsub(/^"|"$/, "", v)
+			if (k == "object.serial") ser = v
+			else if (k == "client.id") cl = v
+			else if (k == "node.name") nm = v
+			else if (k == "media.class") mc = v
+			else if (k == "pipewire.sec.pid") pid = v
+		}
+		END { flush(); if (NR) exit 0; exit 1 }'
+}
+audio_default_sink() {
+	pw-metadata 0 default.audio.sink 2>/dev/null \
+		| sed -n "s/.*key:'default\.audio\.sink' value:'{\"name\":\"\([^\"]*\)\"}'.*/\1/p" | head -1
+}
+audio_headset_name() {
+	if [ "$1" = 1 ] && [ -n "$AUDIO_SINK" ]; then echo "$AUDIO_SINK"
+	elif [ "$1" = 1 ] && [ "${RUNTIME:-wivrn}" != "wivrn" ]; then :
+	else echo "wivrn.sink"; fi
+}
+audio_headsets() {
+	local g="$1" p name ser cl mc nm pid; shift
+	for p in "$@"; do
+		name=$(audio_headset_name "$p")
+		[ -n "$name" ] || continue
+		while read -r _ ser cl mc nm; do
+			[ "$nm" = "$name" ] && [ "$mc" = "Audio/Sink" ] || continue
+			if [ "$name" = "wivrn.sink" ]; then
+				pid=$(awk -v c="$cl" '$1 == "C" && $2 == c { print $3; exit }' <<<"$g")
+				case "$pid" in ''|-|*[!0-9]*) pid=0 ;; esac
+				[ "$(seat_of_pid "$pid")" = "$p" ] || continue
+			fi
+			echo "$ser $p"
+		done < <(grep '^N ' <<<"$g")
+	done
+}
+audio_pc_sink() {
+	local g="$1" def="$2" cfg ser cl mc nm p skip first=""; shift 2
+	cfg=$(pw-metadata 0 default.configured.audio.sink 2>/dev/null \
+		| sed -n "s/.*key:'default\.configured\.audio\.sink' value:'{\"name\":\"\([^\"]*\)\"}'.*/\1/p" | head -1)
+	while read -r _ ser cl mc nm; do
+		[ "$mc" = "Audio/Sink" ] && [ "$nm" != "$def" ] || continue
+		case "$nm" in "$AUDIO_VS_PREFIX"*) continue ;; esac
+		skip=0
+		for p in "$@"; do [ "$nm" = "$(audio_headset_name "$p")" ] && skip=1; done
+		[ "$skip" = 0 ] || continue
+		if [ -n "$cfg" ] && [ "$nm" = "$cfg" ]; then echo "$ser $nm"; return 0; fi
+		[ -n "$first" ] || first="$ser $nm"
+	done < <(grep '^N ' <<<"$g")
+	[ -n "$first" ] && echo "$first"
+	return 0
+}
+audio_vs_start() {
+	local vs="$1" g
+	AUDIO_VS_PID=""
+	setsid pw-loopback -n "$vs" \
+		--capture-props="{ media.class = \"Audio/Sink\" node.name = \"$vs\" node.description = \"PenguinScreen2 game audio$2\" audio.position = [ FL FR ] priority.session = 0 priority.driver = 0 node.virtual = true }" \
+		--playback-props="{ node.name = \"$vs.idle\" node.autoconnect = false audio.position = [ FL FR ] }" \
+		>> "$AUDIO_LOG" 2>&1 < /dev/null &
+	AUDIO_VS_PID=$!
+	mkdir -p "$AUDIO_DIR" 2>/dev/null && echo "$AUDIO_VS_PID" > "$AUDIO_DIR/$vs.pids"
+	for _ in $(seq 1 30); do
+		kill -0 "$AUDIO_VS_PID" 2>/dev/null || break
+		g=$(audio_graph) && grep -q "^N [^ ]* [^ ]* Audio/Sink $vs\$" <<<"$g" && return 0
+		sleep 0.1
+	done
+	audio_stop "$AUDIO_VS_PID"
+	rm -f -- "$AUDIO_DIR/$vs.pids"
+	AUDIO_VS_PID=""
+	return 1
+}
+audio_copy_start() {
+	local vs="$1" tag="$2" tgt=""
+	[ -n "${3:-}" ] && tgt="target.object = \"$3\" node.dont-reconnect = true node.dont-fallback = true"
+	pw-loopback -n "$vs.$tag" \
+		--capture-props="{ node.name = \"$vs.$tag.in\" stream.capture.sink = true target.object = \"$vs\" node.dont-reconnect = true audio.position = [ FL FR ] }" \
+		--playback-props="{ node.name = \"$vs.$tag\" node.description = \"PenguinScreen2 game audio ($tag)\" audio.position = [ FL FR ] $tgt }" \
+		>> "$AUDIO_LOG" 2>&1 < /dev/null &
+	echo $!
+}
+audio_stop() {
+	local p alive
+	[ $# -gt 0 ] || return 0
+	kill -TERM "$@" 2>/dev/null
+	for _ in $(seq 1 20); do
+		alive=0
+		for p in "$@"; do kill -0 "$p" 2>/dev/null && alive=1; done
+		[ "$alive" = 0 ] && return 0
+		sleep 0.1
+	done
+	kill -KILL "$@" 2>/dev/null
+}
+audio_sweep() {
+	local f p
+	for f in "$AUDIO_DIR"/*.pids; do
+		[ -f "$f" ] || continue
+		for p in $(cat "$f"); do
+			[ "$(cat "/proc/$p/comm" 2>/dev/null)" = "pw-loopback" ] && audio_stop "$p"
+		done
+		rm -f -- "$f"
+	done
+	rm -f -- "$AUDIO_DIR"/*.game 2>/dev/null
+}
+audio_follow() {
+	local vs="$1" vspid="$2" lpid="$3" pidf="$4"; shift 4
+	local players="$*" g hs def want_pc pc="" pc_tgt="" tgt pcs hsdef s p have running=() pc_note=""
+	local ever_hs=0 said_wait=0 said_pc=0
+	declare -A copy=() dead=()
+	audio_follow_end() {
+		local k pids=()
+		for k in "${!copy[@]}"; do pids+=("${copy[$k]}"); done
+		[ -n "$pc" ] && pids+=("$pc")
+		audio_stop "${pids[@]}" "$vspid"
+		rm -f -- "$AUDIO_DIR/$vs.pids"
+		audio_say "$vs stopped (the game closed)."
+	}
+	trap 'audio_follow_end; exit 0' INT HUP TERM
+	while :; do
+		if [ -s "$pidf" ]; then
+			kill -0 "$(cat "$pidf")" 2>/dev/null || break
+		else
+			kill -0 "$lpid" 2>/dev/null || break
+		fi
+		if ! kill -0 "$vspid" 2>/dev/null; then
+			audio_say "$vs went away; the game plays on the PC's default output."
+			break
+		fi
+		if g=$(audio_graph); then
+			hs=$(audio_headsets "$g" $players)
+			def=$(audio_default_sink)
+			for s in "${!copy[@]}"; do
+				if ! grep -q "^$s " <<<"$hs"; then
+					audio_stop "${copy[$s]}"; unset "copy[$s]" "dead[$s]"
+					audio_say "$vs: headset output $s is gone (headset disconnected)."
+				fi
+			done
+			if [ "$AUDIO_MODE" != "pc" ] && [ "${AUDIO_NO_HS:-0}" != 1 ]; then
+				while read -r s p; do
+					[ -n "$s" ] || continue
+					if [ -n "${copy[$s]:-}" ] && ! kill -0 "${copy[$s]}" 2>/dev/null; then
+						dead[$s]=$(( ${dead[$s]:-0} + 1 ))
+						[ "${dead[$s]}" -gt "${AUDIO_REDO:-3}" ] || continue
+					fi
+					if [ -z "${copy[$s]:-}" ] || ! kill -0 "${copy[$s]}" 2>/dev/null; then
+						copy[$s]=$(audio_copy_start "$vs" "headset$p" "$s"); unset "dead[$s]"; ever_hs=1
+						audio_say "$vs: copying to player $p's headset (output $s)."
+					fi
+				done <<<"$hs"
+			fi
+			have=0; [ -n "$hs" ] && have=1
+			want_pc=0; tgt=""
+			case "$AUDIO_MODE" in both) want_pc=1 ;; headset) [ "$have" = 0 ] && want_pc=1 ;; esac
+			[ "${AUDIO_SEAT_ONLY:-0}" = 1 ] && want_pc=0
+			if [ "$want_pc" = 1 ]; then
+				case "$def" in
+					"") want_pc=0; [ "$pc_note" = none ] || { pc_note=none; audio_say "$vs: no default output to copy to (the PC copy waits for one)."; } ;;
+					"$AUDIO_VS_PREFIX"*) want_pc=0; [ "$pc_note" = ours ] || { pc_note=ours; audio_say "$vs: the default output is a game output ($def); no PC copy."; } ;;
+					*)
+						hsdef=0
+						for p in $players; do [ "$def" = "$(audio_headset_name "$p")" ] && hsdef=1; done
+						if [ "$hsdef" = 0 ]; then
+							pc_note=""
+						else
+							pcs=$(audio_pc_sink "$g" "$def" $players)
+							if [ -z "$pcs" ]; then
+								want_pc=0
+								[ "$pc_note" = hsonly ] || { pc_note=hsonly; audio_say "$vs: the desktop's default output is the headset ($def) and the PC has no other output; no PC copy."; }
+							else
+								tgt=${pcs%% *}
+								[ "$pc_note" = "hs ${pcs#* }" ] || { pc_note="hs ${pcs#* }"; audio_say "$vs: the desktop's default output is the headset ($def); the PC copy plays on ${pcs#* } (output $tgt)."; }
+							fi
+						fi ;;
+				esac
+			fi
+			if [ -n "$pc" ] && [ "$pc_tgt" != "$tgt" ]; then audio_stop "$pc"; pc=""; pc_tgt=""; fi
+			if [ "$want_pc" = 1 ] && { [ -z "$pc" ] || ! kill -0 "$pc" 2>/dev/null; }; then
+				pc=$(audio_copy_start "$vs" pc "$tgt"); pc_tgt="$tgt"
+				if [ "$AUDIO_MODE" = headset ] && [ "$said_pc" = 0 ] && [ "$ever_hs" = 0 ]; then
+					said_pc=1; audio_say "$vs: no headset output; the game plays on the PC until one appears."
+				fi
+			elif [ "$want_pc" = 0 ] && [ -n "$pc" ]; then
+				audio_stop "$pc"; pc=""; pc_tgt=""
+			fi
+			if [ "$AUDIO_MODE" = both ] && [ "$said_wait" = 0 ] && [ "$ever_hs" = 0 ] && [ "${#copy[@]}" = 0 ] && [ -n "$pc" ]; then
+				said_wait=1; audio_say "$vs: no headset output yet; the PC plays the game, the headset joins when it connects."
+			fi
+			running=("$vspid"); [ -n "$pc" ] && running+=("$pc")
+			for s in "${!copy[@]}"; do running+=("${copy[$s]}"); done
+			printf '%s\n' "${running[@]}" > "$AUDIO_DIR/$vs.pids" 2>/dev/null
+		fi
+		sleep "${AUDIO_POLL:-1}"
+	done
+	audio_follow_end
+}
+AUDIO_ENV=()
+audio_game_start() {
+	local tag="$1" lpid="$2" pidf="$3" vs; shift 3
+	AUDIO_ENV=()
+	[ "$AUDIO_MODE" = "pc" ] && return 0
+	vs="$AUDIO_VS_PREFIX.$tag"
+	if ! audio_vs_start "$vs" " ($tag)"; then
+		audio_say "the game's audio output could not be made (PipeWire); the game plays on the PC only."
+		return 1
+	fi
+	audio_watch_spawn "$vs" "$AUDIO_VS_PID" "$lpid" "$pidf" "$@"
+	AUDIO_ENV=("PULSE_SINK=$vs")
+	return 0
+}
+audio_watch_spawn() {
+	setsid bash -c "$(declare -f audio_say audio_graph audio_default_sink audio_headset_name audio_headsets \
+			audio_pc_sink audio_copy_start audio_stop audio_follow seat_of_pid pid_rt same_rt); $(declare -p AUDIO_MODE \
+			AUDIO_SINK AUDIO_DIR AUDIO_LOG AUDIO_VS_PREFIX SEAT_BASE RUN_BASE RUNTIME AUDIO_NO_HS AUDIO_SEAT_ONLY 2>/dev/null); audio_follow \"\$@\"" \
+		audio-follow "$@" < /dev/null > /dev/null 2>&1 &
+}
+audio_opts() {
+	local a
+	AUDIO_OPTS=(); AUDIO_PRE=()
+	for a in "${AUDIO_ENV[@]}"; do AUDIO_OPTS+=("--env=$a"); done
+	[ ${#AUDIO_ENV[@]} -gt 0 ] && AUDIO_PRE=(env "${AUDIO_ENV[@]}")
+	return 0
+}
+audio_check() {
+	local t
+	[ "$AUDIO_MODE" = "pc" ] && return 1
+	for t in $AUDIO_TOOLS; do
+		if ! command -v "$t" >/dev/null 2>&1; then
+			echo ">> Headset audio: $t is not installed (PipeWire); the game plays on the PC only."
+			return 1
+		fi
+	done
+	if ! audio_graph > /dev/null; then
+		echo ">> Headset audio: PipeWire is not running; the game plays on the PC only."
+		return 1
+	fi
+	return 0
+}
+AUDIO_SEAT_PREFIX="$AUDIO_VS_PREFIX.seat"
+SEAT_AUDIO_ON=0
+SEAT_VS_PIDS=()
+seat_audio_say() {
+	echo ">> Per-player sound: $*"
+	[ "${AUDIO_ON:-0}" = 1 ] && printf '%s %s\n' "$(date '+%F %T')" "per-player sound: $*" >> "$AUDIO_LOG" 2>/dev/null
+	return 0
+}
+seat_audio_arm() {
+	local n="$1" i vs
+	SEAT_AUDIO_ON=0; SEAT_VS_PIDS=()
+	if [ "${AUDIO_ON:-0}" != 1 ]; then
+		seat_audio_say "off for this session: the game's sound is not routed here (--audio pc, or PipeWire cannot do it); everyone hears the whole game."
+		return 1
+	fi
+	local outs=() missing
+	for i in $(seq 1 "$n"); do outs+=("$(audio_headset_name "$i")"); done
+	if ! missing=$(sk_seat_audio_ready "$n" "${outs[@]}"); then
+		seat_audio_say "off for this session: player $missing's headset has no known audio output (--audio-sink NAME names player 1's); everyone hears the whole game."
+		return 1
+	fi
+	for i in $(seq 1 "$n"); do
+		vs="$AUDIO_SEAT_PREFIX$i"
+		if ! audio_vs_start "$vs" " (player $i)"; then
+			seat_audio_disarm
+			seat_audio_say "off for this session: player $i's output could not be made (PipeWire); everyone hears the whole game."
+			return 1
+		fi
+		SEAT_VS_PIDS+=("$AUDIO_VS_PID")
+	done
+	SEAT_AUDIO_ON=1
+	return 0
+}
+seat_audio_names() { sk_seat_audio_sinks "$AUDIO_SEAT_PREFIX" "$1"; }
+seat_audio_write_ini() {
+	local ini="$1" v="$2" tmp
+	tmp=$(mktemp "${ini%/*}/.seataudio.XXXXXX") || return 1
+	if awk -v v="$v" '
+		{ sub(/\r$/, "") }
+		/^[[:space:]]*\[/ {
+			if (vr && !done) { print "SeatAudioSinks = " v; done = 1 }
+			vr = ($0 ~ /^[[:space:]]*\[VR\][[:space:]]*$/)
+			print; next
+		}
+		vr && /^[[:space:]]*SeatAudioSinks[[:space:]]*=/ { next }
+		{ print }
+		END {
+			if (vr && !done) { print "SeatAudioSinks = " v; done = 1 }
+			if (!done) { print ""; print "[VR]"; print "SeatAudioSinks = " v }
+		}' "$ini" > "$tmp" && mv -f -- "$tmp" "$ini"; then
+		return 0
+	fi
+	rm -f -- "$tmp"
+	return 1
+}
+seat_audio_disarm() {
+	local i
+	[ ${#SEAT_VS_PIDS[@]} -gt 0 ] && audio_stop "${SEAT_VS_PIDS[@]}"
+	for i in 1 2 3 4; do rm -f -- "$AUDIO_DIR/$AUDIO_SEAT_PREFIX$i.pids"; done
+	SEAT_VS_PIDS=(); SEAT_AUDIO_ON=0
+}
+seat_audio_watch() {
+	local i
+	for i in $(seq 1 "$1"); do
+		AUDIO_SEAT_ONLY=1 audio_watch_spawn "$AUDIO_SEAT_PREFIX$i" "${SEAT_VS_PIDS[$((i - 1))]}" "$2" "" "$i"
+	done
+}
+
 find_emu || exit 1
 [ "$EMU" = "exe" ] && echo ">> Emulator: $PSCREEN2_EXE (PSCREEN2_EXE)"
+audio_resolve_mode "$(audio_settings_ini)"
 
 if [ -z "$SEATS" ] && [ -t 0 ]; then
 	echo "======================== PLAYERS ========================"
@@ -1386,20 +1781,15 @@ if [ -z "$SEATS" ] && [ -t 0 ]; then
 fi
 [ -z "$SEATS" ] && SEATS=1
 
-# Which headset player 1 wears. Asked right after the player count, only with
-# a terminal, no --runtime, and more than one kind of headset installed:
-# otherwise WiVRn, and nothing below changes. A kind that is not installed is
-# never offered (WiVRn: its manifest; the PS VR2: its Monado; the glasses:
-# their Monado and their head-tracking service), and when the only kind
-# installed is a Monado headset, it is player 1's without a question. Players
-# 2-4 are not asked: they wear WiVRn headsets, each on a seat of their own.
 if [ -z "$RUNTIME" ] && [ -t 0 ]; then
 	RT_CHOICES=()
 	wivrn_manifest >/dev/null && RT_CHOICES+=(wivrn)
-	# R9: the PS VR2 driver is built into every flatpak, so its being installed
-	# says nothing about who owns a PS VR2: offered only when one is plugged in
 	runtime_prefix monado-psvr2 >/dev/null && psvr2_detected && RT_CHOICES+=(monado-psvr2)
-	runtime_prefix penguinlens >/dev/null && glasses_installed && RT_CHOICES+=(penguinlens)
+	if [ "$PENGUINLENS_ROUTE" = direct ]; then
+		direct_installed && glasses_detected && RT_CHOICES+=(penguinlens)
+	else
+		runtime_prefix penguinlens >/dev/null && glasses_installed && RT_CHOICES+=(penguinlens)
+	fi
 	if [ "${#RT_CHOICES[@]}" -eq 1 ] && [ "${RT_CHOICES[0]}" != "wivrn" ]; then
 		RUNTIME="${RT_CHOICES[0]}"
 		echo ">> The only headset installed is the $(runtime_label "$RUNTIME"): player 1 wears it."
@@ -1436,15 +1826,75 @@ if [ -z "$RUNTIME" ] && [ -t 0 ]; then
 		if [ -z "$RUNTIME" ] && [ "${RT_CHOICES[0]}" = "wivrn" ]; then
 			echo ">> Using 1: Quest or another WiVRn headset."
 		elif [ -z "$RUNTIME" ]; then
-			# no WiVRn to fall back to, and no answer names a headset
 			echo "!! No headset was chosen. Nothing was started."
 			exit 2
 		fi
 	fi
 fi
 [ -z "$RUNTIME" ] && RUNTIME=wivrn
-# The WiVRn seats of this session: every player with player 1 on WiVRn, players
-# 2-N otherwise. FIRST_WIVRN is the first player who wears one.
+# SPDX-License-Identifier: MIT
+SK_ORCH_VERSION=1
+
+SK_NVENC_PER_HEADSET=3
+SK_NVENC_CAP=12
+SK_NVENC_SOURCE="from an encoder test in October 2026 with the GPU otherwise idle; a busy GPU may fit fewer"
+sk_codec_realtime_seats() { case "$1" in h264|av1) echo 4 ;; hevc|h265) echo 3 ;; *) echo "" ;; esac; }
+
+sk_cast_seats() {
+	local n="$1" k out=""
+	for k in $(seq 2 "$n"); do out="$out${out:+,}$k"; done
+	printf '%s\n' "$out"
+}
+sk_join_repeat() {
+	local w="$1" c="$2" k out=""
+	for k in $(seq 1 "$c"); do out="$out${out:+:}$w"; done
+	printf '%s\n' "$out"
+}
+sk_layout_fits() {
+	local n="$1" r
+	shift
+	[ "$n" -le 2 ] && return 0
+	for r in "$@"; do [ "$r" = "$n" ] && return 0; done
+	return 1
+}
+sk_layout_refusal() {
+	echo "!! this game's VR profile declares no $1-player split layout ($2): one game for $1 players needs a"
+	echo "!!   split.layouts row with players: $1 (the screen rectangles of that player count). Nothing was started."
+}
+sk_session_root() { printf '%s/session\n' "$1"; }
+sk_nvenc_other() {
+	local o=$(( ${1:-0} - ${2:-0} * SK_NVENC_PER_HEADSET ))
+	[ "$o" -lt 0 ] && o=0
+	printf '%s\n' "$o"
+}
+sk_encoder_budget() {
+	local h="$1" other="${2:-0}" need fit
+	need=$(( h * SK_NVENC_PER_HEADSET ))
+	[ $(( need + other )) -le "$SK_NVENC_CAP" ] && return 0
+	fit=$(( (SK_NVENC_CAP - other) / SK_NVENC_PER_HEADSET ))
+	[ "$fit" -lt 0 ] && fit=0
+	echo "!! Encoder budget: $h WiVRn headsets need $need video-encoder (NVENC) sessions, $SK_NVENC_PER_HEADSET each; other programs hold $other, and the GPU allows $SK_NVENC_CAP."
+	echo "!!   ($SK_NVENC_SOURCE.) $fit headset(s) fit now: close the program using the GPU's video encoder (recording,"
+	echo "!!   streaming), or play with fewer players. Nothing was started."
+	return 1
+}
+sk_seat_audio_sinks() {
+	local p="$1" n="$2" k out=""
+	for k in $(seq 1 "$n"); do out="$out${out:+:}$p$k"; done
+	printf '%s\n' "$out"
+}
+sk_seat_audio_ready() {
+	local n="$1" k
+	shift
+	for k in $(seq 1 "$n"); do
+		[ -n "${1:-}" ] || { printf '%s\n' "$k"; return 1; }
+		shift
+	done
+	return 0
+}
+emu_layout_rows() {
+	sed -e 's/#.*$//' -- "$1" | grep -Eo '(^|[{,[:space:]])players:[[:space:]]*[2-4]([[:space:]]*[,}]|[[:space:]]*$)' | grep -Eo '[2-4]'
+}
 if [ "$RUNTIME" = "wivrn" ]; then
 	WIVRN_SEATS=$SEATS; FIRST_WIVRN=1
 else
@@ -1453,7 +1903,6 @@ fi
 
 if [ "$SEATS" -gt 1 ] && [ -z "$MODE" ]; then
 	if [ "$SEATS" -gt 2 ]; then
-		# Sharing one game's split screen is a 2-player feature for now.
 		MODE=separate
 		echo ">> $SEATS players: each player runs their own game."
 	elif [ -t 0 ]; then
@@ -1471,18 +1920,89 @@ if [ "$SEATS" -gt 1 ] && [ -z "$MODE" ]; then
 fi
 if [ "$SEATS" -eq 1 ]; then
 	MODE=""
-elif [ "$MODE" = "cast" ] && [ "$SEATS" -ne 2 ]; then
-	echo "!! --mode cast is for exactly 2 players; with $SEATS use --mode separate."
+elif [ "$MODE" = "cast" ] && [ "$SEATS" -gt 2 ]; then
+	if [ -z "$PAD_PROFILE" ]; then
+		echo "!! --mode cast with $SEATS players needs the game's VR profile (--pad-profile FILE): the launcher checks"
+		echo "!!   that it declares a $SEATS-player split layout. Nothing was started."
+		exit 2
+	fi
+	if [ ! -f "$PAD_PROFILE" ]; then
+		echo "!! --pad-profile: no such file: $PAD_PROFILE"; exit 2
+	fi
+	# shellcheck disable=SC2046 # one word per declared player count
+	if ! sk_layout_fits "$SEATS" $(emu_layout_rows "$PAD_PROFILE"); then
+		sk_layout_refusal "$SEATS" "$(basename -- "$PAD_PROFILE")"
+		exit 2
+	fi
+fi
+if [ -n "$SEAT_AUDIO" ] && [ "$MODE" != "cast" ]; then
+	echo "!! --vr-seat-audio is for one game with 2-4 players (--seats N --mode cast); each player's own game already"
+	echo "!!   plays in that player's headset. Nothing was started."
 	exit 2
+fi
+refuse_portable_build() {
+	local d l
+	[ "$EMU" = "flatpak" ] && return 0
+	d=$(dirname -- "$(readlink -f -- "$(command -v "${EMU_CMD[0]}")")")
+	if [ -e "$d/portable.ini" ] || [ -e "$d/portable.txt" ]; then
+		echo "!! This emulator build is portable ($d/portable.ini or portable.txt): $1"
+		shift
+		for l in "$@"; do echo "!! $l"; done
+		echo "!! Nothing was started."
+		exit 2
+	fi
+}
+pad_profile_taps() {
+	[ -n "$PAD_PROFILE" ] || return 1
+	grep -Eq "^[[:space:]]*multitap:[[:space:]]*(port1|\"port1\"|'port1')[[:space:]]*(#.*)?\$" "$PAD_PROFILE" ||
+		grep -Eq "^[[:space:]]*padxr:[[:space:]]*\\{([^#}]*[,[:space:]])?multitap:[[:space:]]*(port1|\"port1\"|'port1')[[:space:]]*[,}]" "$PAD_PROFILE"
+}
+user_conf() {
+	if [ "$EMU" = "flatpak" ]; then
+		printf '%s\n' "$HOME/.var/app/$APP_ID/config"
+	else
+		case "${XDG_CONFIG_HOME:-}" in /*) printf '%s\n' "$XDG_CONFIG_HOME" ;; *) printf '%s\n' "$HOME/.config" ;; esac
+	fi
+}
+user_multitap_on() {
+	local ini
+	ini="$(user_conf)/PenguinScreen2/inis/PenguinScreen2.ini"
+	[ -f "$ini" ] || return 1
+	awk '/^[[:space:]]*\[/ { inpad = (tolower($0) ~ /^[[:space:]]*\[pad\][[:space:]]*$/); next }
+		inpad && !seen && tolower($0) ~ /^[[:space:]]*multitapport1[[:space:]]*=/ {
+			seen = 1; v = $0; sub(/^[^=]*=[[:space:]]*/, "", v); sub(/[[:space:]\r]+$/, "", v); v = tolower(v)
+			n = split("true yes on 1 enabled", w, " ")
+			for (i = 1; i <= n; i++) if (substr(w[i], 1, length(v)) == v) on = 1
+		}
+		END { exit(on ? 0 : 1) }' "$ini"
+}
+if [ -n "$PAD_PROFILE" ]; then
+	if [ "$MODE" != "cast" ]; then
+		echo "!! --pad-profile is for --mode cast (one game, several players)."; exit 2
+	fi
+	if [ ! -f "$PAD_PROFILE" ]; then
+		echo "!! --pad-profile: no such file: $PAD_PROFILE"; exit 2
+	fi
+	if grep -Eq '^[[:space:]]*seatPorts:' "$PAD_PROFILE"; then
+		echo "!! --pad-profile: this profile pins seatPorts; the launcher writes only the multitap table (1A-1D)."
+		echo "!! Nothing was started."; exit 2
+	fi
+	if pad_profile_taps; then
+		refuse_portable_build "it keeps its settings" \
+			"beside the program whatever -datapath says, so this session's own pad settings (the players on" \
+			"pads 1A-1$(printf '%s' ABCD | cut -c"$SEATS")) would be ignored. A multitap game for several players needs the installed" \
+			"(non-portable) emulator."
+	elif [ "$SEATS" -ge 3 ]; then
+		refuse_portable_build "it keeps its settings" \
+			"beside the program whatever -datapath says, so this session's own settings for $SEATS players in one game" \
+			"would be ignored. One game for 3-4 players needs the installed (non-portable) emulator."
+	fi
 fi
 if [ "$MODE" != "separate" ] && [ "${#GAMES[@]}" -gt 0 ]; then
 	echo "!! --game is for --mode separate."
 	exit 2
 fi
 
-# One game per player: every player's game is collected and checked HERE,
-# before any server starts, so a typo costs nothing.
-# clean_path: a path typed or dragged into a terminal (quotes, file://, spaces).
 clean_path() {
 	local p="$1"
 	p="${p#"${p%%[![:space:]]*}"}"
@@ -1512,7 +2032,7 @@ if [ "$MODE" = "separate" ]; then
 		else
 			echo ">> Not a file: ${g:-<nothing typed>}"
 			tries=$((tries + 1))
-			[ "$tries" -ge 3 ] && { echo "!! No game for player $n — nothing was started."; exit 2; }
+			[ "$tries" -ge 3 ] && { echo "!! No game for player $n: nothing was started."; exit 2; }
 		fi
 	done
 	SEEN=""
@@ -1529,9 +2049,6 @@ if [ "$MODE" = "separate" ]; then
 				exit 2 ;;
 		esac
 		SEEN="$SEEN|$r|"
-		# The emulator's sandbox sees ~/PS2-Games directly; a file anywhere else
-		# is handed over on its own, so a game made of several files (.cue +
-		# .bin and the like) only works from ~/PS2-Games.
 		if [ "$EMU" = "flatpak" ]; then
 			case "$g" in
 				"$HOME/PS2-Games/"*) ;;
@@ -1544,27 +2061,12 @@ if [ "$MODE" = "separate" ]; then
 			esac
 		fi
 	done
-	# Every player after the first gets a data root of its own: its own memory
-	# cards, shader cache, save states and logs. N emulators on ONE data root
-	# write one Mcd001.ps2 and one shader cache at the same time, with no lock
-	# (the last one to close wins the card). The emulator takes the root for one
-	# launch by flag (-datapath DIR: the root is DIR/PenguinScreen2); player 1
-	# keeps the usual one. Each extra root is seeded from player 1's settings at
-	# every launch, with player 1's BIOS, so it plays the same.
 	if [ "$EMU" = "flatpak" ]; then
-		# the emulator's sandbox sees its own ~/.var/app dir at the same path
 		P1_CONF="$HOME/.var/app/$APP_ID/config"
 	else
-		# A portable build keeps its data beside the program whatever -datapath
-		# says, so its players cannot get memory cards of their own.
-		d=$(dirname -- "$(readlink -f -- "$(command -v "${EMU_CMD[0]}")")")
-		if [ -e "$d/portable.ini" ] || [ -e "$d/portable.txt" ]; then
-			echo "!! This emulator build is portable ($d/portable.ini or portable.txt): every"
-			echo "!! copy of it shares one set of memory cards, and two games writing them at once"
-			echo "!! corrupt them. One game per player needs the installed (non-portable) emulator."
-			echo "!! Nothing was started."
-			exit 2
-		fi
+		refuse_portable_build "every" \
+			"copy of it shares one set of memory cards, and two games writing them at once" \
+			"corrupt them. One game per player needs the installed (non-portable) emulator."
 		case "${XDG_CONFIG_HOME:-}" in
 			/*) P1_CONF="$XDG_CONFIG_HOME" ;;
 			*) P1_CONF="$HOME/.config" ;;
@@ -1580,17 +2082,10 @@ if [ "$MODE" = "separate" ]; then
 	fi
 	echo ">> Every player keeps their own memory cards and saves (players 2-$SEATS: in $PLAYERS_BASE)."
 fi
-# Every player's controller, checked here too, before anything starts.
 if [ -z "$HEADSET_ONLY" ] && { [ "$SEATS" -gt 1 ] || [ -n "$PADS" ]; }; then
 	pads_check || { echo "!! Nothing was started."; exit 2; }
 fi
 
-# ---------------------------------------------------------------------------
-# 1. Decide the GPU forcing (hybrid machines only)
-# ---------------------------------------------------------------------------
-# For the WiVRn servers of this session, whoever wears them: with a Monado
-# headset on player 1 and nobody on WiVRn there is nothing to force (the
-# Monado headset is driven by the GPU its display is plugged into).
 WIVRN_ENV=()
 describe_gpus() { lspci -nn 2>/dev/null | grep -Ei 'VGA compatible controller|3D controller'; }
 
@@ -1598,20 +2093,18 @@ GPUS="$(describe_gpus)"
 NGPU=$(printf '%s\n' "$GPUS" | grep -c . || true)
 
 if [ "$WIVRN_SEATS" -le 0 ]; then
-	: # no WiVRn seat: nothing to force
+	:
 elif [ "$GPU_MODE" = "off" ]; then
 	echo ">> GPU forcing disabled (PSCREEN2_GPU=off)."
 elif [[ "$GPU_MODE" =~ ^[0-9a-fA-F]{4}:[0-9a-fA-F]{4}$ ]]; then
 	echo ">> GPU forced by user: $GPU_MODE (Mesa device-select)."
 	WIVRN_ENV+=("--env=MESA_VK_DEVICE_SELECT=${GPU_MODE}!")
 elif [ "$NGPU" -le 1 ]; then
-	echo ">> Single GPU — no forcing needed."
+	echo ">> Single GPU: no forcing needed."
 else
 	echo ">> Hybrid graphics detected:"
 	printf '%s\n' "$GPUS" | sed 's/^/     /'
 	if printf '%s\n' "$GPUS" | grep -qi 'nvidia'; then
-		# Make the NVIDIA driver the only Vulkan device WiVRn can
-		# see (path is where the flatpak GL extension mounts the ICD).
 		NV_ICD=/usr/lib/x86_64-linux-gnu/GL/vulkan/icd.d/nvidia_icd.json
 		WIVRN_ENV+=("--env=VK_DRIVER_FILES=$NV_ICD"
 			"--env=VK_ICD_FILENAMES=$NV_ICD"
@@ -1619,30 +2112,17 @@ else
 			"--env=__GLX_VENDOR_LIBRARY_NAME=nvidia")
 		echo ">> Forcing WiVRn onto the NVIDIA discrete GPU (hardware video encode)."
 	else
-		# AMD/Intel hybrid: both GPUs speak through Mesa, so select by PCI id —
-		# prefer the discrete (a "3D controller", or the non-Intel VGA device).
 		DID=$(printf '%s\n' "$GPUS" | grep -i '3D controller' | grep -oE '\[[0-9a-f]{4}:[0-9a-f]{4}\]' | tr -d '[]' | head -1)
 		[ -z "$DID" ] && DID=$(printf '%s\n' "$GPUS" | grep -vi 'intel' | grep -oE '\[[0-9a-f]{4}:[0-9a-f]{4}\]' | tr -d '[]' | head -1)
 		if [ -n "$DID" ]; then
 			WIVRN_ENV+=("--env=MESA_VK_DEVICE_SELECT=${DID}!")
 			echo ">> Forcing WiVRn onto discrete GPU $DID (Mesa device-select)."
 		else
-			echo ">> Could not identify the discrete GPU — leaving selection to WiVRn."
+			echo ">> Could not identify the discrete GPU: leaving selection to WiVRn."
 		fi
 	fi
 fi
 
-# ---------------------------------------------------------------------------
-# 2. Start (or reuse) the WiVRn server — HEADLESS, on the right GPU
-# ---------------------------------------------------------------------------
-# Auto-discovery vs the Avahi block: WiVRn's server advertises itself over
-# mDNS/Avahi so the headset finds this PC by itself. SteamOS (and some distros)
-# ship Avahi with user-service publishing DISABLED — and there the publish
-# attempt makes the server ABORT on startup ("Server failed to start" /
-# "Cannot create entry group ... Not permitted"). So when that block is present
-# we start with --no-publish-service: the server comes up and the headset
-# connects by IP. Running enable-vr-discovery.sh (sudo) unblocks Avahi; this
-# check then leaves publishing ON and auto-discovery returns — no edit here.
 PUBLISH_ARGS=()
 PUBLISH_BLOCKED=0
 if grep -qsE '^[[:space:]]*disable-user-service-publishing[[:space:]]*=[[:space:]]*yes' \
@@ -1651,55 +2131,16 @@ if grep -qsE '^[[:space:]]*disable-user-service-publishing[[:space:]]*=[[:space:
 	PUBLISH_ARGS+=(--no-publish-service)
 fi
 
-# We run the server directly (--command=wivrn-server), NOT the dashboard GUI:
-# the dashboard's own server-start hits the same Avahi abort on SteamOS, and a
-# headless server is deterministic and needs no window. The pairing PIN it would
-# have shown in that window is printed to the log — we surface it in §3.
-# >>> seats: functions (definitions only)
 SOCK="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/wivrn/comp_ipc"
-# Match the server by EXACT process name, never by command line: our own
-# `flatpak run --command=wivrn-server ...` invocation contains that string in its
-# argv, so a `pgrep -f` here would match THIS SCRIPT and report a live server
-# when none exists. WiVRn also binds the socket BEFORE it can fail on avahi, so
-# a crashed server leaves the socket behind — the two checks together (exact
-# process AND socket) are what make this honest.
-#
-# Every player's server is a process with that same name, so "a wivrn-server
-# exists" cannot mean "player 1's server exists" once there are more players.
-# Each server is told apart by the runtime dir in its environment (player 1:
-# the session's own; player N: a seat dir of its own, see below). With only
-# player 1's server running, every wivrn-server counts as player 1's, exactly
-# as before.
 
-# A seat = one player = one WiVRn server with its own runtime dir (the WiVRn
-# client finds its server at $XDG_RUNTIME_DIR/wivrn/comp_ipc, so a separate
-# dir is a separate server), its own port and its own log. Player 1 is the
-# session default, untouched. Players 2-4 live under the session's runtime
-# dir, which the emulator's sandbox is allowed to reach, and which is cleared
-# at logout, so a dead server's socket cannot outlive a reboot.
 RUN_BASE="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
 SEAT_BASE="$RUN_BASE/penguinscreen2-seats"
 seat_rt() { if [ "$1" -le 1 ]; then echo "$RUN_BASE"; else echo "$SEAT_BASE/seat$1"; fi; }
 seat_sock() { echo "$(seat_rt "$1")/wivrn/comp_ipc"; }
 seat_port() { echo $((9757 + $1 - 1)); }
 seat_log() { if [ "$1" -le 1 ]; then echo "$HOME/wivrn.log"; else echo "$HOME/wivrn-seat$1.log"; fi; }
-# Where player $1's server (players 2-4) leaves the address of its own D-Bus
-# session bus (see seat_start): in the seat dir, which the emulator's sandbox
-# cannot reach, never in the socket dir it can.
 seat_bus() { echo "$(seat_rt "$1")/bus"; }
 
-# Which player a wivrn-server pid serves, from the runtime dir in its
-# environment: player 1 only when that dir IS player 1's own ($RUN_BASE),
-# players 2-4 their seat dirs (compared as real paths). Any other dir, or one
-# that cannot be read, is "foreign": a server this launcher never signals
-# (another supervisor's, e.g. a second WiVRn under its own runtime dir, maybe
-# with a headset on it), so stopping player 1 never stops it.
-# One sandbox equivalent: player 1's server is started
-# WITHOUT --env=XDG_RUNTIME_DIR (start_server), so inside the flatpak it sees
-# /run/user/UID, which flatpak backs with the host's runtime dir; where
-# $RUN_BASE is another path, a FLATPAK'd server (its root holds /.flatpak-info)
-# showing /run/user/UID is player 1's. A seat 2-4 server is always handed its
-# dir by --env, so it never takes that branch.
 pid_rt() { tr '\0' '\n' < "/proc/$1/environ" 2>/dev/null | sed -n 's/^XDG_RUNTIME_DIR=//p' | head -1; }
 same_rt() { [ "$(realpath -m -- "$1" 2>/dev/null)" = "$(realpath -m -- "$2" 2>/dev/null)" ]; }
 seat_of_pid() {
@@ -1711,7 +2152,6 @@ seat_of_pid() {
 	for n in 2 3 4; do same_rt "$rt" "$SEAT_BASE/seat$n" && { echo "$n"; return 0; }; done
 	echo foreign
 }
-# foreign_note: name every foreign WiVRn server, left alone (never signalled).
 foreign_note() {
 	local p
 	for p in $(pgrep -x wivrn-server); do
@@ -1719,14 +2159,6 @@ foreign_note() {
 		echo "!! Left alone: WiVRn server pid $p (runtime dir $(pid_rt "$p" | sed 's/^$/unreadable/')) is not a seat of this launcher; it is never touched."
 	done
 }
-# pids of player $1's server: exact process name, never the command line.
-# TWO LISTS. seat_pids = the processes that MAY be player $1's,
-# the reading a process check makes: for player 1 that includes every FOREIGN
-# server (so a process check alone is fooled by one: liveness is the listener,
-# and the no-ss fallback stays conservative: it never clears a socket while one
-# runs). seat_own_pids = the processes that ARE player $1's (its own runtime
-# dir): the ONLY list anything is ever signalled from (seat_guard's debris,
-# stop_started). A foreign server is in the first list and never in the second.
 seat_pids() {
 	local p s
 	for p in $(pgrep -x wivrn-server); do
@@ -1742,15 +2174,7 @@ seat_own_pids() {
 	return 0
 }
 
-# A socket is alive only while something LISTENS on it. The file alone proves
-# nothing: a server that dies leaves it behind. Where `ss` is missing, fall
-# back to the launcher's usual pair: the player's own server process AND the
-# socket file. `ss` prints the path unescaped (a runtime dir with a space in
-# it): matched as one string followed by the inode, never field by field.
 have_ss() { command -v ss >/dev/null 2>&1; }
-# `ss` present but failing (a netlink error) cannot see a listener: that is
-# "could not look", never "nothing listens". ss_refuse stops what this run
-# started (stop_started leaves servers alone while ss fails) and exits 2.
 ss_broken() { have_ss && ! ss -xl >/dev/null 2>&1; }
 ss_refuse() {
 	echo "!! Cannot look at the sockets: \`ss -xl\` fails here ($(ss -xl 2>&1 >/dev/null | head -1))."
@@ -1773,14 +2197,7 @@ seat_up() {
 		[ -n "$(seat_pids "$1")" ]
 	fi
 }
-# The sockets whose LOCAL address is tcp/udp port $1, in every state. A paused
-# WiVRn session child keeps a seat's UDP port as a CONNECTED socket (state
-# ESTAB), which `ss -l` never lists: the port read as free and a new server was
-# started into it.
 port_sockets() { ss -Htunap 2>/dev/null | awk -v p="$1" '$5 ~ ("[:.]" p "$")'; }
-# wivrn-server pids holding tcp/udp port $1. Only WiVRn's own processes are
-# ever candidates for cleanup; anything else on the port is reported, never
-# touched.
 port_wivrn_holders() {
 	local p
 	for p in $(port_sockets "$1" | grep -oE 'pid=[0-9]+' | cut -d= -f2 | sort -u); do
@@ -1789,30 +2206,18 @@ port_wivrn_holders() {
 }
 port_held() { port_sockets "$1" | grep -q .; }
 
-# Make player $1's seat safe to start, and never touch a live server.
-#   1. a socket nobody listens on is cleared (it can only mislead);
-#   2. that player's server processes with no listener (a crashed server, or a
-#      connection child it left behind holding the port) are stopped;
-#   3. the port must be free before a start (a dead server's port can stay
-#      busy for up to ~90 s), polled, bounded.
 seat_guard() {
 	local n="$1" s port debris p
 	s=$(seat_sock "$n"); port=$(seat_port "$n")
 	seat_up "$n" && return 0
 	foreign_note
 	if ! have_ss; then
-		# Without ss, a listener cannot be seen: clear the socket only when
-		# no process of this player exists at all.
 		[ -z "$(seat_pids "$n")" ] && rm -f -- "$s"
 		return 0
 	fi
 	if [ -e "$s" ]; then
 		rm -f -- "$s" && echo ">> Player $n: cleared a dead server socket (nothing was listening)."
 	fi
-	# Only THIS player's own server processes are ever stopped. A WiVRn server
-	# with some other runtime dir holding the port was not started by this
-	# launcher and may have a headset connected (stopping a server under a
-	# connected headset crashes WiVRn): report it and refuse, never touch it.
 	for p in $(port_wivrn_holders "$port"); do
 		if [ "$(seat_of_pid "$p")" != "$n" ]; then
 			echo "!! Player $n: port $port is in use by another WiVRn server (pid $p) that this"
@@ -1835,15 +2240,11 @@ seat_guard() {
 		port_held "$port" || return 0
 		sleep 2
 	done
-	echo "!! Player $n: port $port is still in use after 90 s — not starting a server on it."
+	echo "!! Player $n: port $port is still in use after 90 s: not starting a server on it."
 	port_sockets "$port" | sed 's/^/!!   /'
 	return 2
 }
 
-# Player $1's server settings: player 1's WiVRn settings (encoder, bitrate...)
-# with this seat's port. They ride WiVRn's -f flag, because the flatpak
-# replaces any XDG_CONFIG_HOME it is given; the same forced config dir is why
-# every seat shares one list of paired headsets.
 seat_config() {
 	local base="$HOME/.var/app/io.github.wivrn.wivrn/config/wivrn/config.json"
 	if command -v python3 >/dev/null 2>&1; then
@@ -1864,12 +2265,7 @@ PY
 	fi
 }
 
-# Where player $1's server settings live: in the seat dir, NOT in its wivrn/
-# socket dir. Only the socket dir is opened to the emulator's sandbox, so the
-# emulator can neither read nor replace the file a server is started with.
 seat_cfg() { echo "$(seat_rt "$1")/config.json"; }
-# Write it without ever following a link planted at that path: a fresh file
-# made by mktemp (exclusive create), then renamed over whatever is there.
 seat_write_config() {
 	local cfg tmp
 	cfg=$(seat_cfg "$1")
@@ -1881,18 +2277,8 @@ seat_write_config() {
 	return 1
 }
 
-# Players 2-4 each run their server under a D-Bus session bus of their own
-# (dbus-run-session). On the user's bus a second server shares player 1's bus
-# names, and a player-2 server there has been seen to die on a stray connection
-# that the same server under dbus-run-session survived; a new headset is also
-# paired over the seat's OWN bus. Player 1 stays on the user's bus.
 have_drs() { command -v dbus-run-session >/dev/null 2>&1; }
 
-# Start player $1's server (players 2-4), headless, on the same GPU as player
-# 1's. Returns 0 once its socket is live, 2 when the guard refused to start it
-# (it has already said why), 3 when this computer lacks something a seat needs
-# (also said), 1 when the server did not come up. SEAT_START_PID is the process
-# this call started (empty when it started none), registered in STARTED at once.
 SEAT_START_PID=""
 seat_start() {
 	local n="$1" rt log ep rc
@@ -1905,19 +2291,12 @@ seat_start() {
 	rt=$(seat_rt "$n"); log=$(seat_log "$n")
 	mkdir -p "$rt/wivrn" || return 1
 	chmod 700 "$SEAT_BASE" "$rt" 2>/dev/null
-	# The seat's own runtime dir hides the desktop's audio sockets, and WiVRn
-	# stops during session setup with "No audio backend available". Link the
-	# session's audio endpoints into the seat dir.
 	for ep in pipewire-0 pipewire-0.lock pipewire-0-manager pipewire-0-manager.lock pulse; do
 		[ -e "$RUN_BASE/$ep" ] && ln -sfn "$RUN_BASE/$ep" "$rt/$ep"
 	done
 	seat_write_config "$n" || return 1
 	seat_guard "$n"; rc=$?
 	[ "$rc" -eq 0 ] || return 2
-	# The seat's bus address is written down first (seat_bus), by the shell
-	# dbus-run-session starts for the server: it is how this launcher reaches
-	# THAT server (pairing, seat_pairing_pin) when player 1's server is not
-	# there to pair on. Then the server replaces that shell.
 	rm -f -- "$(seat_bus "$n")"
 	setsid nohup dbus-run-session -- bash -c 'printf "%s\n" "${DBUS_SESSION_BUS_ADDRESS:-}" > "$0"; exec "$@"' \
 		"$(seat_bus "$n")" flatpak run "${WIVRN_ENV[@]}" \
@@ -1930,13 +2309,6 @@ seat_start() {
 	for _ in $(seq 1 40); do seat_up "$n" && return 0; sleep 0.5; done
 	return 1
 }
-# seat_pairing_pin <player> <seconds>: open pairing on player $1's server for
-# that long and print the PIN it hands out. The server takes the call on its
-# own bus only (io.github.wivrn.Server, EnablePairing(timeout) -> PIN; the
-# dashboard and `wivrnctl` see the user's bus, which is player 1's server). The
-# bus address comes from seat_bus. Prints nothing (returns 1) when the address
-# is unknown, busctl is missing, or the server refused (it refuses while a
-# headset session is active).
 seat_pairing_pin() {
 	local addr out
 	addr=$(head -n 1 -- "$(seat_bus "$1")" 2>/dev/null)
@@ -1947,14 +2319,7 @@ seat_pairing_pin() {
 	printf '%s\n' "$out" | sed -n 's/^s "\(.*\)"$/\1/p' | head -n 1 | grep .
 }
 
-# Everything THIS run started, so a launch that fails half way can take it down
-# again, and never anything it did not start. Entries:
-# "<pid>:<server|emulator|monado>:<player>" (monado: player 1's Monado service,
-# when monado_prepare started it).
 STARTED=()
-# stop_pids <pid>...: each was started in a session of its own, so TERM its
-# process group (its children with it), then the pid; KILL whatever is left
-# after 5 s.
 stop_pids() {
 	local p alive
 	for p in "$@"; do kill -TERM -- "-$p" 2>/dev/null || kill -TERM "$p" 2>/dev/null; done
@@ -1967,13 +2332,8 @@ stop_pids() {
 	for p in "$@"; do kill -KILL -- "-$p" 2>/dev/null; kill -KILL "$p" 2>/dev/null; done
 	return 0
 }
-# Stop what this run started, newest first, and say what was stopped. A server
-# with a headset connected is left running and named: stopping WiVRn under a
-# connected headset crashes it.
 stop_started() {
 	local i e pid what n port
-	# Always followed by an exit: a second Ctrl+C (or TERM) while it stops must not
-	# cut it short and leave the rest running.
 	trap '' INT HUP TERM
 	for (( i = ${#STARTED[@]} - 1; i >= 0; i-- )); do
 		e=${STARTED[$i]}; pid=${e%%:*}; e=${e#*:}; what=${e%%:*}; n=${e#*:}
@@ -1995,7 +2355,6 @@ stop_started() {
 			monado_stop_started
 			echo "!! Stopped the Monado service (started by this run)."
 		else
-			# one that already exited (it stopped right away) has nothing to stop
 			kill -0 "$pid" 2>/dev/null || continue
 			stop_pids "$pid"
 			echo "!! Stopped player $n's emulator (started by this run, pid $pid)."
@@ -2003,18 +2362,12 @@ stop_started() {
 	done
 	STARTED=()
 }
-# seat_watch <game pid> (G15h, cast mode): while player 1's game runs, watch the
-# servers of players 2-N; a server that stops (its process gone, or its socket no
-# longer listening) is reported LOUDLY, once, naming the player and the runtime dir
-# it served. It never restarts a server and never stops anything: restarting
-# WiVRn under a connected headset crashes it, and the game decides about its
-# own seat (SeatSession's FAILED line). Ends when the game does.
 seat_watch() {
 	local game="$1" n pid e down=" "
 	while kill -0 "$game" 2>/dev/null; do
 		for n in $(seq 2 "$SEATS"); do
 			case "$down" in *" $n "*) continue ;; esac
-			ss_broken && continue   # could not look: no report, and never ss_refuse from here
+			ss_broken && continue
 			pid=""
 			for e in "${STARTED[@]}"; do [ "${e#*:}" = "server:$n" ] && pid=${e%%:*}; done
 			if seat_up "$n" && { [ -z "$pid" ] || kill -0 "$pid" 2>/dev/null; }; then continue; fi
@@ -2030,14 +2383,8 @@ seat_watch() {
 		sleep "${PSCREEN2_SEAT_WATCH_SECS:-2}"
 	done
 }
-# launch_interrupted <exit code>: the launcher was stopped (Ctrl+C, its terminal
-# window closed, a TERM) while it still sets the session up: everything this run
-# started (the Monado service, the players' servers, the games already running)
-# is stopped through stop_started, as for a launch that fails half way, and
-# nothing else. Set before anything starts (§2); player 1's emulator exec'd in
-# this script's place drops it.
 launch_interrupted() {
-	trap '' INT HUP TERM   # a second interrupt must not cut the stopping short
+	trap '' INT HUP TERM
 	echo
 	echo "!! Interrupted."
 	stop_started
@@ -2046,19 +2393,9 @@ launch_interrupted() {
 }
 
 server_proc() { [ -n "$(seat_pids 1)" ]; }
-# Player 1 is judged like every other player: alive only while something
-# LISTENS on its socket. A process check alone is fooled by any WiVRn server
-# whose runtime dir is not a seat's (another seat on this PC, another user's):
-# it counts as player 1's, so a dead player-1 socket read as a live server,
-# nothing was started, and the game ran flat. Without `ss`, the old pair.
 server_up() { seat_up 1; }
-# <<< seats: functions
 
-# Start the server once; sets STARTED_BY_US on success. $1 = extra args.
 start_server() {
-	# Clear a stale socket left by a crashed server — but never a LIVE server's.
-	# With `ss`: a socket nobody listens on is dead, whoever else is running.
-	# Without it: only when no server process is alive at all.
 	if have_ss; then
 		sock_listening "$SOCK" || rm -f "$SOCK"
 	else
@@ -2071,18 +2408,10 @@ start_server() {
 	return 1
 }
 
-# The WiVRn manifest, looked up before anything starts (wivrn_manifest). Every
-# player but player 1 is a WiVRn seat and binds it whatever player 1 binds: it
-# is looked up on its own whenever anyone wears WiVRn, and a pre-set
-# XR_RUNTIME_JSON never reaches those players.
 WIVRN_JSON=""
 if [ "$WIVRN_SEATS" -gt 0 ] && { [ -z "${XR_RUNTIME_JSON:-}" ] || [ "$SEATS" -gt 1 ]; }; then
 	WIVRN_JSON=$(wivrn_manifest)
 fi
-# Players 2-N are WiVRn seats and nothing else may bind them: without the
-# manifest they would run flat, or, with player 1 on Monado, be handed the
-# wrong runtime, whatever player 1 wears. A refusal, not a warning, and before
-# any service, server or pairing (one player on WiVRn keeps its warning, §4).
 if [ "$SEATS" -gt 1 ] && [ -z "$WIVRN_JSON" ]; then
 	if [ "$SEATS" -eq 2 ]; then
 		echo "!! WiVRn OpenXR runtime manifest not found: player 2 cannot enter VR."
@@ -2093,30 +2422,31 @@ if [ "$SEATS" -gt 1 ] && [ -z "$WIVRN_JSON" ]; then
 	echo "!! Nothing was started."
 	exit 1
 fi
+if [ "$SEATS" -ge 3 ] && [ "$WIVRN_SEATS" -gt 0 ] && command -v nvidia-smi >/dev/null 2>&1; then
+	NV_IN_USE=$(nvidia-smi --query-gpu=encoder.stats.sessionCount --format=csv,noheader,nounits 2>/dev/null | awk '$1 ~ /^[0-9]+$/ { s += $1 } END { print s + 0 }')
+	NV_OWN=0
+	for n in $(seq "$FIRST_WIVRN" "$SEATS"); do seat_up "$n" && NV_OWN=$((NV_OWN + 1)); done
+	sk_encoder_budget "$WIVRN_SEATS" "$(sk_nvenc_other "$NV_IN_USE" "$NV_OWN")" || exit 2
+fi
 
-# From here on this run starts things: an interrupt stops what it started.
 trap 'launch_interrupted 130' INT
 trap 'launch_interrupted 129' HUP
 trap 'launch_interrupted 143' TERM
 
-# Player 1 on a Monado headset: its service first (it is seat 1, and nothing
-# else has started yet, so a headset that cannot be served costs nothing).
 if [ "$RUNTIME" != "wivrn" ]; then
 	monado_prepare "$RUNTIME"
 fi
 
 STARTED_BY_US=0
 if [ "$RUNTIME" != "wivrn" ]; then
-	: # player 1's headset is not WiVRn: no server of player 1's to start or reuse
+	:
 elif server_up; then
-	# A GPU override can only apply when THIS script starts the server — an
-	# explicit PSCREEN2_GPU that silently no-ops is worse than an error.
 	if [ "$GPU_MODE" != "auto" ] && [ "$GPU_MODE" != "off" ]; then
 		echo "!! PSCREEN2_GPU=$GPU_MODE cannot apply: a WiVRn server is ALREADY running"
 		echo "!! and GPU selection happens at server start. To apply the override:"
 		echo "!!   1. Disconnect the headset (take it off / close its WiVRn app)."
 		echo "!!   2. Stop the server:  pkill -f wivrn-server"
-		echo "!!      (never stop it while the headset is connected — known crash)"
+		echo "!!      (never stop it while the headset is connected: known crash)"
 		echo "!!   3. Re-run:  PSCREEN2_GPU=$GPU_MODE bash $0"
 		exit 1
 	fi
@@ -2125,35 +2455,25 @@ elif server_up; then
 else
 	wivrn_update_hint "$(wivrn_server_version)"
 	if [ "$PUBLISH_BLOCKED" = "1" ]; then
-		echo ">> Starting WiVRn server (headless; mDNS publishing off — this OS blocks it, connect by IP)."
+		echo ">> Starting WiVRn server (headless; mDNS publishing off: this OS blocks it, connect by IP)."
 	else
 		echo ">> Starting WiVRn server (headless; mDNS auto-discovery on)."
 	fi
 	STARTED_BY_US=1
 	if ! start_server "${PUBLISH_ARGS[@]}"; then
-		# The server aborts whenever it cannot advertise — and the avahi config
-		# is only ONE way that happens (the daemon can also be absent, stopped or
-		# masked, which no config check can see). Rather than enumerate causes,
-		# retry once with advertising off: it fixes all of them, and costs a few
-		# seconds only on a machine that was going to fail anyway.
 		if [ "$PUBLISH_BLOCKED" != "1" ]; then
-			echo ">> Server did not start — retrying with mDNS publishing off..."
+			echo ">> Server did not start: retrying with mDNS publishing off..."
 			PUBLISH_BLOCKED=1
 			start_server --no-publish-service || true
 		fi
 	fi
 	if ! server_up; then
-		echo "!! WiVRn server did not come up — last lines of ~/wivrn.log:"
+		echo "!! WiVRn server did not come up: last lines of ~/wivrn.log:"
 		tail -n 8 "$HOME/wivrn.log" 2>/dev/null | sed 's/^/!!   /'
 		echo "!! Nothing above about Avahi? Then check that WiVRn is installed and"
 		echo "!! working:  flatpak run io.github.wivrn.wivrn"
 		exit 1
 	fi
-	# Loud verification. NOTE: the headless server logs almost nothing until a
-	# headset actually connects — its Vulkan/GPU lines appear at CONNECT time,
-	# not at start — so an unconditional "here's the GPU" dump prints an empty
-	# section and reads like a failure. Report the selection WE made (that part
-	# is knowable now), and only echo log lines if the server really wrote any.
 	sleep 2
 	if [ "${#WIVRN_ENV[@]}" -gt 0 ]; then
 		echo "--- GPU selection forced by this script ---"
@@ -2164,14 +2484,10 @@ else
 		echo "--- WiVRn GPU (from its log) ---"
 		printf '%s\n' "$GPU_LINES"
 	else
-		echo ">> (WiVRn logs its GPU/encoder details when the headset connects — see ~/wivrn.log then.)"
+		echo ">> (WiVRn logs its GPU/encoder details when the headset connects: see ~/wivrn.log then.)"
 	fi
 fi
 
-# Pairing: a fresh WiVRn accepts no headset until it has been paired once via
-# its window (PIN). Paired headsets live in known_keys.json — check both the
-# flatpak data dir and the native config dir. One list,
-# shared with the wait-loop heartbeat so they can never poll different files.
 KNOWN_KEYS_CANDIDATES=(
 	"$HOME/.var/app/io.github.wivrn.wivrn/config/wivrn/known_keys.json"
 	"${XDG_CONFIG_HOME:-$HOME/.config}/wivrn/known_keys.json"
@@ -2183,9 +2499,6 @@ paired_now() {
 	done
 	return 1
 }
-# How many headsets this PC has paired. Every player's seat shares this one
-# list (the flatpak forces WiVRn's config dir), so "some headset is paired"
-# says nothing about whether EACH player's headset is.
 paired_count() {
 	local k c best=0
 	for k in "${KNOWN_KEYS_CANDIDATES[@]}"; do
@@ -2195,9 +2508,6 @@ paired_count() {
 	done
 	echo "$best"
 }
-# Enough headsets paired for this session: one WiVRn headset = any paired
-# headset (as always); N of them = at least N. The headsets that count are
-# the WiVRn ones (every player with player 1 on WiVRn, players 2-N otherwise).
 paired_enough() {
 	if [ "$WIVRN_SEATS" -le 1 ]; then
 		paired_now
@@ -2206,25 +2516,6 @@ paired_enough() {
 	fi
 }
 
-# ---------------------------------------------------------------------------
-# 2b. USB-C tether (the Steam Deck path): player 1's WiVRn headset only
-# ---------------------------------------------------------------------------
-# On Deck-class hardware, Wi-Fi streaming cannot keep up (the same box is
-# emulating, encoding, AND radioing). A USB-C cable to the headset removes the
-# radio entirely: `adb reverse tcp:9757 tcp:9757` makes the HEADSET's own
-# localhost:9757 arrive at this PC over the cable, so the WiVRn client connects
-# to 127.0.0.1 and never touches Wi-Fi.
-#
-# Requirements (both one-time): a data-capable USB-C cable, and Developer Mode
-# enabled on the headset (adb refuses otherwise — the headset shows an "Allow
-# USB debugging?" prompt on first use; accept it, tick "always").
-# PSCREEN2_USB=off skips all of this.
-#
-# With the tether up, the headset's WiVRn app is opened over the same cable with
-# WiVRn's own documented link (its README): `wivrn+tcp://localhost` connects with
-# TCP only, which is all `adb reverse` carries (without it WiVRn 26.x times out
-# its UDP stream handshake). Best effort: an app that is not installed, or one
-# that does not open, falls back to the manual steps printed in §3.
 WIVRN_PKG=org.meumeu.wivrn
 find_adb() {
 	command -v adb 2>/dev/null && return 0
@@ -2235,17 +2526,41 @@ find_adb() {
 USB_ACTIVE=0
 USB_OPENED=0
 USB_PIN=""
-# usb_pairing_pin: open pairing on player 1's server for 10 minutes and print the PIN it hands out (`wivrnctl pair`
-# prints "PIN: NNNNNN"). Nothing printed = the server refused or wivrnctl is missing.
 usb_pairing_pin() {
 	flatpak run --command=wivrnctl io.github.wivrn.wivrn pair -d 10 2>/dev/null | sed -n 's/^PIN: *\([0-9]\{4,8\}\).*/\1/p' | head -n 1 | grep .
 }
+USB_KEEPER=""
+usb_keep() {
+	local s="" state list am lost=0 secs="${PSCREEN2_USB_KEEP_SECS:-2}"
+	[[ "$secs" =~ ^[0-9]+(\.[0-9]+)?$ ]] && [[ "$secs" =~ [1-9] ]] || secs=2
+	trap 'kill "$s" 2>/dev/null; exit 0' TERM
+	while kill -0 "$1" 2>/dev/null; do
+		sleep "$secs" < /dev/null > /dev/null 2>&1 &
+		s=$!
+		wait "$s"
+		kill -0 "$1" 2>/dev/null || break
+		state=$("$ADB" get-state 2>/dev/null) || state=""
+		[ "$state" = "device" ] || continue
+		list=$("$ADB" reverse --list 2>/dev/null) || list=""
+		awk '$2 == "tcp:9757" { f = 1 } END { exit !f }' <<<"$list" && { lost=0; continue; }
+		if ! "$ADB" reverse tcp:9757 tcp:9757 > /dev/null 2>&1; then
+			[ "$lost" = 1 ] || printf '!! USB tether lost at %(%T)T: the cable reset dropped it and adb cannot put it back yet; trying every %s s.\n' -1 "$secs"
+			lost=1
+			continue
+		fi
+		lost=0
+		if "$ADB" shell pm path "$WIVRN_PKG" 2>/dev/null | grep -q '^package:' \
+			&& am=$("$ADB" shell am start -a android.intent.action.VIEW \
+				-d "wivrn+tcp://localhost" "$WIVRN_PKG" 2>&1) \
+			&& ! printf '%s\n' "$am" | grep -qi 'error'; then
+			printf '>> USB tether restored at %(%T)T: the cable reset dropped it; the headset'\''s WiVRn app was pointed at it again.\n' -1
+		else
+			printf '>> USB tether restored at %(%T)T: the cable reset dropped it; reopen the WiVRn app on the headset (localhost).\n' -1
+		fi
+	done
+}
 USB_NET=""
 if [ "$RUNTIME" = "wivrn" ] && [ "${PSCREEN2_USB:-auto}" != "off" ] && QUEST_DIR=$(usb_quest_dir) && USB_NET=$(usb_net_iface "$QUEST_DIR"); then
-	# The headset is already a network adapter on the cable (its WiVRn app's "USB networking"): nothing to tether.
-	# The link carries IPv6 link-local only; NetworkManager takes the interface DOWN when its IPv4 attempt times
-	# out unless a profile allows that (NetworkManager shows "connecting (getting IP configuration)",
-	# then "disconnected"). operstate says which it is.
 	if [ "$(cat "$QUEST_DIR"*:*/net/"$USB_NET"/operstate 2>/dev/null | head -1)" != "up" ]; then
 		echo "!! USB NETWORK link on the cable ($USB_NET) is DOWN: NetworkManager dropped it (no IPv4 there, by design)."
 		echo "!!   One time: run  bash enable-vr-discovery.sh  (it adds the profile that keeps this link up), then"
@@ -2258,16 +2573,10 @@ if [ "$RUNTIME" = "wivrn" ] && [ "${PSCREEN2_USB:-auto}" != "off" ] && QUEST_DIR
 		echo ">>   once (it also adds the network profile the link needs). Without it: connect by this PC's address."
 	fi
 elif [ "$RUNTIME" = "wivrn" ] && [ "${PSCREEN2_USB:-auto}" != "off" ] && ADB=$(find_adb); then
-	# `adb get-state` is quiet and definitive: "device" = authorized and ready.
 	USB_STATE=$("$ADB" get-state 2>/dev/null || true)
-	# FIRST CONNECT: the very first
-	# time a cable is plugged in, the headset shows "Allow USB debugging?" and adb reports `unauthorized` until the
-	# player accepts it. Telling them to re-run was the hoop. Wait here instead, up to 3 minutes, saying exactly what
-	# to do; the state flips to `device` the moment they accept.
 	if [ "$USB_STATE" = "unauthorized" ]; then
 		echo ">> USB headset found on the cable, waiting for you to allow it (first time only):"
 		echo ">>    put the headset ON, find the 'Allow USB debugging?' box, tick 'Always allow', press OK."
-		# PSCREEN2_USB_AUTH_WAIT: seconds to wait (default 180; the tests shorten it).
 		USB_AUTH_WAIT=${PSCREEN2_USB_AUTH_WAIT:-180}
 		for i in $(seq 1 $(( (USB_AUTH_WAIT + 1) / 2 ))); do
 			sleep 2
@@ -2280,9 +2589,6 @@ elif [ "$RUNTIME" = "wivrn" ] && [ "${PSCREEN2_USB:-auto}" != "off" ] && ADB=$(f
 		if "$ADB" reverse tcp:9757 tcp:9757 >/dev/null 2>&1; then
 			USB_ACTIVE=1
 			echo ">> USB tether ACTIVE: headset localhost:9757 now reaches this PC over the cable."
-			# A headset this PC has never paired will be asked for a PIN as soon as its app connects: have the
-			# PIN READY and on screen BEFORE the app opens, not buried in a later paragraph. `wivrnctl pair` opens
-			# pairing for 10 minutes and returns the PIN; the server's own first-run PIN (in its log) is the fallback.
 			if ! paired_now; then
 				USB_PIN=$(usb_pairing_pin || true)
 				[ -z "$USB_PIN" ] && [ "$STARTED_BY_US" = "1" ] && \
@@ -2294,7 +2600,6 @@ elif [ "$RUNTIME" = "wivrn" ] && [ "${PSCREEN2_USB:-auto}" != "off" ] && ADB=$(f
 				echo ">> ======================================================================================="
 				echo ">>"
 			fi
-			# `am start` exits 0 even when it fails; its output says "Error" then.
 			if server_up && "$ADB" shell pm path "$WIVRN_PKG" 2>/dev/null | grep -q '^package:' \
 				&& AM_OUT=$("$ADB" shell am start -a android.intent.action.VIEW \
 					-d "wivrn+tcp://localhost" "$WIVRN_PKG" 2>&1) \
@@ -2304,8 +2609,12 @@ elif [ "$RUNTIME" = "wivrn" ] && [ "${PSCREEN2_USB:-auto}" != "off" ] && ADB=$(f
 			else
 				echo ">> Could not open the WiVRn app on the headset; connect it by hand (steps below)."
 			fi
+			if [ "${PSCREEN2_USB_KEEP:-on}" != "off" ]; then
+				usb_keep "$$" < /dev/null &
+				USB_KEEPER=$!
+			fi
 		else
-			echo ">> USB headset detected but 'adb reverse' failed — falling back to Wi-Fi."
+			echo ">> USB headset detected but 'adb reverse' failed: falling back to Wi-Fi."
 		fi
 	elif [ "$USB_STATE" = "unauthorized" ]; then
 		echo ">> The headset never allowed USB debugging ($USB_AUTH_WAIT s). Wi-Fi steps follow; or accept the"
@@ -2316,8 +2625,6 @@ elif [ "$RUNTIME" = "wivrn" ] && [ "${PSCREEN2_USB:-auto}" != "off" ] && ADB=$(f
 		echo "!!   still does not appear, switch 'USB networking' off and on in its WiVRn app or restart it."
 		echo "!!   Until then the headset connects over Wi-Fi, which dips and drops on a Deck."
 	elif QUEST_DIR=$(usb_quest_dir); then
-		# A headset IS on the cable but adb sees nothing: the one state the old script passed over in silence,
-		# which is how a first connect "did nothing".
 		if usb_adb_iface "$QUEST_DIR"; then
 			echo "!! A Quest is on the USB cable and offers USB debugging, but adb cannot open it."
 			echo "!!   Unplug and replug the cable and run this again. If it keeps happening, this PC is"
@@ -2333,52 +2640,29 @@ elif [ "$RUNTIME" = "wivrn" ] && [ "${PSCREEN2_USB:-auto}" != "off" ] && ADB=$(f
 		fi
 		echo ">> Wi-Fi steps follow meanwhile."
 	fi
-	# no state at all = no cable / no dev mode: stay silent, Wi-Fi path follows.
 fi
 
-# ---------------------------------------------------------------------------
-# 3. Tell the user EXACTLY how to connect the headset (SteamOS field reality)
-# ---------------------------------------------------------------------------
-# LAN IP: `hostname` does not exist on SteamOS — read the routing table, then
-# fall back to the interface table (works with no default route), then to
-# hostname -I where it exists.
 LAN_IP=$(ip route get 1.1.1.1 2>/dev/null | grep -oE 'src [0-9.]+' | awk '{print $2}')
 [ -z "$LAN_IP" ] && LAN_IP=$(ip -4 -o addr show scope global 2>/dev/null | awk '{print $4}' | cut -d/ -f1 | head -1)
 [ -z "$LAN_IP" ] && LAN_IP=$(hostname -I 2>/dev/null | awk '{print $1}')
 
-# Auto-discovery reality: we know it directly from PUBLISH_BLOCKED — the same
-# Avahi-config check that decided whether the server may publish at all. The
-# headset can only auto-find this PC when the server is allowed to advertise
-# over mDNS, so the two are one decision.
 if [ "$PUBLISH_BLOCKED" = "1" ]; then
-	DISCOVERY="will NOT appear automatically — this OS blocks mDNS (run 'sudo ./enable-vr-discovery.sh' once to turn discovery on)"
+	DISCOVERY="will NOT appear automatically: this OS blocks mDNS (run 'sudo ./enable-vr-discovery.sh' once to turn discovery on)"
 elif [ "$STARTED_BY_US" = "1" ]; then
 	DISCOVERY="should appear in the list automatically"
 else
 	DISCOVERY="may or may not appear in the list (server was already running)"
 fi
 
-# pairing_wait: wait, bounded, until enough headsets are paired.
-# Gate on the pairing STATE, not on a keypress: with no tty (double-click
-# launch) a `read` would hit EOF and fall straight through, launching the
-# emulator unpaired — the exact failure this gate exists to stop.
-# On a tty, "s" then Enter skips the wait (advanced users). Only on purpose:
-# whatever was typed BEFORE the wait began (a second Enter at the players
-# question) is thrown away first, bounded and without waiting for more, and
-# a bare Enter is not a skip. Otherwise one stray Enter launched an unpaired
-# headset (a flat game).
 pairing_wait() {
 	local k
 	if [ -t 0 ]; then
-		echo ">>    (or type s and press Enter to skip waiting — advanced)"
+		echo ">>    (or type s and press Enter to skip waiting; advanced)"
 		for _ in $(seq 1 64); do
 			read -r -t 0 2>/dev/null || break
 			read -r -t 0.05 _ 2>/dev/null || break
 		done
 	fi
-	# Bounded (10 min): with no tty there is no way out of an unbounded loop, so
-	# a pairing that never completes would hang the launcher forever with no
-	# output at all.
 	WAITED=0
 	while ! paired_enough && [ "$WAITED" -lt 600 ]; do
 		if [ -t 0 ]; then
@@ -2394,21 +2678,17 @@ pairing_wait() {
 			sleep 2
 		fi
 		WAITED=$((WAITED + 2))
-		# Heartbeat (a silent wait reads as a hang
-		# and got skipped). Every 20 s: prove we're alive, name the exact file
-		# we poll, and report its state — a stuck pairing then diagnoses
-		# itself from the console instead of becoming a field mystery.
 		if [ $((WAITED % 20)) -eq 0 ] && [ "$WIVRN_SEATS" -gt 1 ]; then
-			echo ">>    still waiting (${WAITED}s of 600) — $(paired_count) of $WIVRN_SEATS headsets paired so far."
+			echo ">>    still waiting (${WAITED}s of 600): $(paired_count) of $WIVRN_SEATS headsets paired so far."
 		elif [ $((WAITED % 20)) -eq 0 ]; then
-			echo ">>    still waiting (${WAITED}s of 600) — polling known_keys.json every 2 s:"
+			echo ">>    still waiting (${WAITED}s of 600): polling known_keys.json every 2 s:"
 			for k in "${KNOWN_KEYS_CANDIDATES[@]}"; do
 				if [ -s "$k" ]; then
-					echo ">>      $k — present, no \"key\" entry yet (PIN not accepted yet)"
+					echo ">>      $k: present, no \"key\" entry yet (PIN not accepted yet)"
 				elif [ -e "$k" ]; then
-					echo ">>      $k — created but still empty"
+					echo ">>      $k: created but still empty"
 				else
-					echo ">>      $k — not created yet (enter the PIN on the headset)"
+					echo ">>      $k: not created yet (enter the PIN on the headset)"
 				fi
 			done
 		fi
@@ -2418,28 +2698,23 @@ pairing_wait() {
 	elif paired_enough; then
 		echo ">> Headset paired."
 	elif [ "$WAITED" -ge 600 ]; then
-		echo ">> Still not paired after 10 minutes — continuing anyway."
+		echo ">> Still not paired after 10 minutes: continuing anyway."
 		echo ">> (The game will run flat until the headset pairs and connects.)"
 	fi
 }
 PAIRED=0
 paired_enough && PAIRED=1
 
-# Player 1 on WiVRn: how that headset connects, and the pairing of every
-# player's headset on player 1's server, before the other players' servers
-# start (a headset paired once is paired for every seat). Player 1 on a Monado
-# headset: there is no server of player 1's; the other players pair on their
-# own seat's server once it is up (§3c).
 if [ "$RUNTIME" = "wivrn" ]; then
 echo
 echo "================== HEADSET CONNECTION =================="
 if [ "$USB_ACTIVE" = "1" ]; then
-	echo ">> USB-C TETHER (recommended — no Wi-Fi involved):"
+	echo ">> USB-C TETHER (recommended: no Wi-Fi involved):"
 	if [ "$USB_OPENED" = "1" ]; then
 		echo ">>    The WiVRn app on the headset was opened and is connecting over the cable:"
 		echo ">>    put the headset on. If it shows its server list instead, connect by hand:"
 	fi
-	echo ">>    In the headset's WiVRn app: Add server / Connect by IP ->  127.0.0.1"
+	echo ">>    In the headset's WiVRn app: Add server / Connect by IP: 127.0.0.1"
 	echo ">>    port 9757, and turn ON 'TCP only' (the cable carries TCP only; without it the"
 	echo ">>    connection times out). One-time: it stays in the list as 'localhost'."
 	echo ">>    The cable carries the stream. Do not unplug mid-session."
@@ -2448,29 +2723,18 @@ if [ "$USB_ACTIVE" = "1" ]; then
 else
 	echo ">> Wi-Fi connection:"
 fi
-echo ">> This PC's address: ${LAN_IP:-<could not detect — check your network>}"
+echo ">> This PC's address: ${LAN_IP:-<could not detect: check your network>}"
 echo ">> In the headset's WiVRn app, this PC $DISCOVERY."
 echo ">>    Not listed? Choose 'Add server' / 'Connect by IP' and type: ${LAN_IP:-<PC IP>}"
-echo ">>    Connected before but failing now? The PC's address may have CHANGED —"
+echo ">>    Connected before but failing now? The PC's address may have CHANGED:"
 echo ">>    compare with the address above and re-add the server if it differs."
 if [ "$PAIRED" = "0" ]; then
-	# The headless server prints its pairing PIN to the log — surface it here,
-	# since there is no dashboard window to read it from. Only trust that log if
-	# WE started this server: otherwise it is some earlier run's file and the PIN
-	# in it belongs to a server that is no longer running (a confidently WRONG
-	# number is worse than none).
 	PIN=""
 	[ "$STARTED_BY_US" = "1" ] && \
 		PIN=$(grep -a "PIN code" "$HOME/wivrn.log" 2>/dev/null | tail -1 | grep -oE '[0-9]{4,8}' | tail -1)
-	# No PIN from the log (a server this run did not start)? Ask the server for one (`wivrnctl pair`, 10 min),
-	# the same way the cable path does, so a first connect never sends the player to type a command.
 	[ -z "$PIN" ] && [ "$SEATS" -le 1 ] && PIN=$(usb_pairing_pin || true)
 	echo ">>"
 	if [ "$SEATS" -gt 1 ]; then
-		# WiVRn offers a PIN by itself only while it knows NO headset, so after
-		# the first one every further headset needs a PIN asked for explicitly.
-		# Pair them all here, on player 1's server, before the other players'
-		# servers start: a headset paired once is paired for every seat.
 		KNOWN=$(paired_count)
 		echo ">> PAIR EVERY PLAYER'S HEADSET (once per headset, never again):"
 		echo ">>    This PC knows $KNOWN headset(s); this session has $SEATS players."
@@ -2489,12 +2753,12 @@ if [ "$PAIRED" = "0" ]; then
 		echo ">>         WiVRn app before pairing the next one (one headset at a time)."
 	elif [ "$USB_ACTIVE" = "1" ]; then
 		[ -n "$USB_PIN" ] && PIN="$USB_PIN"
-		echo ">> FIRST CONNECT over the cable — pair the headset once (never again):"
+		echo ">> FIRST CONNECT over the cable: pair the headset once (never again):"
 		if [ "$USB_OPENED" = "1" ]; then
 			echo ">>    1. Put the headset on: its WiVRn app is open and connecting to this PC."
 		else
 			echo ">>    1. Put the headset on and open its WiVRn app (install the free app first if you haven't):"
-			echo ">>       Add server / Connect by IP -> 127.0.0.1, port 9757, 'TCP only' ON."
+			echo ">>       Add server / Connect by IP: 127.0.0.1, port 9757, 'TCP only' ON."
 		fi
 		if [ -n "$PIN" ]; then
 			echo ">>    2. When it asks for a PIN, type:   $PIN"
@@ -2505,7 +2769,7 @@ if [ "$PAIRED" = "0" ]; then
 		echo ">>    3. It drops into WiVRn's waiting room: paired and connected."
 		echo ">>    Not connecting? Turn the headset's Wi-Fi OFF while on the cable (WiVRn's own advice)."
 	else
-		echo ">> FIRST RUN — pair the headset once (takes a minute, never again):"
+		echo ">> FIRST RUN: pair the headset once (takes a minute, never again):"
 		echo ">>    0. On the headset: install the free WiVRn app first if you haven't."
 		echo ">>    1. In the headset's WiVRn app, connect to this PC (by IP if not listed)."
 		if [ -n "$PIN" ]; then
@@ -2514,31 +2778,22 @@ if [ "$PAIRED" = "0" ]; then
 			echo ">>    2. When it asks for a PIN, get one with:"
 			echo ">>         flatpak run --command=wivrnctl io.github.wivrn.wivrn pair"
 		fi
-		echo ">>    3. The headset drops into a WiVRn waiting room — paired forever."
+		echo ">>    3. The headset drops into a WiVRn waiting room: paired forever."
 	fi
 	echo ">>"
 	echo ">> Waiting for pairing to complete (this continues automatically)..."
 	pairing_wait
 fi
-# ALWAYS show this: WiVRn only offers pairing automatically while NO headset is
-# known, so a replacement unit, a factory-reset one, or a restored backup can
-# never pair from the steps above — and would otherwise just get "connection
-# refused" with nothing on screen explaining why.
 echo ">>"
 echo ">> Adding ANOTHER headset, or one that was reset? Ask for a new PIN with:"
 echo ">>    flatpak run --command=wivrnctl io.github.wivrn.wivrn pair"
-echo ">> (WiVRn's own window — settings, codec, unpair — is: flatpak run io.github.wivrn.wivrn"
+echo ">> (WiVRn's own window for settings, codec and unpairing is: flatpak run io.github.wivrn.wivrn"
 echo ">>  it attaches to the running server; it does not start a second one.)"
-echo ">> Keep the headset ON and connected while a game starts — VR initializes"
+echo ">> Keep the headset ON and connected while a game starts: VR initializes"
 echo ">> at game boot, and a dozing headset means a flat first boot."
 echo "========================================================"
 fi
 
-# ---------------------------------------------------------------------------
-# 3b. Every other player's server, and which headset connects where
-# ---------------------------------------------------------------------------
-# Started AFTER pairing, so each server reads a paired-headset list that
-# already holds every player's headset.
 SEAT_DIRS=""
 if [ "$SEATS" -gt 1 ]; then
 	echo
@@ -2550,14 +2805,12 @@ if [ "$SEATS" -gt 1 ]; then
 			echo ">> Player $n: starting a server on port $(seat_port "$n")..."
 			seat_start "$n"; rc=$?
 			if [ "$rc" -eq 2 ] || [ "$rc" -eq 3 ]; then
-				# The guard (2) or the requirement check (3) has already printed
-				# why; this run's log would be an older run's file, so it is not shown.
 				[ "$rc" -eq 2 ] && echo "!! Player $n's server was not started: its port or seat is in use (see above)."
 				stop_started
 				echo "!! Nothing was launched."
 				exit 1
 			elif [ "$rc" -ne 0 ]; then
-				echo "!! Player $n's server did not come up — last lines of $(seat_log "$n"):"
+				echo "!! Player $n's server did not come up: last lines of $(seat_log "$n"):"
 				tail -n 8 "$(seat_log "$n")" 2>/dev/null | sed 's/^/!!   /'
 				stop_started
 				echo "!! Nothing was launched. Re-run to try again (leftovers are cleaned up first)."
@@ -2587,19 +2840,15 @@ if [ "$SEATS" -gt 1 ]; then
 			echo ">> (A USB-C cable to a headset is for a WiVRn player 1 only; players 2-$SEATS use Wi-Fi.)"
 		fi
 	fi
-	if [ "$MODE" = "cast" ]; then
+	if [ "$MODE" = "cast" ] && [ "$SEATS" -gt 2 ]; then
+		echo ">> Same game: choose $SEATS-player split screen in the game. Player 1 sees the"
+		echo ">> split screen as usual; players 2-$SEATS each see their own part of it."
+	elif [ "$MODE" = "cast" ]; then
 		echo ">> Same game: choose 2-player split screen in the game. Player 1 sees the"
 		echo ">> split screen as usual; player 2's headset shows player 2's half."
 	else
 		echo ">> Own game each: every player's game opens in its own emulator window."
 	fi
-	# -----------------------------------------------------------------------
-	# 3c. Player 1 on a Monado headset: the other players' headsets pair HERE,
-	#     each on its own player's server (there is no server of player 1's to
-	#     pair on, and the dashboard cannot see a seat's bus). The PIN comes from
-	#     that server over its bus (seat_pairing_pin); an already-paired headset
-	#     is let straight through without one.
-	# -----------------------------------------------------------------------
 	if [ "$RUNTIME" != "wivrn" ] && [ "$PAIRED" = "0" ]; then
 		KNOWN=$(paired_count)
 		echo ">>"
@@ -2634,10 +2883,7 @@ if [ "$SEATS" -gt 1 ]; then
 fi
 
 if [ -n "$HEADSET_ONLY" ]; then
-	# The point of --headset-only is a CONNECTED headset. "Steps done" is not that: wait (90 s) for a client on
-	# player 1's port and say which it is. The TCP check is what the seat logic already trusts (stop_started).
 	CONNECTED=0
-	# PSCREEN2_CONNECT_WAIT: seconds to wait for the headset (default 90; the tests shorten it).
 	CONNECT_WAIT=${PSCREEN2_CONNECT_WAIT:-90}
 	if have_ss; then
 		for _ in $(seq 1 $(( (CONNECT_WAIT + 1) / 2 ))); do
@@ -2646,9 +2892,6 @@ if [ -n "$HEADSET_ONLY" ]; then
 		done
 	fi
 	if [ "$CONNECTED" = "1" ]; then
-		# Which way is it connected? The peer address says: a link-local IPv6 with the USB interface's scope
-		# (fe80::...%questusb0 / %enp...u...) or 127.0.0.1 (the adb tether) = the cable; anything else = Wi-Fi.
-		# On a Deck, Wi-Fi is the path that dips and drops.
 		TRANSPORT=$(headset_transport)
 		case "$TRANSPORT" in
 			cable*) echo ">> CONNECTED over the USB CABLE (peer ${TRANSPORT#cable }): the headset is streaming from this PC. No game was started." ;;
@@ -2675,8 +2918,6 @@ if [ -n "$HEADSET_ONLY" ]; then
 	exit 0
 fi
 
-# The headset's transport, said once at every launch (not only --headset-only): a player on a Deck whose cable
-# has fallen off plays on Wi-Fi without knowing, and every stall and drop after that looks like a bug.
 if [ "$RUNTIME" = "wivrn" ]; then
 	TRANSPORT=$(headset_transport 2>/dev/null || true)
 	case "$TRANSPORT" in
@@ -2691,8 +2932,6 @@ if [ "$RUNTIME" = "wivrn" ]; then
 	esac
 fi
 
-# Every headset is on: now the controllers, LOUDLY. One that went away
-# since the check before the servers started stops the launch.
 if [ -z "$HEADSET_ONLY" ] && { [ "$SEATS" -gt 1 ] || [ -n "$PADS" ]; }; then
 	if ! pads_check loud; then
 		stop_started
@@ -2701,15 +2940,6 @@ if [ -z "$HEADSET_ONLY" ] && { [ "$SEATS" -gt 1 ] || [ -n "$PADS" ]; }; then
 	fi
 fi
 
-# ---------------------------------------------------------------------------
-# 4. Point OpenXR at each player's runtime and launch the emulator(s)
-# ---------------------------------------------------------------------------
-# Player 1 binds XR_RUNTIME_JSON: the WiVRn manifest (WIVRN_JSON, found before
-# anything started; or one set before the launcher ran, respected as always),
-# or the Monado manifest monado_prepare chose. Every other player binds the
-# WiVRn manifest whatever player 1 binds.
-# A runtime set before the launcher ran is player 1's. Players 2-N use the
-# WiVRn install their servers run (the flatpak's), whatever was set: say so.
 if [ "$RUNTIME" = "wivrn" ] && [ "$SEATS" -gt 1 ] && [ -n "${XR_RUNTIME_JSON:-}" ] \
 	&& [ -n "$WIVRN_JSON" ] && [ "$XR_RUNTIME_JSON" != "$WIVRN_JSON" ]; then
 	if [ "$SEATS" -eq 2 ]; then
@@ -2722,34 +2952,29 @@ if [ "$RUNTIME" = "wivrn" ] && [ -z "${XR_RUNTIME_JSON:-}" ]; then
 	if [ -n "$WIVRN_JSON" ]; then
 		export XR_RUNTIME_JSON="$WIVRN_JSON"
 	else
-		echo "!! WiVRn OpenXR runtime manifest not found — VR will NOT start this session"
+		echo "!! WiVRn OpenXR runtime manifest not found: VR will NOT start this session"
 		echo "!! (the emulator only enters VR when a runtime is explicitly selected, so it"
 		echo "!! never grabs a stray system runtime by accident). Check that WiVRn is"
 		echo "!! installed, then re-run. The game will otherwise run flat."
 	fi
 fi
-# Player 1 on a Monado headset binds its manifest; exported only now, so the
-# WiVRn servers started above never inherited it.
 [ "$RUNTIME" != "wivrn" ] && export XR_RUNTIME_JSON="$MON_JSON"
 
 echo ">> Launching..."
-# Only pass a runtime override when we actually HAVE one: `--env=VAR=` sets it
-# to the empty string, which is worse than leaving the system's active runtime
-# alone (it would override a perfectly good runtime with nothing).
-# Player 1's launch options and every other player's are two lists, because
-# with a Monado headset on player 1 they differ: player 1 gets that runtime's
-# manifest, and (in the sandbox) its prefix opened read-only for this launch
-# (the usual prefixes are also built into the emulator's permissions); the
-# other players get the WiVRn manifest. In the sandbox the options go before
-# the app id; outside it player 1 inherits XR_RUNTIME_JSON as exported above
-# and the other players are given the WiVRn manifest by name (PN_ENV).
+AUDIO_ON=0
+if [ "$AUDIO_MODE" != "pc" ] && audio_check; then
+	audio_sweep
+	AUDIO_ON=1
+	case "$AUDIO_MODE" in
+		both) audio_say "the game plays on the PC and in the headset (--audio pc or headset to change; log $AUDIO_LOG)." ;;
+		headset) audio_say "the game plays in the headset only (the PC while no headset is connected; log $AUDIO_LOG)." ;;
+	esac
+fi
 P1_OPTS=()
 PN_OPTS=()
 PN_ENV=()
 if [ "$RUNTIME" != "wivrn" ]; then
 	if mon_in_flatpak "$MON_PREFIX"; then
-		# the flatpak's own Monado: its manifest is a sandbox path (no hole), and
-		# the game runs on the same Vulkan driver as the service (one per sandbox)
 		mesa_opts "$MON_PREFIX"
 		P1_OPTS+=(--env=XR_RUNTIME_JSON="$MON_JSON" "${MESA_OPTS[@]}")
 	else
@@ -2762,24 +2987,114 @@ if [ -n "$WIVRN_JSON" ]; then
 	PN_OPTS+=("--env=XR_RUNTIME_JSON=$WIVRN_JSON")
 	PN_ENV+=(env "XR_RUNTIME_JSON=$WIVRN_JSON")
 fi
-# One player: --vr, nothing else. Same game for two: this one emulator also
-# shows player 2's half of the split screen on seat 2 (--vr-cast 2), finding
-# seat 2's server through --vr-seat-dirs: for this launch only, never written
-# into the user's settings.
 EMU_ARGS=(--vr)
+P1_GLASSES=()
+[ "${RUNTIME:-}" = penguinlens ] && P1_GLASSES=(--vr-glasses)
+EMU_ARGS+=("${P1_GLASSES[@]}")
+session_pad_root() {
+	local conf root tmp secs="" n keep=0
+	[ "$SEAT_AUDIO_ON" = 1 ] || pad_profile_taps || [ "$SEATS" -ge 3 ] || return 0
+	conf=$(user_conf)
+	[ -f "$conf/PenguinScreen2/inis/PenguinScreen2.ini" ] || { echo "!! Player 1's settings were not found ($conf/PenguinScreen2/inis/PenguinScreen2.ini)." >&2; return 1; }
+	root=$(sk_session_root "$conf/PenguinScreen2-players")
+	mkdir -p "$root/PenguinScreen2/inis" || return 1
+	if [ -z "$PAD_PROFILE" ]; then
+		keep=1
+	elif pad_profile_taps && user_multitap_on; then
+		for n in $(seq 2 "$SEATS"); do secs="$secs $((n + 1)):${PAD_OF[$n]:-$((n - 1))}"; done
+	else
+		secs=" 2:${PAD_OF[2]:-1}"
+	fi
+	tmp=$(mktemp "$root/PenguinScreen2/inis/.PenguinScreen2.ini.XXXXXX") || return 1
+	if awk -v p1="$conf/PenguinScreen2" -v secs="$secs" -v sdl1="${PAD_OF[1]:-0}" -v keep="$keep" '
+		BEGIN {
+			n = split("Bios:bios Cheats:cheats Patches:patches Covers:covers GameSettings:gamesettings UserResources:resources Textures:textures InputProfiles:inputprofiles VRProfiles:vrprofiles MemoryCards:memcards Cache:cache Savestates:sstates Snapshots:snaps Logs:logs Videos:videos", a, " ")
+			for (i = 1; i <= n; i++) { split(a[i], kv, ":"); dir[kv[1]] = kv[2]; order[i] = kv[1] }
+			no = n
+		}
+		function rest(   i, k) { for (i = 1; i <= no; i++) { k = order[i]; if (!(k in seen)) print k " = " p1 "/" dir[k] } }
+		/^[[:space:]]*\[/ {
+			if (inf) rest()
+			inf = ($0 ~ /^[[:space:]]*\[Folders\][[:space:]]*$/)
+			inp1 = ($0 ~ /^[[:space:]]*\[Pad1\][[:space:]]*$/)
+			skip = !keep && ($0 ~ /^[[:space:]]*\[Pad[2-8]\][[:space:]]*$/)
+			if (inf) hadf = 1
+			if (!skip) print
+			next
+		}
+		skip { next }
+		inf && /=/ {
+			k = $0; sub(/[[:space:]]*=.*/, "", k); sub(/^[[:space:]]+/, "", k)
+			v = $0; sub(/^[^=]*=[[:space:]]*/, "", v); sub(/[[:space:]]+$/, "", v)
+			if (k in dir) { if (v == "") v = dir[k]; if (v !~ /^\//) v = p1 "/" v; print k " = " v; seen[k] = 1; next }
+		}
+		inp1 && !keep && /=/ { if ($0 !~ /Keyboard\/|Pointer\//) pad1[++np] = $0; line = $0; gsub(/SDL-0\//, "SDL-" sdl1 "/", line); print line; next }
+		{ print }
+		END {
+			if (inf) rest()
+			if (!hadf) { print ""; print "[Folders]"; rest() }
+			m = split(secs, s, " ")
+			for (i = 1; i <= m; i++) {
+				split(s[i], sk, ":")
+				print ""; print "[Pad" sk[1] "]"
+				for (j = 1; j <= np; j++) { line = pad1[j]; gsub(/SDL-0\//, "SDL-" sk[2] "/", line); print line }
+			}
+		}
+	' "$conf/PenguinScreen2/inis/PenguinScreen2.ini" > "$tmp" && mv -f -- "$tmp" "$root/PenguinScreen2/inis/PenguinScreen2.ini"; then
+		printf '%s\n' "$root"
+		return 0
+	fi
+	rm -f -- "$tmp"
+	return 1
+}
 if [ "$MODE" = "cast" ]; then
-	EMU_ARGS+=(--vr-cast 2 --vr-seat-dirs "$SEAT_DIRS")
-	# Seat 2's runtime manifest by flag as well, and it is the WiVRn manifest,
-	# always: the seat is chosen by its runtime dir, player 1 may bind another
-	# runtime, and a [VR] XrSeatRuntimeJsons left in the user's ini (a stale
-	# flatpak deploy path, say) must never decide it.
-	[ -n "$WIVRN_JSON" ] && EMU_ARGS+=(--vr-seat-jsons "$WIVRN_JSON")
-	# G15g: in cast mode the ONE emulator also drives the WiVRn seats, so on a
-	# machine with more than one GPU it gets the same GPU env as the WiVRn servers
-	# (WIVRN_ENV), when every stack in it is WiVRn. Not with a Monado headset on
-	# player 1 (the process env is shared, and that headset is driven by the GPU its
-	# display is on), and not outside the flatpak (WIVRN_ENV's driver file is the
-	# sandbox's path). One GPU, or PSCREEN2_GPU=off: nothing to pin.
+	EMU_ARGS+=(--vr-cast "$(sk_cast_seats "$SEATS")" --vr-seat-dirs "$SEAT_DIRS")
+	if [ -n "$SEAT_AUDIO" ]; then
+		if [ "$EMU" != "flatpak" ] && SA_D=$(dirname -- "$(readlink -f -- "$(command -v "${EMU_CMD[0]}")")" 2>/dev/null) \
+			&& { [ -e "$SA_D/portable.ini" ] || [ -e "$SA_D/portable.txt" ]; }; then
+			seat_audio_say "off for this session: a portable build keeps its settings beside the program, so this session's own settings would not reach it; everyone hears the whole game."
+		else
+			seat_audio_arm "$SEATS"
+		fi
+	fi
+	if [ -n "$PAD_PROFILE" ] || [ "$SEAT_AUDIO_ON" = 1 ]; then
+		if ! SESSION_ROOT=$(session_pad_root); then
+			if [ -z "$PAD_PROFILE" ]; then
+				SESSION_ROOT=""
+				seat_audio_disarm
+				seat_audio_say "off for this session: the session's own settings could not be made; everyone hears the whole game."
+			else
+				[ "$SEAT_AUDIO_ON" = 1 ] && seat_audio_disarm
+				echo "!! The session's data root could not be prepared; nothing was started."
+				stop_started 2>/dev/null
+				exit 1
+			fi
+		fi
+		if [ -n "$SESSION_ROOT" ] && [ "$SEAT_AUDIO_ON" = 1 ]; then
+			if seat_audio_write_ini "$SESSION_ROOT/PenguinScreen2/inis/PenguinScreen2.ini" "$(seat_audio_names "$SEATS")"; then
+				seat_audio_say "on: player 1-$SEATS each hear their own output of the game in their own headset; the PC plays the whole game (log $AUDIO_LOG)."
+			else
+				seat_audio_disarm
+				seat_audio_say "off for this session: the session's settings could not be written; everyone hears the whole game."
+			fi
+		elif [ "$SEAT_AUDIO_ON" = 1 ]; then
+			seat_audio_disarm
+			seat_audio_say "off for this session: the session's own settings could not be made; everyone hears the whole game."
+		fi
+		if [ -n "$SESSION_ROOT" ]; then
+			EMU_ARGS+=(-datapath "$SESSION_ROOT")
+			if [ -z "$PAD_PROFILE" ]; then
+				echo ">> $SEATS players in one game, from this session's own settings ($SESSION_ROOT); yours are not changed."
+			elif ! pad_profile_taps; then
+				echo ">> $SEATS players in one game, from this session's own settings ($SESSION_ROOT); yours are not changed. $(basename -- "$PAD_PROFILE") declares no multitap: player 2 is on pad 2A, players 3-$SEATS have no pad."
+			elif user_multitap_on; then
+				echo ">> $(basename -- "$PAD_PROFILE") declares a multitap on port 1: players 1-$SEATS are on pads 1A-1$(printf '%s' ABCD | cut -c"$SEATS"), from this session's own settings ($SESSION_ROOT); yours are not changed."
+			else
+				echo ">> $(basename -- "$PAD_PROFILE") declares a multitap on port 1, but your multitap setting is off: players 1-2 are on pads 1A and 2A$([ "$SEATS" -gt 2 ] && printf '; players 3-%s have no pad' "$SEATS"), from this session's own settings ($SESSION_ROOT); yours are not changed. Turn on the multitap on port 1 in the controller settings for up to 4 players."
+			fi
+		fi
+	fi
+	[ -n "$WIVRN_JSON" ] && EMU_ARGS+=(--vr-seat-jsons "$(sk_join_repeat "$WIVRN_JSON" $((SEATS - 1)))")
 	if [ "$NGPU" -gt 1 ] && [ "${#WIVRN_ENV[@]}" -gt 0 ]; then
 		if [ "$RUNTIME" != "wivrn" ]; then
 			echo ">> GPU: the game is not pinned (player 1's $(runtime_label "$RUNTIME") headset shares its process); player 2's runtime picks its own GPU."
@@ -2791,16 +3106,9 @@ if [ "$MODE" = "cast" ]; then
 		fi
 	fi
 fi
-# launch_player1 <command...>: this script becomes player 1's emulator. The
-# exception: a Monado service THIS launch started that is stopped when the
-# game closes (mon_stop_at_end: the glasses, whose window is the side-by-side
-# panel's size and would overhang the desktop once they fall back to 2D; the
-# flatpak's own service, which holds the PS VR2's display): then the emulator
-# runs in the foreground and the service is stopped after it.
 launch_player1() {
 	local rc
 	if mon_stop_at_end; then
-		# the session is launched: an interrupt now stops the glasses' service only
 		trap 'monado_interrupted 130' INT
 		trap 'monado_interrupted 129' HUP
 		trap 'monado_interrupted 143' TERM
@@ -2813,17 +3121,7 @@ launch_player1() {
 	exec "$@"
 }
 
-# One game per player: one emulator per player. A process can exec only once,
-# so players N..2 start detached first (--vr-seat N binds that player's
-# server), each checked alive, then this script becomes player 1's emulator.
 if [ "$MODE" = "separate" ]; then
-	# EMU, P1_ROOT and PLAYERS_BASE were settled with the games, before any
-	# server started.
-	# seed_player <n>: player n's data root, its settings copied from player
-	# 1's. In [Folders], what a game writes while it runs (cards, cache, save
-	# states, snapshots, logs, videos) is the player's own, even where player 1
-	# set an absolute path; everything else (the BIOS first) points at player
-	# 1's. Written to a fresh file and renamed over the old one.
 	seed_player() {
 		local root tmp
 		root="$PLAYERS_BASE/player$1/PenguinScreen2"
@@ -2869,8 +3167,6 @@ if [ "$MODE" = "separate" ]; then
 		rm -f -- "$tmp"
 		return 1
 	}
-	# game_args <path>: how the path reaches the emulator. The sandbox sees
-	# ~/PS2-Games itself; any other file is forwarded through the portal.
 	game_args() {
 		GAME_PRE=()
 		GAME_ARGS=(-- "$1")
@@ -2891,30 +3187,30 @@ if [ "$MODE" = "separate" ]; then
 			echo "!! Player 1's game was not started."
 			exit 1
 		fi
+		AUDIO_ENV=()
+		[ "$AUDIO_ON" = 1 ] && audio_game_start "p$n" "$$" "$AUDIO_DIR/p$n.game" "$n"
+		audio_opts
 		if [ "$EMU" = "flatpak" ]; then
-			setsid nohup flatpak run "${PN_OPTS[@]}" "${GAME_PRE[@]}" "$APP_ID" \
+			setsid nohup flatpak run "${PN_OPTS[@]}" "${AUDIO_OPTS[@]}" "${GAME_PRE[@]}" "$APP_ID" \
 				-datapath "$PLAYERS_BASE/player$n" \
 				--vr-seat "$n" --vr-seat-dirs "$SEAT_DIRS" "${GAME_ARGS[@]}" \
 				> "$log" 2>&1 < /dev/null &
 		else
-			setsid nohup "${PN_ENV[@]}" "${EMU_CMD[@]}" -datapath "$PLAYERS_BASE/player$n" \
+			setsid nohup "${PN_ENV[@]}" "${AUDIO_PRE[@]}" "${EMU_CMD[@]}" -datapath "$PLAYERS_BASE/player$n" \
 				--vr-seat "$n" --vr-seat-dirs "$SEAT_DIRS" "${GAME_ARGS[@]}" \
 				> "$log" 2>&1 < /dev/null &
 		fi
 		pid=$!
+		[ "$AUDIO_ON" = 1 ] && echo "$pid" > "$AUDIO_DIR/p$n.game"
 		STARTED+=("$pid:emulator:$n")
-		echo "$pid" >> "$LAUNCH_LOCK"   # the session's lock lasts while this game runs
-		# An emulator that cannot start (a bad path, an older build that does
-		# not know a flag) exits within seconds: watch it that long, bounded.
+		echo "$pid" >> "$LAUNCH_LOCK"
 		for _ in 1 2 3 4 5 6; do
 			kill -0 "$pid" 2>/dev/null || break
 			sleep 0.5
 		done
 		if ! kill -0 "$pid" 2>/dev/null; then
-			echo "!! Player $n's emulator stopped right away — last lines of $log:"
+			echo "!! Player $n's emulator stopped right away: last lines of $log:"
 			tail -n 8 "$log" 2>/dev/null | sed 's/^/!!   /'
-			# Players after this one are already running, and the servers this
-			# run started are up: take all of it down again, named.
 			stop_started
 			echo "!! Player 1's game was not started."
 			exit 1
@@ -2923,19 +3219,28 @@ if [ "$MODE" = "separate" ]; then
 	done
 	game_args "${GAMES[0]}"
 	echo ">> Player 1: starting $(basename "${GAMES[0]}")..."
+	AUDIO_ENV=()
+	[ "$AUDIO_ON" = 1 ] && audio_game_start p1 "$$" "" 1
+	audio_opts
 	if [ "$EMU" = "flatpak" ]; then
-		launch_player1 flatpak run "${P1_OPTS[@]}" "${GAME_PRE[@]}" "$APP_ID" --vr "${GAME_ARGS[@]}"
+		launch_player1 flatpak run "${P1_OPTS[@]}" "${AUDIO_OPTS[@]}" "${GAME_PRE[@]}" "$APP_ID" --vr "${P1_GLASSES[@]}" "${GAME_ARGS[@]}"
 	else
-		launch_player1 "${EMU_CMD[@]}" --vr "${GAME_ARGS[@]}"
+		launch_player1 "${AUDIO_PRE[@]}" "${EMU_CMD[@]}" --vr "${P1_GLASSES[@]}" "${GAME_ARGS[@]}"
 	fi
 fi
 
-# --vr is what actually arms VR. XR_RUNTIME_JSON above only tells the OpenXR
-# loader WHICH runtime to bind; it never means "enable VR".
-# Cast: the seats' servers are watched while the game runs (seat_watch, G15h).
 if [ "$MODE" = "cast" ]; then seat_watch "$$" < /dev/null & fi
+AUDIO_ENV=()
+if [ "$AUDIO_ON" = 1 ]; then
+	# shellcheck disable=SC2046 # one word per player
+	if [ "$MODE" = "cast" ] && [ "$SEAT_AUDIO_ON" = 1 ]; then
+		AUDIO_NO_HS=1 audio_game_start p1 "$$" "" $(seq 1 "$SEATS")
+		seat_audio_watch "$SEATS" "$$"
+	elif [ "$MODE" = "cast" ]; then audio_game_start p1 "$$" "" $(seq 1 "$SEATS"); else audio_game_start p1 "$$" "" 1; fi
+fi
+audio_opts
 if [ "$EMU" = "flatpak" ]; then
-	launch_player1 flatpak run "${P1_OPTS[@]}" "$APP_ID" "${EMU_ARGS[@]}"
+	launch_player1 flatpak run "${P1_OPTS[@]}" "${AUDIO_OPTS[@]}" "$APP_ID" "${EMU_ARGS[@]}"
 else
-	launch_player1 "${EMU_CMD[@]}" "${EMU_ARGS[@]}"
+	launch_player1 "${AUDIO_PRE[@]}" "${EMU_CMD[@]}" "${EMU_ARGS[@]}"
 fi

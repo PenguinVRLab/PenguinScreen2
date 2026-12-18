@@ -5,13 +5,25 @@
 
 #include "common/Pcsx2Types.h"
 
+#include "VR/FovCore.h"
+
 #include <optional>
 
 namespace VR::FovDriver
 {
+	struct RateLogState
+	{
+		float scale = 0.0f;
+		bool skipped_logged = false;
+	};
+	void LogRates(const FovCore::Status& st, RateLogState& state);
+
 	void Apply();
 
 	void OnStateLoaded();
+
+	void BeforeStateSave();
+	void AfterStateSave();
 
 	float EffectiveFovDeg();
 

@@ -1,0 +1,15 @@
+asset: pod-throttle-v1
+license: MIT
+copyright: 2026 Patrick Carey
+files:
+  - file: pod-throttle-v1_left.glb
+    sha256: 7a9cbdb2e5c17f51e5605e109732ba7c6439d938368d1685bb0d2e15c08d14dd
+    bytes: 103332
+  - file: pod-throttle-v1_right.glb
+    sha256: 98aebb46e9fee00ec57a60af31aba28dd36e1be1d2ff292c235037a50dd28bc9
+    bytes: 92796
+control: each file's scene extras carry its control block (sweep_deg 60, arm_length 0.12, grip_axis lateral,
+  grip_roll_deg 20, grip_length 0.125, grip_radius 0.016) and its side ("left" | "right"); the loader refuses a file
+  whose block disagrees with the profile's lever
+checked_by: the sha256 of each shipped file, listed above
+used_by: "the near-field layer, selected by a TwinThrottles control's `modelLeft:` and `modelRight:`"

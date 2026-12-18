@@ -26,7 +26,4 @@ namespace VR::GloveHaptics
 	void Send(int hand, u8 locus, float amplitude, float seconds);
 
 	using SinkFn = void (*)(int hand, u8 locus, float amplitude, float seconds);
-	void SetSinkForTest(SinkFn sink);
-
-	bool SendToForTest(u16 port, int hand, u8 locus, float amplitude, float seconds);
 }

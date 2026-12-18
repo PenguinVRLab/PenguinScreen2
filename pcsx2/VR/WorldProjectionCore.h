@@ -48,11 +48,7 @@ namespace VR::WorldProjection
 		Mat3 r;
 		for (int row = 0; row < 3; row++)
 			for (int col = 0; col < 3; col++)
-#if defined(VR_WORLDPROJ_PLANTED_TRANSPOSE)
-				r.m[row * 3 + col] = raw16[col * 4 + row];
-#else
 				r.m[row * 3 + col] = raw16[row * 4 + col];
-#endif
 		return r;
 	}
 
@@ -151,7 +147,11 @@ namespace VR::WorldProjection
 	{
 		Degrees = 0,
 		Constant = 1,
+		Invtan = 2,
 	};
+
+	inline constexpr float kInvtanWordMin = 0.05f;
+	inline constexpr float kInvtanWordMax = 20.0f;
 
 	struct ViewModel
 	{
@@ -174,10 +174,13 @@ namespace VR::WorldProjection
 		if (!(m.tan_x > 0.0f) || !(m.tan_y > 0.0f))
 			return false;
 		float t = 1.0f;
-		if (m.model == FrustumModel::Degrees
-#if defined(VR_WORLDPROJ_PLANTED_CONSTWORD)
-			|| true
-#endif
+		if (m.model == FrustumModel::Invtan)
+		{
+			if (!std::isfinite(fov_word_deg) || fov_word_deg <= kInvtanWordMin || fov_word_deg >= kInvtanWordMax)
+				return false;
+			t = 1.0f / fov_word_deg;
+		}
+		else if (m.model == FrustumModel::Degrees
 		)
 		{
 			if (!std::isfinite(fov_word_deg) || fov_word_deg <= 1.0f || fov_word_deg >= 179.0f)
@@ -188,9 +191,6 @@ namespace VR::WorldProjection
 		out->tan_left = -out->tan_right;
 		out->tan_up = m.tan_y * t;
 		out->tan_down = -out->tan_up;
-#if defined(VR_WORLDPROJ_PLANTED_UPDOWN)
-		std::swap(out->tan_up, out->tan_down);
-#endif
 		return true;
 	}
 
@@ -205,20 +205,8 @@ namespace VR::WorldProjection
 			return false;
 		const float y = m.yaw_sign * yaw_deg * kRad, y0 = m.yaw_sign * yaw_rest_deg * kRad;
 		const float p = m.pitch_sign * pitch_deg * kRad, p0 = m.pitch_sign * pitch_rest_deg * kRad;
-#if defined(VR_WORLDPROJ_PLANTED_PITCHFIRST)
-		const Quat rel = QuatMul(QuatAboutX(p - p0), QuatAboutY(y - y0));
-#else
 		const Quat rel = QuatMul(QuatMul(QuatAboutX(-p0), QuatAboutY(y - y0)), QuatAboutX(p));
-#endif
-#if defined(VR_WORLDPROJ_PLANTED_NOREF)
-		(void)reference;
-		out->orientation = rel;
-#else
 		out->orientation = QuatMul(reference, rel);
-#endif
-#if defined(VR_WORLDPROJ_PLANTED_CONJUGATE)
-		out->orientation = Quat{-out->orientation.x, -out->orientation.y, -out->orientation.z, out->orientation.w};
-#endif
 		return true;
 	}
 
@@ -232,12 +220,8 @@ namespace VR::WorldProjection
 		const Euler e = EulerFromMat3(drawn);
 		if (euler)
 			*euler = e;
-#if !defined(VR_WORLDPROJ_PLANTED_ROLLLEAK)
 		if (!roll_declared && std::fabs(e.roll) > kRollOffToleranceDeg)
 			return false;
-#else
-		(void)roll_declared;
-#endif
 		if (!Frustum(fov_word_deg, m, out))
 			return false;
 		out->orientation = QuatMul(reference, QuatFromMat3(drawn));
@@ -250,10 +234,8 @@ namespace VR::WorldProjection
 	{
 		if (en1 && en2)
 		{
-#if !defined(VR_WORLDPROJ_PLANTED_ONECIRCUIT)
 			if (fbp1 == fbp2)
 				return fbp1;
-#endif
 			return kNoFbp;
 		}
 		if (!en1 && !en2)
@@ -292,14 +274,8 @@ namespace VR::WorldProjection
 		Mat3 r;
 		for (int i = 0; i < 3; i++)
 		{
-#if defined(VR_WORLDPROJ_PLANTED_BASIS)
-			const int row = i;
-			const float s = 1.0f;
-			(void)b;
-#else
 			const int row = (b.axis[i] < 0 ? -b.axis[i] : b.axis[i]) - 1;
 			const float s = b.axis[i] < 0 ? -1.0f : 1.0f;
-#endif
 			for (int c = 0; c < 3; c++)
 				r.m[c * 3 + i] = s * rows[row * 3 + c];
 		}
@@ -312,23 +288,39 @@ namespace VR::WorldProjection
 		Rest = 1,
 	};
 
-	inline constexpr float kRestAxisToleranceDeg = 0.25f;
+	inline constexpr float kRestAxisToleranceDeg = 2.0f;
 	inline constexpr float kRestMaxRollDeg = 15.0f;
+
+	struct RestK
+	{
+		bool checked = false;
+		bool ok = false;
+		float lean_deg = 0.0f, lean_yaw_deg = 0.0f, lean_pitch_deg = 0.0f, roll_deg = 0.0f, turn_deg = 0.0f;
+	};
+
+	inline RestK MeasureRestK(const Mat3& k)
+	{
+		constexpr float kDeg = 180.0f / 3.14159265358979f;
+		RestK r;
+		r.checked = true;
+		r.lean_deg = std::acos(std::fmax(-1.0f, std::fmin(1.0f, k.m[8]))) * kDeg;
+		r.lean_yaw_deg = std::atan2(k.m[2], k.m[8]) * kDeg;
+		r.lean_pitch_deg = std::atan2(k.m[5], k.m[8]) * kDeg;
+		r.roll_deg = std::atan2(k.m[3], k.m[0]) * kDeg;
+		r.turn_deg = std::acos(std::fmax(-1.0f, std::fmin(1.0f, (k.m[0] + k.m[4] + k.m[8] - 1.0f) * 0.5f))) * kDeg;
+		return r;
+	}
 
 	inline bool HookRestConsistent(const Mat3& k)
 	{
-#if defined(VR_WORLDPROJ_PLANTED_NOKCHECK)
-		(void)k;
-		return true;
-#else
 		constexpr float kRad = 3.14159265358979f / 180.0f;
 		if (!IsRotation(k) || !(k.m[8] >= std::cos(kRestAxisToleranceDeg * kRad)))
 			return false;
 		return std::fabs(std::atan2(k.m[3], k.m[0])) <= kRestMaxRollDeg * kRad;
-#endif
 	}
 
-	inline bool HookRotation(const Mat3& pre, const Mat3& drawn, const Mat3* lever, HookBody body, Mat3* out)
+	inline bool HookRotation(const Mat3& pre, const Mat3& drawn, const Mat3* lever, HookBody body, Mat3* out,
+		RestK* measured = nullptr)
 	{
 		if (!IsRotation(pre) || !IsRotation(drawn))
 			return false;
@@ -340,13 +332,16 @@ namespace VR::WorldProjection
 		}
 		if (!lever || !IsRotation(*lever))
 			return false;
-		if (!HookRestConsistent(Mat3Mul(Mat3Transpose(*lever), a)))
+		const Mat3 k = Mat3Mul(Mat3Transpose(*lever), a);
+		const bool consistent = HookRestConsistent(k);
+		if (measured)
+		{
+			*measured = MeasureRestK(k);
+			measured->ok = consistent;
+		}
+		if (!consistent)
 			return false;
-#if defined(VR_WORLDPROJ_PLANTED_RESTSIDE)
-		*out = Mat3Mul(Mat3Mul(a, *lever), Mat3Transpose(a));
-#else
 		*out = Mat3Mul(Mat3Mul(Mat3Transpose(a), *lever), a);
-#endif
 		return true;
 	}
 
@@ -357,6 +352,16 @@ namespace VR::WorldProjection
 		float pre[9] = {1, 0, 0, 0, 1, 0, 0, 0, 1};
 		float lever[9] = {1, 0, 0, 0, 1, 0, 0, 0, 1};
 		bool has_lever = false;
+	};
+
+	enum class NoViewWhy : std::uint8_t
+	{
+		None = 0,
+		Camera,
+		Rotation,
+		Reference,
+		Frustum,
+		Count
 	};
 
 	struct Pose
@@ -377,14 +382,73 @@ namespace VR::WorldProjection
 		float yaw_rest = 0.0f, pitch_rest = 0.0f;
 		bool yaw_anchored = false, pitch_anchored = false;
 		std::uint32_t visit_vsync = 0;
+		std::uint8_t no_view = 0;
+		Quat orientation_only{};
+		bool has_orientation_only = false;
+		bool rolled = false;
+		RestK rest_k{};
+		bool held = false;
+		float squeeze = 1.0f;
+		float gain = 1.0f;
 
 		bool operator==(const Pose& o) const
 		{
 			return yaw_deg == o.yaw_deg && pitch_deg == o.pitch_deg && roll_deg == o.roll_deg &&
-			       declarable == o.declarable &&
+			       declarable == o.declarable && squeeze == o.squeeze && gain == o.gain &&
 			       (fov_word == o.fov_word || (std::isnan(fov_word) && std::isnan(o.fov_word)));
 		}
 	};
+
+	struct GlassesFit
+	{
+		float tan_x = 0.0f;
+		float tan_y = 0.0f;
+		bool follow_pitch = false;
+		bool On() const { return tan_x > 0.0f && tan_y > 0.0f; }
+	};
+
+	inline float SqueezeFor(float fov_word, const ViewModel& m, const GlassesFit& fit)
+	{
+		VR::DisplayFit::EnterGlassesRoute();
+		if (!fit.On())
+			return 1.0f;
+		DeclaredView v;
+		if (!Frustum(fov_word, m, &v))
+			return std::numeric_limits<float>::quiet_NaN();
+		return std::fmax(1.0f, std::fmax(std::fabs(v.tan_right) / fit.tan_x, std::fabs(v.tan_up) / fit.tan_y));
+	}
+
+	inline void ApplyGlassesFit(Pose* p, const Quat& reference, float gain, float squeeze, float extra_pitch_deg)
+	{
+		VR::DisplayFit::EnterGlassesRoute();
+		if (!(gain > 0.0f) || !std::isfinite(gain))
+			gain = 1.0f;
+		if (!(squeeze > 0.0f) || !std::isfinite(squeeze))
+			squeeze = 1.0f;
+		p->gain = gain;
+		p->squeeze = squeeze;
+		if (gain == 1.0f && squeeze == 1.0f && extra_pitch_deg == 0.0f)
+			return;
+		const auto turn_back = [gain](const Quat& q, float extra) {
+			Euler e = EulerFromMat3(Mat3FromQuat(q));
+			e.yaw /= gain;
+			e.pitch = e.pitch / gain + extra;
+			return QuatFromEuler(e);
+		};
+		const Quat from_reference{-reference.x, -reference.y, -reference.z, reference.w};
+		if (p->has_view)
+		{
+			p->view.orientation = QuatMul(reference, turn_back(QuatMul(from_reference, p->view.orientation), extra_pitch_deg));
+			p->view.tan_left /= squeeze;
+			p->view.tan_right /= squeeze;
+			p->view.tan_up /= squeeze;
+			p->view.tan_down /= squeeze;
+		}
+		if (p->has_orientation_only)
+			p->orientation_only = QuatMul(reference, turn_back(QuatMul(from_reference, p->orientation_only), extra_pitch_deg));
+		if (p->has_head)
+			p->lever = turn_back(p->lever, 0.0f);
+	}
 
 	struct Presented
 	{
@@ -441,11 +505,9 @@ namespace VR::WorldProjection
 		void SetTiming(const Timing& t)
 		{
 			m_timing = t;
-#if !defined(VR_WORLDPROJ_PLANTED_MAXAGE3)
 			const std::uint64_t largest = t.LargestAge();
 			m_machine.SetMaxAge(largest > FrameStampMachine<Pose>::kDefaultMaxAge ? largest :
 			                                                                        FrameStampMachine<Pose>::kDefaultMaxAge);
-#endif
 		}
 		const Timing& GetTiming() const { return m_timing; }
 
@@ -456,17 +518,10 @@ namespace VR::WorldProjection
 				ClosingDraw(frame_fbp, display_fbp);
 				return;
 			}
-#ifndef VR_WORLDPROJ_PLANTED_ANYDRAW
 			if (display_fbp == kNoBuffer || frame_fbp != display_fbp)
 				return;
-#else
-			(void)frame_fbp;
-			(void)display_fbp;
-#endif
-#if !defined(VR_WORLDPROJ_PLANTED_STALEFAR)
 			if (!m_drew_display)
 				m_interval_far = far_shift ? far_shift() : 0.0f;
-#endif
 			m_drew_display = true;
 			if (m_timing.latch_first_draw && m_have_mark && !m_machine.IsLatchOpen())
 				LatchFromRing();
@@ -491,9 +546,6 @@ namespace VR::WorldProjection
 				m_machine.OnClose(display_fbp);
 			}
 			m_drew_display = false;
-#if defined(VR_WORLDPROJ_PLANTED_STALEFAR)
-			m_interval_far = far_shift ? far_shift() : 0.0f;
-#endif
 			m_last_mark = pose.ee_vsync;
 			m_have_mark = true;
 			if (!m_timing.latch_first_draw)
@@ -501,9 +553,7 @@ namespace VR::WorldProjection
 				m_machine.OnLatch(pose, 0, false);
 				return;
 			}
-#if !defined(VR_WORLDPROJ_PLANTED_KEEPLATCH)
 			m_machine.DropLatch();
-#endif
 			m_ring[m_ring_next % kRing] = pose;
 			m_ring_used[m_ring_next % kRing] = true;
 			m_ring_next++;
@@ -520,21 +570,13 @@ namespace VR::WorldProjection
 			out.decision = m_machine.OnPresent(display_fbp);
 			if (out.decision.source != StampSource::None && m_have_mark)
 				out.vsync_age = m_last_mark - out.decision.stamp.pose.ee_vsync;
-#ifndef VR_WORLDPROJ_PLANTED_ANYAGE
 			const bool on_time = m_have_mark && out.decision.source != StampSource::None &&
 				m_timing.AgeDeclared(out.vsync_age);
-#else
-			const bool on_time = true;
-#endif
-#ifndef VR_WORLDPROJ_PLANTED_UNGATED
 			out.declares = out.decision.Declares() && out.decision.stamp.pose.declarable && on_time;
-#else
-			out.declares = out.decision.Declares() && on_time;
-#endif
 			if (out.decision.source != StampSource::None)
 				for (const FarRecord& f : m_far)
 					if (f.latch_seq != 0 && f.latch_seq == out.decision.stamp.latch_seq)
-						out.far_shift_ndc = f.far;
+						out.far_shift_ndc = f.far_shift;
 			return out;
 		}
 
@@ -568,11 +610,7 @@ namespace VR::WorldProjection
 
 		void LatchFromRing()
 		{
-#if defined(VR_WORLDPROJ_PLANTED_NOREADDELAY)
-			const std::uint32_t delay = 0;
-#else
 			const std::uint32_t delay = m_timing.read_to_draw;
-#endif
 			Pose pose;
 			pose.declarable = false;
 			pose.ee_vsync = m_last_mark >= delay ? m_last_mark - delay : 0;
@@ -625,10 +663,6 @@ namespace VR::WorldProjection
 		void ClosingDraw(std::uint32_t frame_fbp, std::uint32_t display_fbp)
 		{
 			RememberDisplay(display_fbp);
-#if defined(VR_WORLDPROJ_PLANTED_SHOWNCLOSE)
-			if (display_fbp == kNoBuffer || frame_fbp != display_fbp)
-				return;
-#endif
 			for (int i = 0; i < m_counted_n; i++)
 			{
 				if (m_counted[i].fbp == frame_fbp)
@@ -674,28 +708,10 @@ namespace VR::WorldProjection
 			m_have_mark = true;
 			const std::uint32_t main = IntervalMain();
 			m_counted_n = 0;
-#if defined(VR_WORLDPROJ_PLANTED_CLOSINGLATE)
-			if (m_pending_main != kNoBuffer)
-				LatchAndClose(pose, m_pending_main);
-			m_pending_main = kNoBuffer;
-#endif
 			if (main != kNoBuffer && main != m_prev_main)
 			{
-#if defined(VR_WORLDPROJ_PLANTED_CLOSINGEARLY)
-				Pose early = m_prev_pose;
-				if (!m_have_prev_pose)
-					early.declarable = false;
-				LatchAndClose(early, main);
-#elif defined(VR_WORLDPROJ_PLANTED_CLOSINGLATE)
-				m_pending_main = main;
-#else
 				LatchAndClose(pose, main);
-#endif
 			}
-#if defined(VR_WORLDPROJ_PLANTED_NOSPILL)
-			else if (main != kNoBuffer)
-				LatchAndClose(pose, main);
-#endif
 			m_prev_main = main;
 			m_prev_pose = pose;
 			m_have_prev_pose = true;
@@ -727,7 +743,7 @@ namespace VR::WorldProjection
 		struct FarRecord
 		{
 			std::uint64_t latch_seq = 0;
-			float far = 0.0f;
+			float far_shift = 0.0f;
 		};
 		float m_interval_far = 0.0f;
 		FarRecord m_far[kRing]{};
@@ -746,55 +762,130 @@ namespace VR::WorldProjection
 		float far_shift_ndc = 0.0f;
 		bool layered = false;
 		bool right_copied_this_visit = false;
-		bool stereo_killed = false;
+		bool held = false;
+		bool held_image_current = false;
+		bool new_frame = true;
+		bool newest_world = false;
 	};
-
-	inline bool DisplayTakesProjection(float display_vfov_deg, const DisplayFit::Fit& fit)
-	{
-#if defined(VR_WORLDPROJ_PLANTED_IDENTITYGUARD)
-		(void)display_vfov_deg;
-		return fit.IsIdentity();
-#else
-		(void)fit;
-		return std::isfinite(display_vfov_deg) && display_vfov_deg >= DisplayFit::kTightVerticalFovDeg;
-#endif
-	}
 
 	inline bool LayerDeclares(const LayerInputs& in)
 	{
-		if (!in.present_declares || in.split || in.projector || !in.chain_released)
+		if (!in.present_declares || in.split || !in.chain_released)
 			return false;
-#if !defined(VR_WORLDPROJ_PLANTED_STALECOPY)
 		if (!in.copied_this_visit)
 			return false;
-#endif
-		return DisplayTakesProjection(in.display_vfov_deg, in.fit);
+		return true;
+	}
+
+	inline bool FeedsScreenChains(bool projector, bool wp_game_side_on)
+	{
+		return !projector || wp_game_side_on;
+	}
+
+	inline bool ProjectorDraws(bool projector, bool wp_declares)
+	{
+		return projector && !wp_declares;
 	}
 
 	inline int LayerEyes(const LayerInputs& in)
 	{
 		const float s = in.far_shift_ndc;
-		return (in.layered && !in.stereo_killed && std::isfinite(s) && s > 0.0f && s < 1.0f) ? 2 : 1;
+		return (in.layered && std::isfinite(s) && s > 0.0f && s < 1.0f) ? 2 : 1;
 	}
 
 	inline bool LayerDeclaresStereo(const LayerInputs& in)
 	{
 		if (!LayerDeclares(in))
 			return false;
-#if !defined(VR_WORLDPROJ_PLANTED_ONEEYE)
 		if (LayerEyes(in) == 2 && !in.right_copied_this_visit)
 			return false;
-#endif
 		return true;
+	}
+
+	struct VisitPlan
+	{
+		bool projector = false;
+		bool wp_on = false;
+		bool declaring = false;
+		bool chains_live = true;
+		bool feeds_chains = true;
+		bool copies_to_ring = false;
+		bool primes_chains = false;
+		bool declares = false;
+		int eyes = 1;
+		bool holds = false;
+		bool screen_allowed = true;
+		bool projector_draws = false;
+	};
+
+	struct VisitFacts
+	{
+		bool present_declares = false;
+		bool split = false;
+		bool chains_primed = false;
+	};
+
+	struct CopyTargets
+	{
+		bool chains = false;
+		bool ring = false;
+	};
+
+	inline CopyTargets PlanCopy(bool projector, bool wp_on, bool declaring, bool chains_primed)
+	{
+		(void)chains_primed;
+		CopyTargets t;
+		if (!projector)
+			t.chains = true;
+		else if (!wp_on)
+			t.ring = true;
+		else if (declaring)
+			t.chains = true;
+		else
+			t.ring = true;
+		return t;
+	}
+
+	inline VisitPlan PlanVisit(bool projector, bool wp_on, const VisitFacts& f = VisitFacts{})
+	{
+		VisitPlan p;
+		p.projector = projector;
+		p.wp_on = wp_on;
+		p.declaring = wp_on && f.present_declares && !f.split;
+		p.chains_live = FeedsScreenChains(projector, wp_on);
+		const CopyTargets t = PlanCopy(projector, wp_on, p.declaring, f.chains_primed);
+		p.feeds_chains = t.chains && p.chains_live;
+		p.copies_to_ring = t.ring;
+		p.primes_chains = projector && wp_on && !p.declaring && !f.chains_primed;
+		p.screen_allowed = !p.declaring;
+		p.projector_draws = ProjectorDraws(projector, !p.screen_allowed);
+		return p;
+	}
+
+	inline void PlanLayer(VisitPlan& p, LayerInputs in)
+	{
+		in.projector = p.projector;
+		p.declares = false;
+		p.holds = false;
+		p.eyes = 1;
+		in.present_declares = p.declaring;
+		in.split = false;
+		if (p.wp_on)
+		{
+			p.eyes = LayerEyes(in);
+			p.declares = LayerDeclaresStereo(in);
+		}
+		bool image_current = in.held_image_current;
+		bool world_shown = p.declaring || (!in.new_frame && in.newest_world);
+		p.holds = world_shown && !p.declares && in.held && image_current && in.newest_world;
+		p.screen_allowed = !world_shown;
+		bool verdict = !p.screen_allowed;
+		p.projector_draws = ProjectorDraws(p.projector, verdict);
 	}
 
 	inline std::uint32_t EyeChain(std::uint32_t view)
 	{
-#if defined(VR_WORLDPROJ_PLANTED_EYESWAP)
-		return 1u - view;
-#else
 		return view;
-#endif
 	}
 
 	struct EyeView
@@ -812,16 +903,8 @@ namespace VR::WorldProjection
 		const Mat3 o = Mat3FromQuat(mono.orientation);
 		for (int e = 0; e < 2; e++)
 		{
-#if defined(VR_WORLDPROJ_PLANTED_SHIFTSIGN)
-			const float nose = (e == 0) ? -1.0f : 1.0f;
-#else
 			const float nose = (e == 0) ? 1.0f : -1.0f;
-#endif
-#if defined(VR_WORLDPROJ_PLANTED_SAMEFOV)
-			const float shift = 0.0f * nose * far_shift_ndc * half;
-#else
 			const float shift = nose * far_shift_ndc * half;
-#endif
 			out[e].view = mono;
 			out[e].view.tan_left = mono.tan_left + shift;
 			out[e].view.tan_right = mono.tan_right + shift;
@@ -843,6 +926,262 @@ namespace VR::WorldProjection
 		return (k > 0.0f && std::isfinite(k) && std::isfinite(ipd_m)) ? ipd_m / k : 0.0f;
 	}
 
+	inline float FovUnionDeg(float l0, float r0, float l1, float r1)
+	{
+		if (!std::isfinite(l0) || !std::isfinite(r0) || !std::isfinite(l1) || !std::isfinite(r1))
+			return 0.0f;
+		const float left = std::fmin(0.0f, std::fmin(l0, l1));
+		const float right = std::fmax(0.0f, std::fmax(r0, r1));
+		const float deg = (right - left) * (180.0f / 3.14159265358979323846f);
+		return (deg > 0.0f && deg < 360.0f) ? deg : 0.0f;
+	}
+
+	inline float LateFovUnionDeg(float known_union_deg, bool glasses_launch, float l0, float r0, float l1, float r1)
+	{
+		if (known_union_deg > 0.0f)
+			return known_union_deg;
+		if (glasses_launch)
+			return known_union_deg;
+		return FovUnionDeg(l0, r0, l1, r1);
+	}
+
+	struct DeclaredLayer
+	{
+		EyeView eye[2]{};
+		std::uint32_t chain[2] = {0u, 0u};
+	};
+
+	class LayerHold;
+	class ChainImage;
+	struct ChainRelease;
+	inline void ChainDestroyed(ChainImage& chain, LayerHold& hold);
+
+	class LayerHold
+	{
+	public:
+		LayerHold() = default;
+		LayerHold(const LayerHold&) = delete;
+		LayerHold& operator=(const LayerHold&) = delete;
+
+		void Declare(const DeclaredLayer& l, const std::uint64_t now[2])
+		{
+			valid = true;
+			layer = l;
+			generation[0] = now[0];
+			generation[1] = now[1];
+		}
+		bool Valid() const { return valid; }
+		const DeclaredLayer& Layer() const { return layer; }
+		bool ImageCurrent(const std::uint64_t now[2]) const
+		{
+			if (!valid)
+				return false;
+			for (int v = 0; v < 2; v++)
+			{
+				const std::uint32_t c = layer.chain[v] & 1u;
+				if (now[c] != generation[c])
+					return false;
+			}
+			return true;
+		}
+
+	private:
+		void Forget() { valid = false; }
+		friend void ChainDestroyed(ChainImage& chain, LayerHold& hold);
+		bool valid = false;
+		DeclaredLayer layer{};
+		std::uint64_t generation[2] = {0u, 0u};
+	};
+
+
+	class PictureMemory;
+	class VisitLanded;
+	inline VisitLanded NoteLanded(PictureMemory& m, LayerHold& hold, const VisitPlan& p, bool ring_published, bool chain_copied);
+	inline void SessionStart(PictureMemory& picture);
+
+	class PictureMemory
+	{
+	public:
+		enum class Kind : std::uint8_t
+		{
+			None,
+			Screen,
+			World,
+		};
+		PictureMemory() = default;
+		PictureMemory(const PictureMemory&) = delete;
+		PictureMemory& operator=(const PictureMemory&) = delete;
+		bool NewestWorld() const { return newest == Kind::World; }
+		bool LandedThisVisit() const { return landed_this_visit; }
+
+	private:
+		void Landed(bool world)
+		{
+			newest = world ? Kind::World : Kind::Screen;
+			landed_this_visit = true;
+		}
+		void Reset()
+		{
+			newest = Kind::None;
+			landed_this_visit = false;
+		}
+		friend VisitLanded NoteLanded(PictureMemory& m, LayerHold& hold, const VisitPlan& p, bool ring_published, bool chain_copied);
+		friend void SessionStart(PictureMemory& picture);
+		Kind newest = Kind::None;
+		bool landed_this_visit = false;
+	};
+
+	class VisitLanded
+	{
+	public:
+		const PictureMemory& Picture() const { return *picture; }
+		const LayerHold& Hold() const { return *hold; }
+
+	private:
+		VisitLanded(const PictureMemory& m, const LayerHold& h)
+			: picture(&m)
+			, hold(&h)
+		{
+		}
+		friend VisitLanded NoteLanded(PictureMemory& m, LayerHold& hold, const VisitPlan& p, bool ring_published, bool chain_copied);
+		const PictureMemory* picture;
+		const LayerHold* hold;
+	};
+
+	inline VisitLanded NoteLanded(PictureMemory& m, LayerHold& hold, const VisitPlan& p, bool ring_published, bool chain_copied)
+	{
+		m.landed_this_visit = false;
+		if (p.projector)
+		{
+			if (ring_published)
+				m.Landed(false);
+			else if (chain_copied && p.declaring)
+				m.Landed(true);
+		}
+		else if (chain_copied)
+			m.Landed(p.declaring);
+		return VisitLanded(m, hold);
+	}
+
+	inline void SessionStart(PictureMemory& picture)
+	{
+		picture.Reset();
+	}
+
+	inline void PlanLayer(VisitPlan& p, LayerInputs in, const LayerHold& hold, const std::uint64_t generation[2],
+		const PictureMemory& picture)
+	{
+		in.held = hold.Valid();
+		in.held_image_current = hold.ImageCurrent(generation);
+		in.new_frame = picture.LandedThisVisit();
+		in.newest_world = picture.NewestWorld();
+		PlanLayer(p, in);
+	}
+
+	class PlannedVisit
+	{
+	public:
+		explicit PlannedVisit(const VisitPlan& p)
+			: plan(p)
+		{
+		}
+		const VisitPlan& Plan() const { return plan; }
+		void Layer(const LayerInputs& in, const std::uint64_t generation[2], const VisitLanded& landed)
+		{
+			PlanLayer(plan, in, landed.Hold(), generation, landed.Picture());
+		}
+
+	private:
+		VisitPlan plan;
+	};
+
+	inline bool AfterRelease(bool release_ok, bool submitted, std::uint64_t& generation)
+	{
+		if (release_ok)
+			generation++;
+		return release_ok && submitted;
+	}
+
+	struct ChainRelease
+	{
+		bool released = false;
+		bool landed = false;
+	};
+
+	template <typename Release>
+	ChainRelease ReleaseChainImage(ChainImage& chain, bool submitted, bool prime, Release&& release);
+
+	class ChainImage
+	{
+	public:
+		ChainImage() = default;
+		ChainImage(const ChainImage&) = delete;
+		ChainImage& operator=(const ChainImage&) = delete;
+		bool EverReleased() const { return ever_released; }
+		bool Unwritten() const { return unwritten; }
+		std::uint64_t Generation() const { return release_gen; }
+		std::uint32_t Primes() const { return primes; }
+
+	private:
+		template <typename Release>
+		friend ChainRelease ReleaseChainImage(ChainImage& chain, bool submitted, bool prime, Release&& release);
+		friend void ChainDestroyed(ChainImage& chain, LayerHold& hold);
+		bool ever_released = false;
+		bool unwritten = false;
+		std::uint64_t release_gen = 0;
+		std::uint32_t primes = 0;
+	};
+
+	template <typename Release>
+	inline ChainRelease ReleaseChainImage(ChainImage& chain, bool submitted, bool prime, Release&& release)
+	{
+		ChainRelease r;
+		r.released = release();
+		r.landed = AfterRelease(r.released, submitted && !prime, chain.release_gen);
+		if (r.released && prime)
+		{
+			chain.ever_released = true;
+			chain.unwritten = true;
+			chain.primes++;
+		}
+		else if (r.landed)
+		{
+			chain.ever_released = true;
+			chain.unwritten = false;
+		}
+		else if (r.released)
+		{
+			chain.unwritten = true;
+		}
+		return r;
+	}
+
+	inline bool ChainShowsAFrame(const ChainImage& chain)
+	{
+		bool unwritten = chain.Unwritten();
+		return chain.EverReleased() && !unwritten;
+	}
+
+	inline void ChainDestroyed(ChainImage& chain, LayerHold& hold)
+	{
+		chain.ever_released = false;
+		chain.unwritten = false;
+		chain.primes = 0;
+		chain.release_gen++;
+		hold.Forget();
+	}
+
+	inline const DeclaredLayer* LayerToSubmit(const VisitPlan& p, const DeclaredLayer& fresh, const LayerHold& hold)
+	{
+		if (p.declares)
+			return &fresh;
+		if (p.holds && hold.Valid())
+		{
+			return &hold.Layer();
+		}
+		return nullptr;
+	}
+
 	struct PatternBar
 	{
 		std::int32_t x0 = 0, x1 = 0, y0 = 0, y1 = 0;
@@ -856,11 +1195,7 @@ namespace VR::WorldProjection
 	{
 		if (w < 16 || h < 16 || !std::isfinite(far_shift_ndc) || far_shift_ndc < 0.0f || far_shift_ndc >= 1.0f)
 			return false;
-#if defined(VR_WORLDPROJ_PLANTED_PATTERNSIGN)
-		const float sign = (layer == 0) ? 1.0f : -1.0f;
-#else
 		const float sign = (layer == 0) ? -1.0f : 1.0f;
-#endif
 		const float ds[kPatternBars] = {far_shift_ndc, 0.5f * far_shift_ndc, 0.0f};
 		const std::int32_t bw = static_cast<std::int32_t>(w / 160 > 2 ? w / 160 : 2);
 		const std::int32_t bh = static_cast<std::int32_t>(h / 6);
@@ -884,9 +1219,6 @@ namespace VR::WorldProjection
 	inline Quat HeadOnAxes(const Quat& head_rel, bool pitch, bool roll)
 	{
 		Euler e = EulerFromMat3(Mat3FromQuat(head_rel));
-#if defined(VR_WORLDPROJ_PLANTED_HEADSIGN)
-		e.yaw = -e.yaw;
-#endif
 		if (!pitch)
 			e.pitch = 0.0f;
 		if (!roll)
@@ -899,8 +1231,44 @@ namespace VR::WorldProjection
 		return p.has_head ? QuatAngleDeg(p.lever, p.head) : -1.0f;
 	}
 
+	struct LimitWatch
+	{
+		bool At(const Pose& p)
+		{
+			VR::DisplayFit::EnterGlassesRoute();
+			const Euler l = EulerFromMat3(Mat3FromQuat(p.lever)), h = EulerFromMat3(Mat3FromQuat(p.head));
+			const bool yaw_ok = m_yaw.Excused(l.yaw, h.yaw), pitch_ok = m_pitch.Excused(l.pitch, h.pitch);
+			return yaw_ok && pitch_ok && (m_yaw.stopped || m_pitch.stopped);
+		}
+
+	private:
+		struct Axis
+		{
+			float lever = 0.0f, head = 0.0f;
+			bool has = false, stopped = false;
+			float stop[2] = {0.0f, 0.0f};
+			bool Excused(float l, float h)
+			{
+				const bool same = has && std::fabs(l - lever) < 0.002f;
+				const bool past = l * h >= 0.0f && std::fabs(h) > std::fabs(l) + kHeadCheckToleranceDeg;
+				float& known = stop[l > 0.0f ? 1 : 0];
+				stopped = past && ((same && (stopped || std::fabs(h - head) > 0.02f)) || (known != 0.0f && std::fabs(l - known) < 0.002f));
+				if (stopped)
+					known = l;
+				lever = l;
+				head = h;
+				has = true;
+				return stopped || std::fabs(l - h) <= kHeadCheckToleranceDeg;
+			}
+		};
+		Axis m_yaw, m_pitch;
+	};
+
 	struct HeadTally
 	{
+		std::uint32_t at_limit = 0;
+		LimitWatch limit{};
+		bool fitted = false;
 		std::uint32_t checked = 0;
 		std::uint32_t within = 0;
 		float worst = 0.0f;
@@ -909,12 +1277,40 @@ namespace VR::WorldProjection
 			const float r = HeadResidualDeg(p);
 			if (r < 0.0f)
 				return;
+			if (p.squeeze != 1.0f && AtLimit(p))
+			{
+				at_limit++;
+				return;
+			}
 			checked++;
 			if (r <= kHeadCheckToleranceDeg)
 				within++;
 			worst = std::fmax(worst, r);
 		}
-		void Reset() { *this = HeadTally{}; }
+		void Reset()
+		{
+			if (fitted)
+			{
+				ResetOnGlasses();
+				return;
+			}
+			*this = HeadTally{};
+		}
+
+	private:
+		bool AtLimit(const Pose& p)
+		{
+			fitted = true;
+			return limit.At(p);
+		}
+		void ResetOnGlasses()
+		{
+			VR::DisplayFit::EnterGlassesRoute();
+			const LimitWatch keep = limit;
+			*this = HeadTally{};
+			limit = keep;
+			fitted = true;
+		}
 	};
 
 	struct Source
@@ -925,6 +1321,7 @@ namespace VR::WorldProjection
 			Matrix = 1,
 			Hook = 2,
 			LookAt = 3,
+			HookAim = 4,
 		};
 		enum class Body : std::uint8_t
 		{
@@ -939,6 +1336,7 @@ namespace VR::WorldProjection
 		std::uint32_t pitch_address = 0;
 		bool has_fov_readback = false;
 		std::uint32_t fov_readback = 0;
+		bool fov_readback_relative = false;
 		Body yaw_body = Body::Anchored;
 		std::uint32_t yaw_op = 0;
 		Body pitch_body = Body::Latched;
@@ -959,6 +1357,10 @@ namespace VR::WorldProjection
 		Basis basis{};
 		HookBody hook_body = HookBody::Pre;
 		std::uint32_t visit_max_age = 4;
+		bool hold_configured = false;
+		std::uint32_t hold_frames = 0;
+		std::uint32_t hold_enter = 1;
+		bool unmeasured = false;
 
 		Timing StampTiming() const
 		{
@@ -975,6 +1377,8 @@ namespace VR::WorldProjection
 		}
 	};
 
+	struct AimVisit;
+
 	class EeSources
 	{
 	public:
@@ -984,9 +1388,23 @@ namespace VR::WorldProjection
 		virtual bool AnchoredBase(std::uint32_t op, float* base) = 0;
 		virtual bool Reference(Quat* orientation, float position[3]) = 0;
 		virtual bool Head(Quat* head_rel) = 0;
+		virtual float HeadGain() { return 1.0f; }
+		virtual GlassesFit Fit() { return {}; }
+		virtual void GlassesRouteOff() {}
 		virtual bool LastVisit(Visit* visit)
 		{
 			(void)visit;
+			return false;
+		}
+		virtual bool LastAimVisit(AimVisit* visit)
+		{
+			(void)visit;
+			return false;
+		}
+		virtual bool PublishedAim(float* yaw_deg, float* pitch_deg)
+		{
+			(void)yaw_deg;
+			(void)pitch_deg;
 			return false;
 		}
 		virtual bool Base(std::uint32_t* base)
@@ -1017,13 +1435,73 @@ namespace VR::WorldProjection
 		const float h = std::sqrt(dx * dx + dz * dz);
 		if (!std::isfinite(h) || !std::isfinite(dy) || (h == 0.0f && dy == 0.0f))
 			return false;
-#if defined(VR_WORLDPROJ_PLANTED_LOOKATSWAP)
-		*yaw_deg = std::atan2(dz, dx) * kDeg;
-#else
 		*yaw_deg = std::atan2(dx, dz) * kDeg;
-#endif
 		*pitch_deg = std::atan2(dy, h) * kDeg;
 		return true;
+	}
+
+	struct AimVisit
+	{
+		std::uint64_t seq = 0;
+		float yaw_deg = 0.0f;
+		float pitch_deg = 0.0f;
+		float e0_deg = 0.0f;
+		float e1_deg = 0.0f;
+		bool acted = false;
+		std::uint32_t visits = 1;
+		float e0_spread_deg = 0.0f;
+	};
+
+	inline constexpr float kAimE0SpreadDeg = 0.05f;
+
+	struct AimRead
+	{
+		bool has_visit = false;
+		AimVisit visit{};
+		std::uint32_t visit_vsync = 0;
+		bool before_recenter = false;
+	};
+
+	inline Pose ReadAimPose(const Source& src, EeSources& in, std::uint32_t seq, const AimRead& ar, const Quat* head)
+	{
+		Pose pose;
+		pose.ee_vsync = seq;
+		if (src.has_fov_readback)
+			pose.fov_word = in.F32(src.fov_readback).value_or(std::numeric_limits<float>::quiet_NaN());
+		if (!ar.has_visit)
+			return pose;
+		pose.visit_vsync = ar.visit_vsync;
+		float yaw = ar.visit.yaw_deg, e1 = ar.visit.e1_deg;
+		const float e0 = ar.visit.e0_deg;
+		const float pitch = e1, pitch_rest = e0;
+		pose.yaw_deg = yaw;
+		pose.pitch_deg = pitch;
+		pose.yaw_rest = 0.0f;
+		pose.pitch_rest = pitch_rest;
+		Quat ref_q;
+		float ref_p[3] = {0.0f, 0.0f, 0.0f};
+		if (src.has_view && in.Reference(&ref_q, ref_p) &&
+			Declare(yaw, pitch, 0.0f, pitch_rest, pose.fov_word, src.model, ref_q, &pose.view))
+		{
+			pose.has_view = true;
+			pose.position[0] = ref_p[0];
+			pose.position[1] = ref_p[1];
+			pose.position[2] = ref_p[2];
+		}
+		if (head && ar.visit.acted)
+		{
+			constexpr float kRad = 3.14159265358979f / 180.0f;
+			const float ly = src.model.yaw_sign * ar.visit.yaw_deg;
+			const float lp = src.has_pitch ? src.model.pitch_sign * ar.visit.pitch_deg : 0.0f;
+			pose.lever = QuatMul(QuatAboutY(ly * kRad), QuatAboutX(lp * kRad));
+			pose.head = HeadOnAxes(*head, src.has_pitch, false);
+			pose.has_head = true;
+		}
+		const bool fresh = seq >= ar.visit_vsync && seq - ar.visit_vsync <= src.visit_max_age;
+		const bool one_camera = ar.visit.visits <= 1 || ar.visit.e0_spread_deg <= kAimE0SpreadDeg;
+		pose.declarable = fresh && !ar.before_recenter && ar.visit.acted && one_camera && !src.unmeasured &&
+			pose.has_view && in.GatesPass();
+		return pose;
 	}
 
 	struct HookRead
@@ -1039,9 +1517,20 @@ namespace VR::WorldProjection
 		Pose pose;
 		pose.ee_vsync = seq;
 		pose.matrix = true;
+		if (src.has_fov_readback && !src.fov_readback_relative)
+			pose.fov_word = in.F32(src.fov_readback).value_or(std::numeric_limits<float>::quiet_NaN());
 		if (!hr.has_visit)
 			return pose;
 		pose.visit_vsync = hr.visit_vsync;
+		const bool fresh_visit = seq >= hr.visit_vsync && seq - hr.visit_vsync <= src.visit_max_age;
+		Mat3 lever;
+		for (int i = 0; i < 9; i++)
+			lever.m[i] = hr.visit.lever[i];
+		bool lever_ok = true;
+		if (hr.visit.has_lever && !src.roll_declared && IsRotation(lever))
+			lever_ok = std::fabs(EulerFromMat3(lever).roll) <= kRollOffToleranceDeg;
+		pose.rolled = !lever_ok;
+		const bool why_counts = fresh_visit && !hr.before_recenter && lever_ok;
 		float rows[9];
 		bool ok = hr.visit.base != 0;
 		for (int r = 0; r < 3 && ok; r++)
@@ -1053,37 +1542,45 @@ namespace VR::WorldProjection
 				rows[r * 3 + c] = v.value_or(0.0f);
 			}
 		if (!ok)
+		{
+			if (why_counts)
+				pose.no_view = static_cast<std::uint8_t>(NoViewWhy::Camera);
 			return pose;
+		}
 		const Mat3 pre = CameraFromRows(hr.visit.pre, src.basis);
 		const Mat3 drawn = CameraFromRows(rows, src.basis);
-		Mat3 lever;
-		for (int i = 0; i < 9; i++)
-			lever.m[i] = hr.visit.lever[i];
 		Mat3 rel;
-		if (!HookRotation(pre, drawn, hr.visit.has_lever ? &lever : nullptr, src.hook_body, &rel))
+		if (!HookRotation(pre, drawn, hr.visit.has_lever ? &lever : nullptr, src.hook_body, &rel, &pose.rest_k))
+		{
+			if (why_counts)
+				pose.no_view = static_cast<std::uint8_t>(NoViewWhy::Rotation);
 			return pose;
+		}
 		const bool fresh = seq >= hr.visit_vsync && seq - hr.visit_vsync <= src.visit_max_age;
-#if defined(VR_WORLDPROJ_PLANTED_HOOKRECENTER)
-		const bool after_recenter = true;
-#else
 		const bool after_recenter = !hr.before_recenter;
-#endif
-		bool lever_ok = true;
-		if (hr.visit.has_lever && !src.roll_declared && IsRotation(lever))
-			lever_ok = std::fabs(EulerFromMat3(lever).roll) <= kRollOffToleranceDeg;
 		Quat ref_q;
 		float ref_p[3] = {0.0f, 0.0f, 0.0f};
 		const Euler e = EulerFromMat3(rel);
 		pose.yaw_deg = e.yaw;
 		pose.pitch_deg = e.pitch;
 		pose.roll_deg = e.roll;
-		if (src.has_view && in.Reference(&ref_q, ref_p) && Frustum(pose.fov_word, src.model, &pose.view))
+		const bool ref_ok = src.has_view && in.Reference(&ref_q, ref_p);
+		if (ref_ok && Frustum(pose.fov_word, src.model, &pose.view))
 		{
 			pose.view.orientation = QuatMul(ref_q, QuatFromMat3(rel));
 			pose.has_view = true;
 			pose.position[0] = ref_p[0];
 			pose.position[1] = ref_p[1];
 			pose.position[2] = ref_p[2];
+		}
+		else if (why_counts)
+		{
+			pose.no_view = static_cast<std::uint8_t>(ref_ok ? NoViewWhy::Frustum : NoViewWhy::Reference);
+			if (ref_ok)
+			{
+				pose.orientation_only = QuatMul(ref_q, QuatFromMat3(rel));
+				pose.has_orientation_only = true;
+			}
 		}
 		if (head && hr.visit.has_lever && IsRotation(lever))
 		{
@@ -1100,7 +1597,7 @@ namespace VR::WorldProjection
 	{
 		Pose pose;
 		pose.ee_vsync = seq;
-		if (src.has_fov_readback)
+		if (src.has_fov_readback && !src.fov_readback_relative)
 			pose.fov_word = in.F32(src.fov_readback).value_or(std::numeric_limits<float>::quiet_NaN());
 		Quat ref_q;
 		float ref_p[3] = {0.0f, 0.0f, 0.0f};
@@ -1144,6 +1641,8 @@ namespace VR::WorldProjection
 				std::uint32_t base = 0;
 				float p[6];
 				read_ok = in.Base(&base) && base != 0;
+				if (read_ok && src.has_fov_readback && src.fov_readback_relative)
+					pose.fov_word = in.F32(base + src.fov_readback).value_or(std::numeric_limits<float>::quiet_NaN());
 				for (int i = 0; i < 6 && read_ok; i++)
 				{
 					const std::uint32_t off = (i < 3 ? src.look_eye_offset : src.look_target_offset) + static_cast<std::uint32_t>((i % 3) * 4);
@@ -1230,10 +1729,8 @@ namespace VR::WorldProjection
 
 		void RendererSwitch()
 		{
-#if !defined(VR_WORLDPROJ_PLANTED_NOSWITCH)
 			m_stamps.Invalidate(XrFrameOnInvalidate::Drop);
 			m_last = Presented{};
-#endif
 		}
 
 		std::function<std::uint32_t()> display_fbp;
@@ -1262,6 +1759,129 @@ namespace VR::WorldProjection
 		Presented m_last{};
 	};
 
+	struct DeclareHold
+	{
+		static constexpr std::uint32_t kWindow = 300;
+		bool configured = false;
+		std::uint32_t frames = 0;
+		std::uint32_t enter = 1;
+
+		void Configure(bool on, std::uint32_t h, std::uint32_t k)
+		{
+			if (on == configured && h == frames && k == enter)
+				return;
+			configured = on;
+			frames = h;
+			enter = k < 1 ? 1 : k;
+			Forget();
+			Restart();
+			m_have_prev = false;
+		}
+		void Forget()
+		{
+			m_showing = false;
+			m_have_last = false;
+			m_bad = 0;
+			m_good = 0;
+		}
+
+		Pose Step(const Pose& raw, bool gates, bool refused)
+		{
+			Pose out = raw;
+			if (!configured)
+				return out;
+			reads++;
+			if (!raw.declarable)
+			{
+				if (!gates)
+					not_gates++;
+				else if (refused)
+					not_refused++;
+				else if (raw.no_view != 0 && raw.no_view < static_cast<std::uint8_t>(NoViewWhy::Count))
+					no_view[raw.no_view]++;
+				else if (raw.rolled)
+					not_rolled++;
+				else
+					not_visit++;
+			}
+			else
+				raw_declarable++;
+			if (!gates || refused)
+			{
+				Forget();
+				out.declarable = false;
+			}
+			else if (raw.declarable)
+			{
+				m_bad = 0;
+				m_good++;
+				m_last = raw;
+				m_have_last = true;
+				if (!m_showing && m_good >= enter)
+					m_showing = true;
+				out.declarable = m_showing;
+				if (!m_showing)
+					waited++;
+			}
+			else
+			{
+				m_good = 0;
+				const bool may_hold = raw.no_view != 0 && !raw.rolled;
+				if (m_showing && m_have_last && m_bad < frames && may_hold)
+				{
+					m_bad++;
+					out.declarable = true;
+					out.held = true;
+					out.has_view = true;
+					out.view = m_last.view;
+					if (raw.has_orientation_only)
+						out.view.orientation = raw.orientation_only;
+					for (int i = 0; i < 3; i++)
+						out.position[i] = m_last.position[i];
+					out.has_head = false;
+					held++;
+				}
+				else
+				{
+					if (m_showing)
+						dropped++;
+					m_showing = false;
+					m_bad = 0;
+				}
+			}
+			if (m_have_prev && out.declarable != m_prev_out)
+				flips++;
+			if (m_have_prev && raw.declarable != m_prev_raw)
+				raw_flips++;
+			m_prev_out = out.declarable;
+			m_prev_raw = raw.declarable;
+			m_have_prev = true;
+			if (out.declarable)
+				declared++;
+			return out;
+		}
+
+		bool Full() const { return reads >= kWindow; }
+		void Restart()
+		{
+			reads = declared = flips = raw_flips = held = dropped = waited = 0;
+			raw_declarable = not_gates = not_refused = not_rolled = not_visit = 0;
+			for (std::uint32_t& n : no_view)
+				n = 0;
+		}
+
+		std::uint32_t reads = 0, declared = 0, flips = 0, raw_flips = 0, held = 0, dropped = 0, waited = 0;
+		std::uint32_t no_view[static_cast<int>(NoViewWhy::Count)] = {};
+		std::uint32_t raw_declarable = 0, not_gates = 0, not_refused = 0, not_rolled = 0, not_visit = 0;
+
+	private:
+		bool m_showing = false;
+		bool m_have_last = false;
+		Pose m_last{};
+		std::uint32_t m_bad = 0, m_good = 0;
+		bool m_prev_out = false, m_prev_raw = false, m_have_prev = false;
+	};
+
 	class EeSide
 	{
 	public:
@@ -1276,6 +1896,10 @@ namespace VR::WorldProjection
 			m_heads[seq % kHeadRing] = head;
 			m_head_ok[seq % kHeadRing] = has_head;
 			m_head_seq[seq % kHeadRing] = seq;
+			const GlassesFit fit = in.Fit();
+			const bool glasses = fit.On();
+			if (glasses || m_glasses.on)
+				GlassesVsync(fit, seq, in);
 
 			const bool want = (src != nullptr) && wanted;
 			if (want != m_enabled)
@@ -1286,7 +1910,12 @@ namespace VR::WorldProjection
 				post([want, timing](GsSide& gs) { gs.SetActive(want, timing); });
 			}
 			if (!want)
+			{
+				if (m_glasses.on)
+					m_glasses.squeeze = 1.0f;
+				m_hold.Forget();
 				return std::nullopt;
+			}
 
 			Quat ref_q;
 			float ref_p[3];
@@ -1322,6 +1951,22 @@ namespace VR::WorldProjection
 				hr.before_recenter = m_visit_vsync == 0 || m_visit_vsync - 1 < m_last_recenter;
 				pose = ReadHookPose(*src, in, seq, hr, m_visit_vsync > 0 ? head_at(m_visit_vsync - 1) : nullptr);
 			}
+			else if (src->drawn == Source::Drawn::HookAim)
+			{
+				AimVisit a;
+				if (in.LastAimVisit(&a) && (!m_have_aim || a.seq != m_aim.seq) && VisitAfterLoad(a.seq))
+				{
+					m_aim = a;
+					m_aim_vsync = seq;
+					m_have_aim = true;
+				}
+				AimRead ar;
+				ar.has_visit = m_have_aim;
+				ar.visit = m_aim;
+				ar.visit_vsync = m_aim_vsync;
+				ar.before_recenter = m_aim_vsync == 0 || m_aim_vsync - 1 < m_last_recenter;
+				pose = ReadAimPose(*src, in, seq, ar, m_aim_vsync > 0 ? head_at(m_aim_vsync - 1) : nullptr);
+			}
 			else
 			{
 				OwnTotals now;
@@ -1332,15 +1977,13 @@ namespace VR::WorldProjection
 				m_own[seq % kHeadRing] = now;
 				m_own_seq[seq % kHeadRing] = seq;
 				m_own_ok[seq % kHeadRing] = true;
-#if defined(VR_WORLDPROJ_PLANTED_OWNNOW)
-				const std::uint32_t w = seq;
-#else
 				const std::uint32_t w = seq - src->write_to_read;
-#endif
 				const OwnTotals* own = (seq >= src->write_to_read && m_own_ok[w % kHeadRing] && m_own_seq[w % kHeadRing] == w) ?
 					&m_own[w % kHeadRing] : nullptr;
 				pose = ReadPose(*src, in, seq, seq >= src->write_to_read ? head_at(seq - src->write_to_read) : nullptr, own);
 			}
+			if (glasses)
+				GlassesRead(&pose, *src, fit, seq);
 			bool rebased = false;
 			if (pose.yaw_anchored)
 			{
@@ -1354,27 +1997,29 @@ namespace VR::WorldProjection
 				m_pitch_rest = pose.pitch_rest;
 				m_have_pitch_rest = true;
 			}
-#if defined(VR_WORLDPROJ_PLANTED_NOREBASE)
-			rebased = false;
-#endif
 			if (recentered || rebased)
 			{
-#if defined(VR_WORLDPROJ_PLANTED_ONEREAD)
-				m_refuse_reads = 1;
-#else
 				m_refuse_reads = src->write_to_read > 1 ? src->write_to_read : 1;
-#endif
 			}
-#if !defined(VR_WORLDPROJ_PLANTED_RECENTERREAD)
+			bool refused_now = recentered || rebased;
 			if (m_refuse_reads > 0)
 			{
 				pose.declarable = false;
 				m_refuse_reads--;
+				refused_now = true;
 			}
-#endif
+			m_hold.Configure(src->hold_configured, src->hold_frames, src->hold_enter);
+			if (m_hold.configured)
+			{
+				const Pose shown = m_hold.Step(pose, in.GatesPass(), refused_now);
+				post([shown](GsSide& gs) { gs.Mark(shown); });
+				return pose;
+			}
 			post([pose](GsSide& gs) { gs.Mark(pose); });
 			return pose;
 		}
+
+		DeclareHold& Hold() { return m_hold; }
 
 		void Skip() { m_seq++; }
 
@@ -1382,17 +2027,24 @@ namespace VR::WorldProjection
 		{
 			if (m_enabled)
 				post([](GsSide& gs) { gs.Invalidate(true); });
-#if !defined(VR_WORLDPROJ_PLANTED_LOADKEEPSVISIT)
 			if (m_have_visit && m_visit.seq > m_load_floor)
 				m_load_floor = m_visit.seq;
 			m_load_pending = true;
 			m_have_visit = false;
 			m_visit = Visit{};
 			m_visit_vsync = 0;
-#endif
+			if (m_have_aim && m_aim.seq > m_load_floor)
+				m_load_floor = m_aim.seq;
+			m_have_aim = false;
+			m_aim = AimVisit{};
+			m_aim_vsync = 0;
 			for (bool& ok : m_own_ok)
 				ok = false;
+			m_hold.Forget();
 		}
+
+		float Squeeze() const { return m_glasses.squeeze; }
+		bool GlassesRoute() const { return m_glasses.on; }
 
 		bool Enabled() const { return m_enabled; }
 		std::uint32_t Toggles() const { return m_toggles; }
@@ -1407,6 +2059,7 @@ namespace VR::WorldProjection
 		std::uint32_t m_toggles = 0;
 		Quat m_ref{0.0f, 0.0f, 0.0f, 1.0f};
 		std::uint32_t m_refuse_reads = 0;
+		DeclareHold m_hold{};
 		bool VisitAfterLoad(std::uint64_t seq)
 		{
 			if (m_load_pending)
@@ -1425,8 +2078,61 @@ namespace VR::WorldProjection
 		Visit m_visit{};
 		std::uint32_t m_visit_vsync = 0;
 		bool m_have_visit = false;
+		AimVisit m_aim{};
+		std::uint32_t m_aim_vsync = 0;
+		bool m_have_aim = false;
 		float m_yaw_rest = 0.0f, m_pitch_rest = 0.0f;
 		bool m_have_yaw_rest = false, m_have_pitch_rest = false;
+		struct Glasses
+		{
+			bool on = false;
+			float squeeze = 1.0f;
+			float gain[kHeadRing]{};
+			std::uint32_t gain_seq[kHeadRing]{};
+			bool gain_ok[kHeadRing]{};
+		};
+		Glasses m_glasses;
+
+		void GlassesVsync(const GlassesFit& fit, std::uint32_t seq, EeSources& in)
+		{
+			VR::DisplayFit::EnterGlassesRoute();
+			if (!fit.On())
+			{
+				m_glasses = Glasses{};
+				in.GlassesRouteOff();
+				return;
+			}
+			m_glasses.on = true;
+			m_glasses.gain[seq % kHeadRing] = in.HeadGain();
+			m_glasses.gain_seq[seq % kHeadRing] = seq;
+			m_glasses.gain_ok[seq % kHeadRing] = true;
+		}
+
+		std::uint32_t GlassesWritten(const Source& src, std::uint32_t seq) const
+		{
+			if (src.drawn == Source::Drawn::Hook)
+				return m_visit_vsync > 0 ? m_visit_vsync - 1 : seq;
+			if (src.drawn == Source::Drawn::HookAim)
+				return m_aim_vsync > 0 ? m_aim_vsync - 1 : seq;
+			return seq >= src.write_to_read ? seq - src.write_to_read : seq;
+		}
+
+		void GlassesRead(Pose* pose, const Source& src, const GlassesFit& fit, std::uint32_t seq)
+		{
+			VR::DisplayFit::EnterGlassesRoute();
+			const std::uint32_t written = GlassesWritten(src, seq), slot = written % kHeadRing;
+			const float squeeze = SqueezeFor(pose->fov_word, src.model, fit);
+			if (std::isfinite(squeeze))
+				m_glasses.squeeze = squeeze;
+			const bool known = m_head_seq[slot] == written && m_head_ok[slot];
+			const float gain = (m_glasses.gain_ok[slot] && m_glasses.gain_seq[slot] == written) ? m_glasses.gain[slot] : 1.0f;
+			const bool turns_pitch = src.drawn == Source::Drawn::Hook || src.drawn == Source::Drawn::Matrix ||
+				(src.has_pitch && (src.drawn == Source::Drawn::HookAim || src.pitch_body != Source::Body::Latched));
+			const float follow = (fit.On() && fit.follow_pitch && !turns_pitch && known) ?
+				EulerFromMat3(Mat3FromQuat(m_heads[slot])).pitch : 0.0f;
+			ApplyGlassesFit(pose, m_ref, gain, m_glasses.squeeze, follow);
+		}
+
 		Quat m_heads[kHeadRing]{};
 		bool m_head_ok[kHeadRing]{};
 		std::uint32_t m_head_seq[kHeadRing]{};

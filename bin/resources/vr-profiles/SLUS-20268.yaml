@@ -1,20 +1,28 @@
 # SPDX-FileCopyrightText: 2026 Patrick Carey
 # SPDX-License-Identifier: CC-BY-NC-4.0
-# PenguinScreen2 shipped profile — generated, data only.
+# PenguinScreen2 shipped profile: generated, data only.
 # Copyright (c) 2026 Patrick Carey. Licensed CC BY-NC 4.0 (non-commercial
 # use/share/adapt with attribution); COMMERCIAL RIGHTS RESERVED. This is
-# DATA, not part of the GPL emulator — see LICENSE.md in this folder.
+# DATA, not part of the GPL emulator; see LICENSE.md in this folder.
 # To customize: COPY this file into your user profiles folder and edit
-# the copy — a user file for the same serial overrides this one at
+# the copy. A user file for the same serial overrides this one at
 # launch. Do not edit here (read-only in flatpak installs).
 
 SLUS-20268:
   name: "Star Wars: Racer Revenge"
   crcs: [0xA7F6E4C8]
   tier: stereo
+  tiers: [immersive, stereo]
   stereo:
-    separation: 0.02
-    convergence: 10.0
+    separation: 0.015
+    convergence: 0.96
+    map: bands
+    splits: [4.00986, 16.749, 69.9594]
+    bands:
+      - { conv: 0.96,    sep: 0.00493038 }
+      - { conv: 4.00986, sep: 0.00493038 }
+      - { conv: 16.749,  sep: 0.00493038 }
+      - { conv: 69.9594, sep: 0.00375 }
   camera:
     base:
       pointer: 0x0043372C
@@ -30,10 +38,13 @@ SLUS-20268:
     - device: TwinThrottles
       id: pod
       placement: { side: 0.25, height: -0.35, forward: 0.30 }
-      params: { sweep: 60, armLength: 0.20, grabRadius: 0.05, grabLength: 0.12, grabMode: toggle, breakAway: 0.25,
+      params: { sweep: 60, armLength: 0.12, grabRadius: 0.10, grabLength: 0.16, grabMode: toggle, breakAway: 0.45,
                 release: latch, power: sum, engage: 0.25,
-                steerFullLock: 1.0, steerDeadband: 0.05, steerCurve: 1.0, steerSign: 1,
-                outputFloor: 0.30 }
+                steerFullLock: 1.6, steerDeadband: 0.15, steerCurve: 1.0, steerSign: 1,
+                outputFloor: 0.30, gripAxis: lateral, gripRoll: 20,
+                endStopRumble: { at: 0.98, amp: 0.6, periodMs: 60 } }
+      modelLeft: vr-assets/controls/pod-throttle-v1/pod-throttle-v1_left.glb
+      modelRight: vr-assets/controls/pod-throttle-v1/pod-throttle-v1_right.glb
       when: [ { address: 0x0043372C, notEquals: 0x0, width: 4 } ]
       bind: { Power: Cross, Steer: LeftStickX }
   hands: glove-v1.1

@@ -18,9 +18,6 @@ namespace VR::RendererRule
 
 	inline Choice ForSession(GSRendererType requested, bool wants_vr, bool vulkan_built)
 	{
-#ifdef VR_RENDERER_RULE_PLANTED_NONE
-		return Choice{requested};
-#endif
 		if (!wants_vr)
 			return Choice{requested};
 		switch (requested)

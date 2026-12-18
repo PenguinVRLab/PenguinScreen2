@@ -60,6 +60,11 @@ namespace VR::SpatialControls
 				return false;
 			return (g.grab_mode == GrabMode::Toggle) ? r.grip_edge : (h.squeeze > g.grab_on);
 		}
+		void RecordReach(const std::array<Reach, 2>& reach, GripEdges& st)
+		{
+			for (size_t i = 0; i < 2; ++i)
+				st.in_reach[i] = reach[i].in_reach;
+		}
 		bool ReleaseRequested(const GrabParams& g, const HandInput& h, const Reach& r, bool* broke)
 		{
 			*broke = false;
@@ -71,6 +76,15 @@ namespace VR::SpatialControls
 				return true;
 			}
 			return (g.grab_mode == GrabMode::Toggle) ? r.grip_edge : (h.squeeze < g.grab_off);
+		}
+
+		Vec3 LateralAxisLocal(float roll_deg, float th)
+		{
+			if (!(std::isfinite(roll_deg) && roll_deg != 0.0f))
+				return Vec3{0.0f, 0.0f, 1.0f};
+			const float r = roll_deg * kDegToRad;
+			const float s = std::sin(r);
+			return Vec3{s * std::sin(th), s * std::cos(th), std::cos(r)};
 		}
 	}
 
@@ -273,6 +287,7 @@ namespace VR::SpatialControls
 			reach[i].distance = GripDistance(h.position, knob, grip_axis, grab.grab_length);
 			reach[i].in_reach = reach[i].distance <= grab.grab_radius;
 		}
+		RecordReach(reach, st.grip);
 
 		Rail r;
 		r.lo = p.one_way ? 0.0f : -1.0f;
@@ -304,7 +319,10 @@ namespace VR::SpatialControls
 			{
 				const float th = std::clamp(st.axis.value, -1.0f, 1.0f) * half_lock;
 				const Vec3 tip{std::sin(th) * p.rim_radius, std::cos(th) * p.rim_radius, 0.0f};
-				const Vec3 axis = p.tip_upright ? Vec3{0.0f, 1.0f, 0.0f} : Vec3{std::sin(th), std::cos(th), 0.0f};
+				const bool lateral = p.tip_lateral;
+				const Vec3 axis = p.tip_upright ? Vec3{0.0f, 1.0f, 0.0f} :
+								  lateral         ? LateralAxisLocal(p.tip_roll_deg, th) :
+													Vec3{std::sin(th), std::cos(th), 0.0f};
 				reach[i].distance = GripDistance(local[i], tip, axis, grab.grab_length);
 				reach[i].in_reach = reach[i].distance <= grab.grab_radius;
 			}
@@ -320,6 +338,7 @@ namespace VR::SpatialControls
 			st.cont_valid[i] = true;
 			reach[i].raw = st.cont_angle[i] / half_lock;
 		}
+		RecordReach(reach, st.grip);
 
 		if (p.two_hand && st.axis.Held())
 		{
@@ -400,8 +419,69 @@ namespace VR::SpatialControls
 		}
 		Vec3 LeverAxisLocal(const LeverParams& p, float th)
 		{
-			return p.upright ? Vec3{0.0f, 1.0f, 0.0f} : Vec3{std::sin(th), std::cos(th), 0.0f};
+			switch (EffectiveGripAxis(p))
+			{
+				case GripAxis::Upright: return Vec3{0.0f, 1.0f, 0.0f};
+				case GripAxis::Lateral: return LateralAxisLocal(p.grip_roll_deg, th);
+				case GripAxis::Arm:
+				default: return Vec3{std::sin(th), std::cos(th), 0.0f};
+			}
 		}
+		bool EqualsNoCaseSC(std::string_view a, std::string_view b)
+		{
+			if (a.size() != b.size())
+				return false;
+			for (size_t i = 0; i < a.size(); i++)
+			{
+				const char x = (a[i] >= 'A' && a[i] <= 'Z') ? static_cast<char>(a[i] - 'A' + 'a') : a[i];
+				const char y = (b[i] >= 'A' && b[i] <= 'Z') ? static_cast<char>(b[i] - 'A' + 'a') : b[i];
+				if (x != y)
+					return false;
+			}
+			return true;
+		}
+	}
+
+	const char* GripAxisName(GripAxis g)
+	{
+		switch (g)
+		{
+			case GripAxis::Upright: return "upright";
+			case GripAxis::Lateral: return "lateral";
+			case GripAxis::Arm:
+			default: return "arm";
+		}
+	}
+
+	bool ParseGripAxis(std::string_view text, GripAxis* out)
+	{
+		if (EqualsNoCaseSC(text, "arm"))
+			*out = GripAxis::Arm;
+		else if (EqualsNoCaseSC(text, "upright"))
+			*out = GripAxis::Upright;
+		else if (EqualsNoCaseSC(text, "lateral"))
+			*out = GripAxis::Lateral;
+		else
+			return false;
+		return true;
+	}
+
+	GripAxis EffectiveGripAxis(const LeverParams& p)
+	{
+		return p.upright ? GripAxis::Upright : p.grip_axis;
+	}
+
+	LeverParams LeverForSide(const LeverParams& p, int side)
+	{
+		LeverParams q = p;
+		if (side == 1 && q.grip_roll_deg != 0.0f)
+			q.grip_roll_deg = -q.grip_roll_deg;
+		return q;
+	}
+
+	float LeverAngle(const LeverParams& p, float value)
+	{
+		return std::clamp(Finite(value), -1.0f, 1.0f) * LeverHalfSweep(p);
 	}
 
 	Frame LeverArmFrame(const Frame& control, const LeverParams& p)
@@ -431,7 +511,9 @@ namespace VR::SpatialControls
 		rp.lock_to_lock_deg = std::max(p.sweep_deg, 2.0f);
 		rp.rim_radius = LeverArmLength(p);
 		rp.grip = RotaryGrip::Tip;
-		rp.tip_upright = p.upright;
+		rp.tip_upright = p.upright || p.grip_axis == GripAxis::Upright;
+		rp.tip_lateral = EffectiveGripAxis(p) == GripAxis::Lateral;
+		rp.tip_roll_deg = p.grip_roll_deg;
 		rp.two_hand = false;
 		rp.one_way = p.one_way;
 		rp.detents = p.detents;
@@ -466,6 +548,7 @@ namespace VR::SpatialControls
 			rx[i].distance = ry[i].distance = GripDistance(h.position, knob, up, grab.grab_length);
 			rx[i].in_reach = ry[i].in_reach = rx[i].distance <= grab.grab_radius;
 		}
+		RecordReach(rx, st.grip);
 
 		const int was = st.x.hand;
 		Rail r;
@@ -567,6 +650,7 @@ namespace VR::SpatialControls
 			reach[i].distance = GripDistance(hands.hand[i].position, knob, grip_axis, grab.grab_length);
 			reach[i].in_reach = reach[i].distance <= grab.grab_radius;
 		}
+		RecordReach(reach, st.grip);
 
 		if (st.hand >= 0)
 		{
@@ -796,12 +880,12 @@ namespace VR::SpatialControls
 		Hands for_left = hands;
 		if (st.right.axis.Held())
 			for_left.hand[st.right.axis.hand].valid = false;
-		StepLever(LeverFrame(frame, p, 0), p.lever, p.grab, for_left, dt, st.left);
+		StepLever(LeverFrame(frame, p, 0), LeverForSide(p.lever, 0), p.grab, for_left, dt, st.left);
 
 		Hands for_right = hands;
 		if (st.left.axis.Held())
 			for_right.hand[st.left.axis.hand].valid = false;
-		StepLever(LeverFrame(frame, p, 1), p.lever, p.grab, for_right, dt, st.right);
+		StepLever(LeverFrame(frame, p, 1), LeverForSide(p.lever, 1), p.grab, for_right, dt, st.right);
 
 		const float left = ApplyIdleDetent(st.left.axis.value, p.grab.idle_detent);
 		const float right = ApplyIdleDetent(st.right.axis.value, p.grab.idle_detent);
@@ -867,6 +951,35 @@ namespace VR::SpatialControls
 		At(v, ControlId::GrabbedLeft) = st.left.axis.Held() ? 1.0f : 0.0f;
 		At(v, ControlId::GrabbedRight) = st.right.axis.Held() ? 1.0f : 0.0f;
 		return v;
+	}
+
+	int StepEndStopRumble(const EndStopRumble& p, float value, int holder, float dt, EndStopRumbleState& st)
+	{
+		const float v = std::fabs(value);
+		if (!p.enabled || holder < 0 || holder > 1 || !std::isfinite(v) || !(v >= p.at))
+		{
+			st = EndStopRumbleState{};
+			return -1;
+		}
+		const int hand = holder;
+		if (!st.active)
+		{
+			st.active = true;
+			st.since_s = 0.0f;
+			return hand;
+		}
+		const float period = static_cast<float>(std::clamp(p.period_ms, 10, 1000)) / 1000.0f;
+		st.since_s += std::clamp(Finite(dt), 0.0f, 0.25f);
+		if (st.since_s + 1.0e-5f < period)
+			return -1;
+		st.since_s = std::fmod(st.since_s, period);
+		return hand;
+	}
+
+	HapticCue EndStopRumbleCue(const EndStopRumble& p)
+	{
+		const int ms = std::clamp(p.period_ms, 10, 1000);
+		return HapticCue{std::clamp(Finite(p.amp), 0.0f, 1.0f), static_cast<float>(ms) / 1000.0f, kHapticRailHit.locus};
 	}
 
 	void StepThrottle(const Frame& frame, const ThrottleParams& p, const Hands& hands, float dt, ThrottleState& st)
@@ -971,5 +1084,38 @@ namespace VR::SpatialControls
 		At(v, ControlId::A) = (hand.valid && hand.trigger > 0.5f) ? 0.0f : 0.0f;
 		At(v, ControlId::Grabbed) = hand.valid ? 1.0f : 0.0f;
 		return v;
+	}
+
+	OwnedInputs OwnedBy(DeviceKind kind, const std::array<int, 2>& holding, const std::array<bool, 2>& in_reach)
+	{
+		OwnedInputs o;
+		bool grip = false, trigger = false;
+		switch (kind)
+		{
+			case DeviceKind::Throttle:
+			case DeviceKind::TwinThrottles:
+			case DeviceKind::Wheel:
+			case DeviceKind::Shifter:
+				grip = true;
+				break;
+			case DeviceKind::Stick:
+				grip = trigger = true;
+				break;
+			case DeviceKind::LightGun:
+				trigger = true;
+				break;
+			default:
+				return o;
+		}
+		std::array<bool, 2> on = in_reach;
+		for (const int h : holding)
+			if (h >= 0 && h < 2)
+				on[static_cast<size_t>(h)] = true;
+		for (size_t i = 0; i < 2; ++i)
+		{
+			o.grip[i] = grip && on[i];
+			o.trigger[i] = trigger && on[i];
+		}
+		return o;
 	}
 }

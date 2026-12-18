@@ -6,6 +6,7 @@
 #include "VR/FovCore.h"
 #include "VR/VRManager.h"
 #include "VR/VRProfileDB.h"
+#include "VR/WorldProjection.h"
 #include "VR/XRCompositor.h"
 
 #include "Config.h"
@@ -14,6 +15,8 @@
 #include "VMManager.h"
 
 #include "common/Console.h"
+
+#include "fmt/format.h"
 
 #include <atomic>
 #include <cmath>
@@ -35,6 +38,8 @@ namespace VR::FovDriver
 		bool s_logged_unresolved = false;
 		bool s_logged_screen_unknown = false;
 		bool s_logged_game_wrote = false;
+		float s_logged_deg = 0.0f;
+		RateLogState s_rate_log;
 		const ProfileDB::FovProfile* s_last_profile = nullptr;
 		u32 s_last_crc = 0;
 
@@ -45,12 +50,63 @@ namespace VR::FovDriver
 			s_logged_unresolved = false;
 			s_logged_screen_unknown = false;
 			s_logged_game_wrote = false;
+			s_logged_deg = 0.0f;
+			s_rate_log = RateLogState{};
 		}
 
 		float VsyncHz()
 		{
 			const float hz = static_cast<float>(GetVerticalFrequency());
 			return (std::isfinite(hz) && hz > 1.0f) ? hz : 59.94f;
+		}
+	}
+
+	void LogRates(const FovCore::Status& st, RateLogState& state)
+	{
+		const bool all_skipped = st.wrote && st.rates_written == 0 && st.rates_skipped > 0;
+		bool all_line_due = false;
+
+		{
+			const bool decides = st.wrote || st.restored || st.scene < 0;
+			const float scale = (st.rates_written > 0) ? st.rate_scale : 0.0f;
+			if (decides && std::fabs(scale - state.scale) > 1e-4f)
+			{
+				state.scale = scale;
+				if (scale > 0.0f && std::fabs(st.rate_scale_max - st.rate_scale_min) <= 1e-4f)
+					Console.WriteLnFmt("(VR) FOV: rates: {} word(s) scaled by {:.4f} (reference / lever value), so the game's "
+									   "rate stays its stock one.", st.rates_written, scale);
+				else if (scale > 0.0f)
+					Console.WriteLnFmt("(VR) FOV: rates: {} word(s) scaled by {:.4f} to {:.4f} (each word's reference / lever "
+									   "value), so the game's rates stay their stock ones.",
+						st.rates_written, st.rate_scale_min, st.rate_scale_max);
+				else if (!all_skipped)
+					Console.WriteLn("(VR) FOV: rates: the words are the game's own again.");
+				else
+					all_line_due = true;
+			}
+		}
+
+		if ((st.rates_skipped > 0 && !state.skipped_logged) || all_line_due)
+		{
+			state.skipped_logged = true;
+			if (all_skipped && st.rate_skipped_earlier)
+			{
+				Console.WarningFmt("(VR) FOV: rates: all {} word(s) left alone for the rest of the scene: {:#010x} (now {:.6g}) held "
+				                   "neither its stock value nor our last write earlier in the scene; no rate is compensated until the "
+				                   "scene changes.", st.rates_skipped, st.rate_skipped_address, st.rate_skipped_value);
+			}
+			else if (all_skipped)
+			{
+				Console.WarningFmt("(VR) FOV: rates: all {} word(s) left alone: {:#010x} holds {:.6g}, neither its stock value nor our "
+								   "last write (a different disc revision, or a wrong address); no rate is compensated, every "
+								   "word stays the game's own.", st.rates_skipped, st.rate_skipped_address, st.rate_skipped_value);
+			}
+			else
+			{
+				Console.WarningFmt("(VR) FOV: rates: {} word(s) left alone: {:#010x} holds {:.6g}, neither its stock value nor "
+								   "our last write (a different disc revision, or a wrong address); the game's rate there is "
+								   "not compensated.", st.rates_skipped, st.rate_skipped_address, st.rate_skipped_value);
+			}
 		}
 	}
 
@@ -72,7 +128,8 @@ namespace VR::FovDriver
 			return;
 		}
 
-		in.vr_on = EffectiveVREnabled(EmuConfig.VR.Enable) && EmuConfig.VR.GameFov;
+		in.vr_on = EffectiveVREnabled(EmuConfig.VR.Enable) && EmuConfig.VR.GameFov &&
+		           VR::ViewTier::TurnsHeadLook(VR::WorldProjection::TierInUse());
 		in.vsync_hz = VsyncHz();
 
 		const float ov = s_override_deg.load(std::memory_order_relaxed);
@@ -127,8 +184,10 @@ namespace VR::FovDriver
 			s_logged_unresolved = false;
 			s_logged_screen_unknown = false;
 			s_logged_game_wrote = false;
+			s_rate_log.skipped_logged = false;
 			if (st.scene >= 0 && st.wrote)
 			{
+				s_logged_deg = st.effective_deg;
 				Console.WriteLnFmt("(VR) FOV: scene '{}' -> lever '{}' at {:.2f}deg (constant {:.6g}).",
 					st.label, fov->levers[static_cast<size_t>(st.lever)].name, st.effective_deg, st.constant);
 				if (st.has_readback)
@@ -141,12 +200,25 @@ namespace VR::FovDriver
 		}
 		else if (st.wrote && st.scene_changed)
 		{
+			s_logged_deg = st.effective_deg;
 			Console.WriteLnFmt("(VR) FOV: scene '{}' at {:.2f}deg (constant {:.6g}).",
 				st.label, st.effective_deg, st.constant);
+		}
+		else if (st.wrote && !st.ramping && st.scene >= 0 && std::fabs(st.effective_deg - s_logged_deg) > 1.0f)
+		{
+			Console.WriteLnFmt("(VR) FOV view moved: scene '{}' from {:.2f} to {:.2f} deg inside the scene (matching {}), "
+							   "read-back {:.6g}.",
+				st.label, s_logged_deg, st.effective_deg,
+				in.screen_hfov_deg.has_value() ? fmt::format("a {:.1f} deg screen", in.screen_hfov_deg.value()) :
+				                                 std::string("no screen"),
+				st.has_readback ? st.readback : 0.0f);
+			s_logged_deg = st.effective_deg;
 		}
 
 		if (st.restored)
 			Console.WriteLn("(VR) FOV: handed a lever back to the game.");
+
+		LogRates(st, s_rate_log);
 
 		if (st.base_unresolved && !s_logged_unresolved)
 		{
@@ -176,6 +248,22 @@ namespace VR::FovDriver
 		s_effective_deg.store(0.0f, std::memory_order_relaxed);
 		s_held_constant.store(std::numeric_limits<float>::quiet_NaN(), std::memory_order_relaxed);
 		ResetLogState();
+	}
+
+	void BeforeStateSave()
+	{
+		EEMemoryInterface ee;
+		const int n = s_core.HandBackForSave(ee);
+		if (n > 0)
+			Console.WriteLnFmt("(VR) FOV: save state: {} held word(s) handed back to the game's own values for the copy.", n);
+	}
+
+	void AfterStateSave()
+	{
+		EEMemoryInterface ee;
+		const int n = s_core.ReapplyAfterSave(ee);
+		if (n > 0)
+			Console.WriteLnFmt("(VR) FOV: save state: {} word(s) re-applied after the copy.", n);
 	}
 
 	float EffectiveFovDeg()

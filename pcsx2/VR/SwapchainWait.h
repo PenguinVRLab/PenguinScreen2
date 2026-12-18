@@ -7,58 +7,44 @@
 
 #include "common/Pcsx2Defs.h"
 
+#include "seatkit/sk_xrhealth.h"
+
 #include <openxr/openxr.h>
 
 namespace VR::SwapchainWait
 {
 	enum class Outcome
 	{
-		Ready,
-		TimedOut,
-		Failed,
+		Ready = SK_WAIT_READY,
+		TimedOut = SK_WAIT_TIMED_OUT,
+		Failed = SK_WAIT_FAILED,
 	};
 
-	constexpr Outcome Classify(XrResult res)
-	{
-#ifdef VR_FORKBUGS_PLANTED_TIMEOUT_AS_READY
-		return XR_FAILED(res) ? Outcome::Failed : Outcome::Ready;
-#else
-		if (res == XR_TIMEOUT_EXPIRED)
-			return Outcome::TimedOut;
-		return XR_SUCCEEDED(res) ? Outcome::Ready : Outcome::Failed;
-#endif
-	}
+	inline Outcome Classify(XrResult res) { return static_cast<Outcome>(sk_wait_classify(static_cast<int32_t>(res))); }
 
-	constexpr XrDuration kPresentWaitBudgetNs = 4'000'000;
+	constexpr XrDuration kPresentWaitBudgetNs = SK_PRESENT_WAIT_BUDGET_NS;
 
-	constexpr u32 kMaxWaitFailures = 30;
+	constexpr u32 kMaxWaitFailures = SK_MAX_WAIT_FAILURES;
 
 	class Budget
 	{
 	public:
-		explicit constexpr Budget(XrDuration total) : m_left(total) {}
+		explicit Budget(XrDuration total) { sk_wait_budget_init(&m_b, total); }
 
-		constexpr XrDuration Next() const
-		{
-#ifdef VR_FORKBUGS_PLANTED_WAITBUDGET
-			return 1'000'000'000;
-#else
-			return m_left > 0 ? m_left : 0;
-#endif
-		}
+		XrDuration Next() const { return sk_wait_budget_next(&m_b); }
 
-		constexpr void Spend(XrDuration ns) { m_left -= (ns > 0 ? ns : 0); }
+		void Spend(XrDuration ns) { sk_wait_budget_spend(&m_b, ns); }
 
 	private:
-		XrDuration m_left;
+		sk_wait_budget m_b;
 	};
 
 	enum class Action
 	{
-		Use,
-		Hold,
-		Reacquire,
-		Lost,
+		Use = SK_WAIT_USE,
+		Hold = SK_WAIT_HOLD,
+		Reacquire = SK_WAIT_REACQUIRE,
+		Lost = SK_WAIT_LOST,
 	};
 
 	struct FailureTracker
@@ -68,28 +54,10 @@ namespace VR::SwapchainWait
 
 	inline Action OnWait(FailureTracker& t, XrResult res)
 	{
-		switch (Classify(res))
-		{
-			case Outcome::Ready:
-				t.failures = 0;
-				return Action::Use;
-			case Outcome::TimedOut:
-				return Action::Hold;
-			case Outcome::Failed:
-			default:
-#ifdef VR_FORKBUGS_PLANTED_WAITRETRY
-				return Action::Hold;
-#else
-				if (XRFrameHealth::IsTerminal(res))
-					return Action::Lost;
-				if (res == XR_ERROR_CALL_ORDER_INVALID || ++t.failures >= kMaxWaitFailures)
-				{
-					t.failures = 0;
-					return Action::Reacquire;
-				}
-				return Action::Hold;
-#endif
-		}
+		sk_wait_tracker k = {t.failures};
+		const sk_wait_action a = sk_wait_on(&k, static_cast<int32_t>(res));
+		t.failures = k.failures;
+		return static_cast<Action>(a);
 	}
 
 	struct PairPlan
@@ -97,15 +65,12 @@ namespace VR::SwapchainWait
 		bool copy[2] = {false, false};
 	};
 
-	constexpr PairPlan PlanEyePair(bool left_ready, bool right_ready)
+	inline PairPlan PlanEyePair(bool left_ready, bool right_ready)
 	{
+		const sk_eye_pair k = sk_wait_plan_eye_pair(left_ready ? 1 : 0, right_ready ? 1 : 0);
 		PairPlan p;
-#ifdef VR_FORKBUGS_PLANTED_EYEPAIR
-		p.copy[0] = left_ready;
-		p.copy[1] = right_ready;
-#else
-		p.copy[0] = p.copy[1] = left_ready && right_ready;
-#endif
+		p.copy[0] = k.copy[0] != 0;
+		p.copy[1] = k.copy[1] != 0;
 		return p;
 	}
 }

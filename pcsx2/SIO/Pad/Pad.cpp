@@ -3,7 +3,11 @@
 
 #include "Host.h"
 #include "Input/InputManager.h"
+#include "Input/PortClaims.h"
 #include "SIO/Pad/Pad.h"
+#ifdef ENABLE_VR
+#include "VR/QuickMenuPad.h"
+#endif
 #include "SIO/Pad/PadDualshock2.h"
 #include "SIO/Pad/PadGuitar.h"
 #include "SIO/Pad/PadJogcon.h"
@@ -86,7 +90,7 @@ std::optional<u32> Pad::ControllerInfo::GetBindIndex(const std::string_view name
 	return std::nullopt;
 }
 
-void Pad::LoadConfig(const SettingsInterface& si)
+void Pad::LoadConfig(const SettingsInterface& player_si)
 {
 	s_macro_buttons = {};
 
@@ -95,6 +99,7 @@ void Pad::LoadConfig(const SettingsInterface& si)
 
 	for (u32 i = 0; i < Pad::NUM_CONTROLLER_PORTS; i++)
 	{
+		const SettingsInterface& si = PortClaims::IsPadClaimed(i) ? PortClaims::NoSettings() : player_si;
 		const std::string section = GetConfigSection(i);
 		const ControllerInfo* ci = GetControllerInfo(EmuConfig.Pad.Ports[i].Type);
 		pxAssert(ci);
@@ -231,6 +236,10 @@ void Pad::SetDefaultHotkeyConfig(SettingsInterface& si)
 	si.SetStringValue("Hotkeys", "ToggleSlowMotion", "Keyboard/Shift & Keyboard/Backtab");
 	si.SetStringValue("Hotkeys", "ToggleTurbo", "Keyboard/Tab");
 	si.SetStringValue("Hotkeys", "HoldTurbo", "Keyboard/Period");
+
+#ifdef ENABLE_VR
+	VR::QuickMenuPad::WriteHomeDefault(si);
+#endif
 }
 
 static const Pad::ControllerInfo* s_controller_info[] = {

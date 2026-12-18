@@ -538,6 +538,7 @@ set(pcsx2GSHeaders
 	GS/GSXXH.h
 	GS/MultiISA.h
 	GS/Renderers/Common/GSDevice.h
+	GS/Renderers/Common/GSPerViewSampling.h
 	GS/Renderers/Common/GSDirtyRect.h
 	GS/Renderers/Common/GSFastList.h
 	GS/Renderers/Common/GSFunctionMap.h
@@ -846,6 +847,7 @@ set(pcsx2ImGuiHeaders
 	ImGui/FullscreenUI.h
 	ImGui/FullscreenUI_Internal.h
 	ImGui/ImGuiAnimated.h
+	ImGui/ImGuiDrawnModal.h
 	ImGui/ImGuiFullscreen.h
 	ImGui/ImGuiManager.h
 	ImGui/ImGuiOverlays.h
@@ -854,11 +856,13 @@ set(pcsx2ImGuiHeaders
 set(pcsx2InputSources
 	Input/InputManager.cpp
 	Input/InputSource.cpp
+	Input/PortClaims.cpp
 	Input/SDLInputSource.cpp
 )
 set(pcsx2InputHeaders
 	Input/InputManager.h
 	Input/InputSource.h
+	Input/PortClaims.h
 	Input/SDLInputSource.h
 )
 
@@ -1063,6 +1067,10 @@ set(pcsx2VRSources
 	VR/CameraDriver.cpp
 	VR/ControlQuads.cpp
 	VR/SplitState.cpp
+	VR/SplitTransition.cpp
+	VR/SeatCastSource.cpp
+	VR/SeatScreen.cpp
+	VR/SeatProjector.cpp
 	VR/SpatialControls.cpp
 	VR/DirectLook.cpp
 	VR/DisplayFit.cpp
@@ -1074,6 +1082,7 @@ set(pcsx2VRSources
 	VR/GuestRam.cpp
 	VR/HeadPose.cpp
 	VR/LegacyDataImport.cpp
+	VR/QuickMenuPad.cpp
 	VR/ExecHook.cpp
 	VR/PadLook.cpp
 	VR/ScreenCurveMode.cpp
@@ -1088,6 +1097,7 @@ set(pcsx2VRSources
 	VR/VRModsMenu.cpp
 	VR/VROptionsReadout.cpp
 	VR/VRRelaunch.cpp
+	VR/VRBigPicture.cpp
 	VR/WorldProjection.cpp
 	VR/VRProfileDB.cpp
 	VR/VRVulkanBridge.cpp
@@ -1101,7 +1111,16 @@ set(pcsx2VRHeaders
 	VR/CameraDriver.h
 	VR/ControlQuads.h
 	VR/SplitState.h
+	VR/SplitTransition.h
+	VR/SnapTurnFade.h
+	VR/HeadLookGate.h
 	VR/SeatCast.h
+	VR/SeatCastSource.h
+	VR/SeatRecenter.h
+	VR/PredictGuard.h
+	VR/RuntimeClock.h
+	VR/SeatScreen.h
+	VR/SeatProjector.h
 	VR/SeatSession.h
 	VR/SpaceChange.h
 	VR/SpatialControls.h
@@ -1112,11 +1131,13 @@ set(pcsx2VRHeaders
 	VR/GloveHaptics.h
 	VR/GuestPatch.h
 	VR/LagMatch.h
+	VR/ZQDepthFit.h
 	VR/RendererRule.h
 	VR/ScreenAspect.h
 	VR/GuestRam.h
 	VR/HeadPose.h
 	VR/LegacyDataImport.h
+	VR/QuickMenuPad.h
 	VR/ExecHook.h
 	VR/PadLook.h
 	VR/ScreenCurveMode.h
@@ -1136,9 +1157,15 @@ set(pcsx2VRHeaders
 	VR/VRModsMenu.h
 	VR/VROptionsReadout.h
 	VR/VRRelaunch.h
+	VR/VRBigPicture.h
 	VR/FrameStamp.h
+	VR/SceneMachine.h
+	VR/SceneGlue.h
 	VR/WorldProjection.h
 	VR/WorldProjectionCore.h
+	VR/OneCopyVisit.h
+	VR/OneCopyVisitRun.h
+	VR/ViewTier.h
 	VR/VRProfileDB.h
 	VR/VRVulkanBridge.h
 	VR/XRCompositor.h
@@ -1152,16 +1179,29 @@ set(pcsx2VRHeaders
 # PadXRCore.h; PadXR.cpp holds the skeleton and its thin emulator seams.
 list(APPEND pcsx2VRSources
 	VR/PadXR.cpp
+	VR/PadXRHeadsetPad.cpp
+	VR/PadXRMotion.cpp
+	VR/PadXRSnapTurn.cpp
 )
 list(APPEND pcsx2VRHeaders
 	VR/PadXR.h
 	VR/PadXRCore.h
+	VR/PadXRHeadsetPad.h
+	VR/PadXRMotion.h
+	VR/PadXRSnapTurn.h
+	VR/PadXRSeatMap.h
 )
 
-# PCSX2-VR: PadXR gesture detectors: pure step functions, unit-tested in core_test
-# (VRPadXRGestures.*); not wired into the input path yet.
+# PCSX2-VR: PadXR gesture detectors: pure step functions; not wired into the input path yet.
 list(APPEND pcsx2VRSources VR/PadXRGestures.cpp)
 list(APPEND pcsx2VRHeaders VR/PadXRGestures.h)
+# PCSX2-VR: PadXR gesture members (armed only by a title's profile `padxr.members`).
+list(APPEND pcsx2VRSources VR/PadXRGestureMembers.cpp VR/PadXRGestureMember.cpp)
+list(APPEND pcsx2VRSources VR/PadXRMemberSwing.cpp)
+list(APPEND pcsx2VRSources VR/PadXRMemberShake.cpp)
+list(APPEND pcsx2VRSources VR/PadXRMemberCarry.cpp)
+list(APPEND pcsx2VRSources VR/PadXRMemberReach.cpp)
+list(APPEND pcsx2VRHeaders VR/PadXRGestureMembers.h VR/PadXRGestureMember.h)
 # PCSX2-VR: AudioXR's PAD route, the voice-command core (VR/VoiceCommand.h): a pure module;
 # nothing calls it yet. Kept as one block.
 list(APPEND pcsx2VRSources VR/VoiceCommand.cpp)
@@ -1170,6 +1210,16 @@ list(APPEND pcsx2VRHeaders VR/VoiceCommand.h)
 # Nothing calls it yet. One block, like the one above.
 list(APPEND pcsx2VRSources VR/VoiceGlue.cpp)
 list(APPEND pcsx2VRHeaders VR/VoiceGlue.h)
+# PCSX2-VR: AudioXR: per-player volume from the game's own volume routine (VR/SeatAudio.h, VR/SeatAudioTs.h).
+list(APPEND pcsx2VRSources VR/SeatAudio.cpp)
+list(APPEND pcsx2VRHeaders VR/SeatAudio.h VR/SeatAudioTs.h)
+# PCSX2-VR: AudioXR: the per-seat SPU2 buses (pure engine; the hooks are in SPU2/Mixer.cpp and SPU2/spu2.cpp).
+list(APPEND pcsx2VRHeaders VR/SeatAudioBus.h)
+list(APPEND pcsx2VRHeaders VR/SeatAudioTag.h VR/sk_audio.h) # per-player sound: which player a sound belongs to
+# PCSX2-VR: the USB headset's input from the VR runtime's microphone (VR/VoiceMic.h; the one hook
+# is in USB/usb-mic/usb-headset.cpp CreateDevice).
+list(APPEND pcsx2VRSources VR/VoiceMic.cpp)
+list(APPEND pcsx2VRHeaders VR/VoiceMic.h)
 # PCSX2-VR: vrui panels (VR/VrUiPanel.h): a Qt Designer form compiled to vrui/1, drawn with no Qt as one
 # more quad. One block, like the two above.
 list(APPEND pcsx2VRSources VR/VrUiPanel.cpp)
@@ -1249,14 +1299,73 @@ endif()
 
 target_sources(PCSX2 PRIVATE ${pcsx2USBSources} ${pcsx2USBHeaders})
 
-# PadXR's action layer (the bindings page's model, the wrist pinch). Pure files, unit-tested by core_test
-# (ctest -R vr_padxr_actions).
+# PCSX2-VR: SeatKit, the multi-seat framework's pure C99 modules (MIT), copied into VR/seatkit/ (a change is made in
+# SeatKit first, then copied again). SeatCastSource, SeatRecenter and
+# SplitState forward to them. Every SeatKit file is compiled with floating-point contraction OFF on every compiler
+# ("strict everywhere"): the -ffp-contract=fast above must not reach them.
+set(PCSX2_SEATKIT_DIR "${CMAKE_CURRENT_SOURCE_DIR}/VR/seatkit")
+set(PCSX2_SEATKIT_SOURCES
+	VR/seatkit/src/sk_castplan.c
+	VR/seatkit/src/sk_debounce.c
+	VR/seatkit/src/sk_layout.c
+	VR/seatkit/src/sk_playermap.c
+	VR/seatkit/src/sk_recenter.c
+	VR/seatkit/src/sk_tier.c
+	VR/seatkit/src/sk_trans_cut.c
+	VR/seatkit/src/sk_trans_player_card.c
+	VR/seatkit/src/sk_trans_push_in.c
+	VR/seatkit/src/sk_trans_registry.c
+	VR/seatkit/src/sk_trans_seam_opens.c
+	VR/seatkit/src/sk_xrformat.c
+	VR/seatkit/src/sk_xrhealth.c
+	VR/seatkit/src/sk_mailbox.c
+	VR/seatkit/src/sk_seathost.c
+	VR/seatkit/src/sk_audio.c
+	VR/seatkit/src/sk_input.c
+)
+# Contraction off for these files (C or C++), on gcc, clang and clang-cl (the Windows cross build). MSVC itself has no
+# switch that undoes the target's /fp:contract: no flag there, and the check below reports the files as not strict.
+function(pcsx2_seatkit_strict)
+	if(USE_CLANG_CL)
+		set(strict "/clang:-ffp-contract=off")
+	elseif(MSVC)
+		set(strict "")
+	else()
+		set(strict "-ffp-contract=off")
+	endif()
+	set_source_files_properties(${ARGN} PROPERTIES COMPILE_OPTIONS "${strict}" SKIP_PRECOMPILE_HEADERS ON)
+endfunction()
+if(ENABLE_VR)
+	target_sources(PCSX2 PRIVATE ${PCSX2_SEATKIT_SOURCES})
+	target_include_directories(PCSX2 PUBLIC "${PCSX2_SEATKIT_DIR}/include")
+	pcsx2_seatkit_strict(${PCSX2_SEATKIT_SOURCES})
+	# The strict check, read from each .c file's own compile options (a glob, so a newly vendored file is checked too).
+	file(GLOB seatkit_c RELATIVE "${CMAKE_CURRENT_SOURCE_DIR}" "${PCSX2_SEATKIT_DIR}/src/*.c")
+	set(seatkit_checked 0)
+	set(seatkit_not_strict "")
+	foreach(f IN LISTS seatkit_c)
+		get_source_file_property(opts "${f}" COMPILE_OPTIONS)
+		list(FIND PCSX2_SEATKIT_SOURCES "${f}" listed)
+		if(listed EQUAL -1 OR NOT opts MATCHES "ffp-contract=off")
+			list(APPEND seatkit_not_strict "${f}")
+		endif()
+		math(EXPR seatkit_checked "${seatkit_checked} + 1")
+	endforeach()
+	string(REPLACE ";" "," seatkit_not_strict "${seatkit_not_strict}")
+	set_property(GLOBAL PROPERTY PCSX2_SEATKIT_STRICT_CHECKED "${seatkit_checked}")
+	set_property(GLOBAL PROPERTY PCSX2_SEATKIT_NOT_STRICT "${seatkit_not_strict}")
+	# The old SeatCastSource body stays in VR/SeatCastSource.cpp as a test's reference: strict too.
+	pcsx2_seatkit_strict(VR/SeatCastSource.cpp)
+endif()
+# PadXR's action layer (the bindings page's model, the wrist pinch). Pure files.
 if(ENABLE_VR)
 	target_sources(PCSX2 PRIVATE
 		VR/PadXRActions.cpp
 		VR/PadXRActions.h
 		VR/PadXRBindings.cpp
 		VR/PadXRBindings.h
+		VR/PadXRSettingsModel.cpp
+		VR/PadXRSettingsModel.h
 		VR/WristPinch.cpp
 		VR/WristPinch.h
 	)
@@ -1267,15 +1376,17 @@ if(ENABLE_VR)
 		VR/XRExtensions.h
 	)
 	# The near-field hands: the glove-v1 .glb loader and CPU skinning (cgltf, MIT, 3rdparty/cgltf), the placement and
-	# the CPU rasteriser. Pure files, unit-tested by core_test (ctest -R vr_nearfield).
+	# the CPU rasteriser. Pure files.
 	target_sources(PCSX2 PRIVATE
 		VR/HandsGltf.cpp
 		VR/HandsGltf.h
 		VR/NearField.cpp
 		VR/NearField.h
+		VR/ControlGltf.cpp
+		VR/ControlGltf.h
 	)
 	# The game's own hands: the GS-draw capture, the build into a textured hand and the hand-off to the near-field
-	# layer. Unit-tested by core_test (ctest -R vr_handcap).
+	# layer.
 	target_sources(PCSX2 PRIVATE
 		VR/HandCapture.cpp
 		VR/HandCapture.h
@@ -1452,6 +1563,8 @@ function(setup_main_executable target)
 			continue()
 		endif()
 		pcsx2_resource(${target} ${path} ${CMAKE_SOURCE_DIR}/bin/resources/)
+		file(RELATIVE_PATH rel ${CMAKE_SOURCE_DIR}/bin/resources ${path})
+		list(APPEND resource_manifest "${rel}")
 	endforeach()
 
 	# Add docs to resources for not-Windows, since they don't use the bin directory.
@@ -1463,7 +1576,22 @@ function(setup_main_executable target)
 				continue()
 			endif()
 			pcsx2_resource(${target} ${path} ${CMAKE_SOURCE_DIR}/bin/)
+			file(RELATIVE_PATH rel ${CMAKE_SOURCE_DIR}/bin ${path})
+			list(APPEND resource_manifest "${rel}")
 		endforeach()
+	endif()
+
+	# copy_if_different never deletes, so a resource removed or moved in the source would stay in the build's
+	# resources folder (and be loaded) until the build tree is wiped. The last POST_BUILD step removes every file
+	# there that is not one of the copies listed above; cmake/PruneStaleResources.cmake has the keep list and guards.
+	# Apple bundles the resources through MACOSX_PACKAGE_LOCATION instead, so there is nothing to prune here.
+	if(NOT APPLE)
+		set(manifest "${CMAKE_CURRENT_BINARY_DIR}/${target}-resources.txt")
+		list(JOIN resource_manifest "\n" manifest_text)
+		file(WRITE "${manifest}" "${manifest_text}\n")
+		add_custom_command(TARGET ${target} POST_BUILD
+			COMMAND "${CMAKE_COMMAND}" "-DRESOURCE_DIR=$<TARGET_FILE_DIR:${target}>/resources" "-DMANIFEST=${manifest}"
+				"-DSOURCE_DIR=${CMAKE_SOURCE_DIR}" -P "${CMAKE_SOURCE_DIR}/cmake/PruneStaleResources.cmake")
 	endif()
 
 	get_property(PCSX2_SOURCE_DIR GLOBAL PROPERTY PCSX2_SOURCE_DIR)

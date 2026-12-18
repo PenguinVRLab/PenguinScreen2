@@ -6,8 +6,11 @@
 
 #include "common/Console.h"
 
+#include <bit>
+
 namespace usb_pad
 {
+
 	static void SetConstantForce(FFDevice* ffdev, int force)
 	{
 
@@ -68,22 +71,122 @@ namespace usb_pad
 		ff.u.condition.left_coeff = frict.k1 * 0x7FFF / 255 * s1;
 		ff.u.condition.right_coeff = frict.k2 * 0x7FFF / 255 * s2;
 
-		ff.u.condition.left_saturation = 0x7FFF * frict.clip / 255;
+		ff.u.condition.left_saturation = ff_lg_u8_to_u16(frict.clip);
 		ff.u.condition.right_saturation = ff.u.condition.left_saturation;
 
 		ffdev->SetFrictionForce(ff);
 	}
 
-	static void SetAutoCenter(FFDevice* ffdev, const autocenter& effect)
+	static int SetAutoCenter(FFDevice* ffdev, const autocenter& effect)
 	{
 		DevCon.WriteLn("%s: k1 %d k2 %d clip %d\n", __func__, effect.k1, effect.k2, effect.clip);
-		ffdev->SetAutoCenter((effect.k1 * effect.clip / 255) * 100 / 255);
+		const int value = (effect.k1 * effect.clip / 255) * 100 / 255;
+		ffdev->SetAutoCenter(value);
+		return value;
+	}
+
+	namespace
+	{
+		struct NoFFDevice final : FFDevice
+		{
+			void SetConstantForce(int) override {}
+			void SetSpringForce(const parsed_ff_data&) override {}
+			void SetDamperForce(const parsed_ff_data&) override {}
+			void SetFrictionForce(const parsed_ff_data&) override {}
+			void SetAutoCenter(int) override {}
+			void DisableForce(EffectID) override {}
+		};
+	}
+
+	static constexpr int KEPT_NONE = -1;
+	static constexpr int KEPT_AUTOCENTER = -2;
+
+	static int KeptEffectOf(uint8_t type)
+	{
+		switch (type)
+		{
+			case FTYPE_CONSTANT:
+			case FTYPE_VARIABLE:
+				return EFF_CONSTANT;
+			case FTYPE_SPRING:
+			case FTYPE_HIGH_RESOLUTION_SPRING:
+				return EFF_SPRING;
+			case FTYPE_DAMPER:
+			case FTYPE_HIGH_RESOLUTION_DAMPER:
+				return EFF_DAMPER;
+			case FTYPE_FRICTION:
+				return EFF_FRICTION;
+			case FTYPE_AUTO_CENTER_SPRING:
+				return KEPT_AUTOCENTER;
+			default:
+				return KEPT_NONE;
+		}
+	}
+
+	static_assert(EFF_CONSTANT == 0 && EFF_SPRING == 1 && EFF_DAMPER == 2 && EFF_FRICTION == 3);
+
+	static bool IsKept(const ff_state& state, int effect)
+	{
+		const ff_data& kept = state.slot_ffdata[effect];
+		return (kept.cmdslot & 0x0F) == CMD_DOWNLOAD_AND_PLAY && KeptEffectOf(kept.type) == effect;
+	}
+
+	static void ForgetKept(ff_state& state, int effect)
+	{
+		if (effect == KEPT_AUTOCENTER)
+			state.kept_autocenter = 0;
+		else if (effect >= EFF_CONSTANT && effect <= EFF_FRICTION)
+			state.slot_ffdata[effect] = {};
+	}
+
+	static void ForgetSlot(ff_state& state, int slot)
+	{
+		for (int e = EFF_CONSTANT; e <= EFF_FRICTION; e++)
+		{
+			if (IsKept(state, e) && (state.slot_ffdata[e].cmdslot & (0x10 << slot)))
+				state.slot_ffdata[e] = {};
+		}
+	}
+
+	static void Keep(ff_state& state, const ff_data& played)
+	{
+		const int effect = KeptEffectOf(played.type);
+		if (effect >= EFF_CONSTANT && effect <= EFF_FRICTION)
+			state.slot_ffdata[effect] = played;
+	}
+
+	void PadState::ReplayFFEffects()
+	{
+		m_ff_replay_pending = false;
+		if (!mFFdev)
+			return;
+
+		const bool hires = (type == WT_DRIVING_FORCE_PRO || type == WT_DRIVING_FORCE_PRO_1102);
+		const ff_state before = mFFstate;
+		for (int e = EFF_CONSTANT; e <= EFF_FRICTION; e++)
+		{
+			if (!IsKept(before, e))
+				continue;
+			ParseFFData(&before.slot_ffdata[e], hires);
+		}
+		if (before.kept_autocenter)
+		{
+			mFFdev->SetAutoCenter(before.kept_autocenter);
+			m_ff_autocenter_sent = true;
+		}
+		mFFstate = before;
+	}
+
+	void PadState::RunPendingFFReplay()
+	{
+		if (m_ff_replay_pending)
+			ReplayFFEffects();
 	}
 
 	void PadState::ParseFFData(const ff_data* ffdata, bool isDFP)
 	{
-		if (!mFFdev)
-			return;
+		static NoFFDevice no_device;
+		FFDevice* const ffdev = mFFdev ? mFFdev.get() : &no_device;
 #if defined(PCSX2_DEVBUILD) || defined(_DEBUG)
 		DevCon.WriteLn("FFB %02X, %02X, %02X, %02X : %02X, %02X, %02X, %02X",
 			ffdata->cmdslot, ffdata->type, ffdata->u.params[0], ffdata->u.params[1],
@@ -117,6 +220,7 @@ namespace usb_pad
 
 					static int warned = 0;
 					int caps = 0;
+					bool played = false;
 					switch (ffdata->type)
 					{
 						case FTYPE_CONSTANT:
@@ -130,22 +234,28 @@ namespace usb_pad
 										t++;
 									force = (std::min)((std::max)(force + t - 128, -128), 127);
 								}
-								SetConstantForce(mFFdev.get(), 128 + force);
+								SetConstantForce(ffdev, 128 + force);
+								played = true;
 							}
 							else
 							{
 								for (int i = 0; i < 4; i++)
 								{
 									if (slots == (1 << i))
-										SetConstantForce(mFFdev.get(), ffdata->u.params[i]);
+									{
+										SetConstantForce(ffdev, ffdata->u.params[i]);
+										played = true;
+									}
 								}
 							}
 							break;
 						case FTYPE_SPRING:
-							SetSpringForce(mFFdev.get(), ffdata->u.spring, isDFP ? 0 : FF_LG_CAPS_OLD_LOW_RES_COEF);
+							SetSpringForce(ffdev, ffdata->u.spring, isDFP ? 0 : FF_LG_CAPS_OLD_LOW_RES_COEF);
+							played = true;
 							break;
 						case FTYPE_HIGH_RESOLUTION_SPRING:
-							SetSpringForce(mFFdev.get(), ffdata->u.spring, FF_LG_CAPS_HIGH_RES_COEF | FF_LG_CAPS_HIGH_RES_DEADBAND);
+							SetSpringForce(ffdev, ffdata->u.spring, FF_LG_CAPS_HIGH_RES_COEF | FF_LG_CAPS_HIGH_RES_DEADBAND);
+							played = true;
 							break;
 						case FTYPE_VARIABLE:
 							if (slots & (1 << 0))
@@ -161,7 +271,8 @@ namespace usb_pad
 								}
 								else
 								{
-									SetConstantForce(mFFdev.get(), ffdata->u.variable.l1);
+									SetConstantForce(ffdev, ffdata->u.variable.l1);
+									played = true;
 								}
 							}
 							else if (slots & (1 << 2))
@@ -177,29 +288,37 @@ namespace usb_pad
 								}
 								else
 								{
-									SetConstantForce(mFFdev.get(), ffdata->u.variable.l2);
+									SetConstantForce(ffdev, ffdata->u.variable.l2);
+									played = true;
 								}
 							}
 							break;
 						case FTYPE_FRICTION:
-							SetFrictionForce(mFFdev.get(), ffdata->u.friction);
+							SetFrictionForce(ffdev, ffdata->u.friction);
+							played = true;
 							break;
 						case FTYPE_DAMPER:
-							SetDamperForce(mFFdev.get(), ffdata->u.damper, 0);
+							SetDamperForce(ffdev, ffdata->u.damper, 0);
+							played = true;
 							break;
 						case FTYPE_HIGH_RESOLUTION_DAMPER:
 							caps = FF_LG_CAPS_HIGH_RES_COEF;
 							if (isDFP)
 								caps |= FF_LG_CAPS_DAMPER_CLIP;
-							SetDamperForce(mFFdev.get(), ffdata->u.damper, caps);
+							SetDamperForce(ffdev, ffdata->u.damper, caps);
+							played = true;
 							break;
 						case FTYPE_AUTO_CENTER_SPRING:
-							SetAutoCenter(mFFdev.get(), ffdata->u.autocenter);
+							mFFstate.kept_autocenter = static_cast<uint8_t>(SetAutoCenter(ffdev, ffdata->u.autocenter));
+							m_ff_autocenter_sent = m_ff_autocenter_sent || mFFdev;
+							played = true;
 							break;
 						default:
 							DevCon.WriteLn("CMD_DOWNLOAD_AND_PLAY: unhandled force type 0x%02X in slots 0x%02X\n", ffdata->type, slots);
 							break;
 					}
+					if (played)
+						Keep(mFFstate, *ffdata);
 				}
 				break;
 				case CMD_STOP:
@@ -211,29 +330,34 @@ namespace usb_pad
 							switch (mFFstate.slot_type[i])
 							{
 								case FTYPE_CONSTANT:
-									mFFdev->DisableForce(EFF_CONSTANT);
+									ffdev->DisableForce(EFF_CONSTANT);
 									break;
 								case FTYPE_VARIABLE:
-									mFFdev->DisableForce(EFF_CONSTANT);
+									ffdev->DisableForce(EFF_CONSTANT);
 									break;
 								case FTYPE_SPRING:
 								case FTYPE_HIGH_RESOLUTION_SPRING:
-									mFFdev->DisableForce(EFF_SPRING);
+									ffdev->DisableForce(EFF_SPRING);
 									break;
 								case FTYPE_AUTO_CENTER_SPRING:
-									mFFdev->SetAutoCenter(0);
+									ffdev->SetAutoCenter(0);
 									break;
 								case FTYPE_FRICTION:
-									mFFdev->DisableForce(EFF_FRICTION);
+									ffdev->DisableForce(EFF_FRICTION);
 									break;
 								case FTYPE_DAMPER:
 								case FTYPE_HIGH_RESOLUTION_DAMPER:
-									mFFdev->DisableForce(EFF_DAMPER);
+									ffdev->DisableForce(EFF_DAMPER);
 									break;
 								default:
 									DevCon.WriteLn("CMD_STOP: unhandled force type 0x%02X in slot 0x%02X\n", ffdata->type, slots);
 									break;
 							}
+							const int effect = KeptEffectOf(mFFstate.slot_type[i]);
+							if (effect == KEPT_NONE)
+								ForgetSlot(mFFstate, i);
+							else
+								ForgetKept(mFFstate, effect);
 						}
 					}
 				}
@@ -245,7 +369,8 @@ namespace usb_pad
 				{
 					if (slots == 0x0F)
 					{
-						SetConstantForce(mFFdev.get(), 127);
+						SetConstantForce(ffdev, 127);
+						ForgetKept(mFFstate, EFF_CONSTANT);
 					}
 					else
 					{

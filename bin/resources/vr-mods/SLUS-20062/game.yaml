@@ -1,0 +1,5 @@
+# SPDX-FileCopyrightText: 2026 Patrick Carey <patrickfcarey@gmail.com>
+# SPDX-License-Identifier: CC-BY-NC-4.0
+# The game (not a mod): it has no LAN or online play, so the network adapter holds none of its mods
+# A player may put a game.yaml of their own beside their mods.
+network: none

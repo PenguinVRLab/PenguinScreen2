@@ -3,54 +3,78 @@
 
 #include "VR/SeatCast.h"
 
+#include "common/Console.h"
+#include "seatkit/sk_mailbox.h"
+#include "common/Image.h"
+
+#include <atomic>
+#include <thread>
+
 #include <cstring>
-#include <mutex>
+#include <type_traits>
 #include <vector>
 
 namespace VR::SeatCast
 {
 	namespace
 	{
-		std::mutex s_mutex;
-		std::vector<u8> s_store;
-		Frame s_meta;
-		u64 s_seq = 0;
+		struct Meta
+		{
+			Layout layout;
+			SeatScreen::Screen screen;
+		};
+		static_assert(sizeof(Meta) <= SK_FRAME_META_MAX);
+		static_assert(std::is_trivially_copyable_v<Meta>);
+		static_assert(kMaxFrameBytes == SK_MAX_SEAT_FRAME_BYTES);
 	}
 
-	void Publish(const void* pixels, u32 width, u32 height, u32 stride)
+	bool Publish(const void* pixels, u32 width, u32 height, u32 stride, Layout layout, float display_aspect,
+		const SeatScreen::Screen& screen)
 	{
 		if (!pixels || !width || !height)
-			return;
-		const size_t bytes = static_cast<size_t>(stride) * height;
-		std::lock_guard<std::mutex> lock(s_mutex);
-		s_store.resize(bytes);
-		std::memcpy(s_store.data(), pixels, bytes);
-		s_meta.width = width;
-		s_meta.height = height;
-		s_meta.stride = stride;
-		s_meta.seq = ++s_seq;
+			return false;
+		const Meta meta{layout, screen};
+		sk_frame d = {};
+		d.struct_size = sizeof(d);
+		d.width = width;
+		d.height = height;
+		d.stride = stride;
+		d.pixel_layout = (layout == Layout::SideBySide) ? SK_PIXELS_SIDE_BY_SIDE : SK_PIXELS_MONO;
+		d.display_aspect = display_aspect;
+		d.meta = &meta;
+		d.meta_size = sizeof(meta);
+		return sk_mailbox_publish(SK_BOX_SHARED, &d, pixels) != 0;
 	}
 
-	bool ConsumeLatest(u64 last_seq, u8* dst, size_t dst_size, Frame* out)
+	bool ConsumeLatest(int seat, u64 last_seq, u8* dst, size_t dst_size, Frame* out)
 	{
-		std::lock_guard<std::mutex> lock(s_mutex);
-		if (s_meta.seq == 0 || s_meta.seq == last_seq)
+		sk_frame f = {};
+		if (!sk_mailbox_acquire(SK_BOX_SHARED, seat, last_seq, &f))
 			return false;
-		const size_t bytes = static_cast<size_t>(s_meta.stride) * s_meta.height;
-		if (bytes > dst_size)
-			return false;
-		std::memcpy(dst, s_store.data(), bytes);
-		*out = s_meta;
-		out->pixels = dst;
-		return true;
+		const size_t bytes = static_cast<size_t>(f.stride) * f.height;
+		const bool fits = f.pixels && f.meta && f.meta_size == sizeof(Meta) && bytes <= dst_size;
+		if (fits)
+		{
+			std::memcpy(dst, f.pixels, bytes);
+			Meta meta;
+			std::memcpy(&meta, f.meta, sizeof(meta));
+			*out = Frame{};
+			out->width = f.width;
+			out->height = f.height;
+			out->stride = f.stride;
+			out->seq = f.seq;
+			out->pixels = dst;
+			out->layout = meta.layout;
+			out->display_aspect = f.display_aspect;
+			out->screen = meta.screen;
+		}
+		sk_mailbox_release(SK_BOX_SHARED, seat);
+		return fits;
 	}
+
 
 	void Shutdown()
 	{
-		std::lock_guard<std::mutex> lock(s_mutex);
-		s_store.clear();
-		s_store.shrink_to_fit();
-		s_meta = {};
-		s_seq = 0;
+		sk_mailbox_clear(-1);
 	}
 }

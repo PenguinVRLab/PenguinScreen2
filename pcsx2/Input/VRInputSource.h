@@ -61,7 +61,6 @@ public:
 	static InputBindingKey MakeControlKey(u32 device_index, VR::SpatialControls::ControlId id);
 	static InputBindingKey MakeMotorKey(u32 device_index);
 
-	static u64 EventsEmittedForTest();
 
 	static float CompensateAxisScale(float value, float axis_scale);
 
@@ -94,6 +93,8 @@ private:
 		bool armed_logged = false;
 		std::array<bool, 2> buzzing{};
 		std::array<bool, 2> at_stop{};
+		VR::SpatialControls::EndStopRumble end_stop_rumble;
+		std::array<VR::SpatialControls::EndStopRumbleState, 2> end_stop_state{};
 		std::array<float, 2> break_away_flash_s{};
 		std::array<bool, VR::SpatialControls::kControlCount> stick_bound{};
 
@@ -107,7 +108,8 @@ private:
 	void BuildInstance(Instance& in) const;
 	void Emit(Instance& in, const VR::SpatialControls::ControlValues& values);
 	void Announce(Instance& in, bool present);
-	void QueueHapticCues(Instance& in, const std::array<int, 2>& hands_before, const std::array<bool, 2>& at_stop_before);
+	void QueueHapticCues(Instance& in, const std::array<int, 2>& hands_before, const std::array<bool, 2>& at_stop_before,
+		float dt);
 
 	std::mutex m_mutex;
 	std::vector<Instance> m_instances;

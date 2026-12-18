@@ -60,6 +60,9 @@ public:
 	std::vector<std::pair<std::string, std::string>> GetKeyValueList(const char* section) const override;
 	void SetKeyValueList(const char* section, const std::vector<std::pair<std::string, std::string>>& items) override;
 
+	u32 GetReadLayerCount() const override { return NUM_LAYERS; }
+	const SettingsInterface* GetReadLayer(u32 index) const override { return (index < NUM_LAYERS) ? m_layers[index] : nullptr; }
+
 	using SettingsInterface::GetBoolValue;
 	using SettingsInterface::GetDoubleValue;
 	using SettingsInterface::GetFloatValue;

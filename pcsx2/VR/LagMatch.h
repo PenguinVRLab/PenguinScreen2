@@ -81,9 +81,6 @@ namespace VR::LagMatch
 
 	inline Quat LayerOrientation(const Quat& now, const Quat& lagged, u8 driven_axes)
 	{
-#ifdef VR_LAGMATCH_PLANTED_ALL_AXES
-		driven_axes = AxisYaw | AxisPitch | AxisRoll;
-#endif
 		if ((driven_axes & (AxisYaw | AxisPitch | AxisRoll)) == 0)
 			return Quat{};
 		const Euler en = ToEulerYXZ(now);
@@ -130,9 +127,6 @@ namespace VR::LagMatch
 				hi++;
 			const Item& a = At_(hi - 1);
 			const Item& b = At_(hi);
-#ifdef VR_LAGMATCH_PLANTED_NEAREST
-			return (t - a.t < b.t - t) ? a.q : b.q;
-#endif
 			const float f = static_cast<float>(static_cast<double>(t - a.t) / static_cast<double>(b.t - a.t));
 			return Nlerp(a.q, b.q, f);
 		}
@@ -200,9 +194,6 @@ namespace VR::LagMatch
 		{
 			if (!On() || !m_now.has_value())
 				return std::nullopt;
-#ifdef VR_LAGMATCH_PLANTED_NO_HOLD
-			m_pending = true;
-#endif
 			if (m_pending || !m_held.has_value())
 			{
 				const std::optional<Quat> q = m_history.At(display_time - m_lag_ns);

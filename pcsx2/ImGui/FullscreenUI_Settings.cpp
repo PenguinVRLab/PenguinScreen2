@@ -18,6 +18,15 @@
 #include "USB/USB.h"
 #include "VMManager.h"
 #include "ps2/BiosTools.h"
+#ifdef ENABLE_VR
+#include "VR/VRMods.h"
+namespace
+{
+	std::vector<std::string> s_disabled_game_patch_cache;
+	std::vector<VR::Mods::PatchSwitch> s_game_patch_switches;
+	VR::Mods::AsShippedCache s_as_shipped_cache;
+}
+#endif
 #include "DEV9/ATA/HddCreate.h"
 #include "DEV9/pcap_io.h"
 #include "DEV9/sockets.h"
@@ -504,7 +513,7 @@ bool FullscreenUI::DrawToggleSetting(SettingsInterface* bsi, const char* title, 
 
 void FullscreenUI::DrawIntListSetting(SettingsInterface* bsi, const char* title, const char* summary, const char* section, const char* key,
 	int default_value, const char* const* options, size_t option_count, bool translate_options, int option_offset, bool enabled,
-	float height, std::pair<ImFont*, float> font, std::pair<ImFont*, float> summary_font)
+	float height, std::pair<ImFont*, float> font, std::pair<ImFont*, float> summary_font, const char* no_value_text)
 {
 	if (options && option_count == 0)
 	{
@@ -520,14 +529,14 @@ void FullscreenUI::DrawIntListSetting(SettingsInterface* bsi, const char* title,
 	                             ((index < 0 || static_cast<size_t>(index) >= option_count) ?
 										 FSUI_CSTR("Unknown") :
 										 (translate_options ? Host::TranslateToCString(TR_CONTEXT, options[index]) : options[index])) :
-	                             FSUI_CSTR("Use Global Setting");
+	                             (no_value_text ? no_value_text : FSUI_CSTR("Use Global Setting"));
 
 	if (MenuButtonWithValue(title, summary, value_text, enabled, height, font, summary_font))
 	{
 		ImGuiFullscreen::ChoiceDialogOptions cd_options;
 		cd_options.reserve(option_count + 1);
 		if (game_settings)
-			cd_options.emplace_back(FSUI_STR("Use Global Setting"), !value.has_value());
+			cd_options.emplace_back(no_value_text ? std::string(no_value_text) : FSUI_STR("Use Global Setting"), !value.has_value());
 		for (size_t i = 0; i < option_count; i++)
 		{
 			cd_options.emplace_back(translate_options ? Host::TranslateToString(TR_CONTEXT, options[i]) : std::string(options[i]),
@@ -1643,7 +1652,7 @@ void FullscreenUI::SwitchToGameSettings(const std::string_view serial, u32 crc)
 	if (VRQuickMenuBlocksLeave())
 		return;
 	s_game_settings_entry.reset();
-	s_game_settings_interface = std::make_unique<INISettingsInterface>(VMManager::GetGameSettingsPath(serial, crc));
+	s_game_settings_interface = std::make_unique<INISettingsInterface>(VMManager::ResolveGameSettingsPath(serial, crc));
 	s_game_settings_interface->Load();
 	PopulatePatchesAndCheatsList(serial, crc);
 	s_current_main_window = MainWindowType::Settings;
@@ -1707,6 +1716,11 @@ void FullscreenUI::PopulatePatchesAndCheatsList(const std::string_view serial, u
 	pxAssert(s_game_settings_interface);
 	s_enabled_game_patch_cache = s_game_settings_interface->GetStringList(Patch::PATCHES_CONFIG_SECTION, Patch::PATCH_ENABLE_CONFIG_KEY);
 	s_enabled_game_cheat_cache = s_game_settings_interface->GetStringList(Patch::CHEATS_CONFIG_SECTION, Patch::PATCH_ENABLE_CONFIG_KEY);
+#ifdef ENABLE_VR
+	s_disabled_game_patch_cache = s_game_settings_interface->GetStringList(Patch::PATCHES_CONFIG_SECTION, Patch::PATCH_DISABLE_CONFIG_KEY);
+	s_game_patch_switches = VR::Mods::PatchSwitches(serial, crc);
+	s_as_shipped_cache.Invalidate();
+#endif
 }
 
 void FullscreenUI::DoCopyGameSettings()
@@ -2552,8 +2566,19 @@ void FullscreenUI::DrawEmulationSettingsPage()
 
 	MenuHeading(FSUI_CSTR("System Settings"));
 
+	std::string ee_rate_no_value;
+#ifdef ENABLE_VR
+	if (IsEditingGameSettings(bsi) && s_game_settings_entry)
+	{
+		ee_rate_no_value = s_as_shipped_cache.Get(s_game_settings_entry->serial, s_game_settings_entry->crc, []() {
+			return VR::Mods::AsShippedLabel(s_game_settings_entry->serial, s_game_settings_entry->crc, FSUI_VSTR("As Shipped"),
+				-3, std::size(ee_cycle_rate_settings), [](size_t i) { return Host::TranslateToString(TR_CONTEXT, ee_cycle_rate_settings[i]); });
+		});
+	}
+#endif
 	DrawIntListSetting(bsi, FSUI_ICONSTR(ICON_FA_GAUGE_HIGH, "EE Cycle Rate"), FSUI_CSTR("Underclocks or overclocks the emulated Emotion Engine CPU."),
-		"EmuCore/Speedhacks", "EECycleRate", 0, ee_cycle_rate_settings, std::size(ee_cycle_rate_settings), true, -3);
+		"EmuCore/Speedhacks", "EECycleRate", 0, ee_cycle_rate_settings, std::size(ee_cycle_rate_settings), true, -3, true,
+		ImGuiFullscreen::LAYOUT_MENU_BUTTON_HEIGHT, g_large_font, g_medium_font, ee_rate_no_value.empty() ? nullptr : ee_rate_no_value.c_str());
 	DrawIntListSetting(bsi, FSUI_ICONSTR(ICON_FA_ARROW_TREND_DOWN, "EE Cycle Skipping"),
 		FSUI_CSTR("Makes the emulated Emotion Engine skip cycles. Helps a small subset of games like SOTC. Most of the time it's harmful to performance."), "EmuCore/Speedhacks", "EECycleSkip", 0,
 		ee_cycle_skip_settings, std::size(ee_cycle_skip_settings), true);
@@ -5555,6 +5580,51 @@ void FullscreenUI::DrawPatchesOrCheatsSettingsPage(bool cheats)
 
 	for (const Patch::PatchInfo& pi : patch_list)
 	{
+#ifdef ENABLE_VR
+		const auto vr_switch = cheats ? s_game_patch_switches.end() :
+										std::find_if(s_game_patch_switches.begin(), s_game_patch_switches.end(),
+											[&pi](const VR::Mods::PatchSwitch& s) { return s.section == pi.name; });
+		if (vr_switch != s_game_patch_switches.end())
+		{
+			const VR::Mods::PatchRowState state =
+				VR::Mods::PatchRowStateOf(pi.name, true, enable_list, s_disabled_game_patch_cache);
+			const std::string by_entry = FSUI_STR("On, switched on by the Mods menu's") + " '" + vr_switch->name + "'";
+			const std::string state_text = state == VR::Mods::PatchRowState::OnByEntry ? by_entry :
+										   state == VR::Mods::PatchRowState::On         ? FSUI_STR("On, for this game") :
+																						 FSUI_STR("Off for this game (the Mods menu's entry then does not apply either)");
+			const std::string summary = pi.description.empty() ? state_text : pi.description + "\n" + state_text;
+			if (MenuButton(pi.name.c_str(), summary.c_str(), master_enable))
+			{
+				ImGuiFullscreen::ChoiceDialogOptions options;
+				options.emplace_back(by_entry, state == VR::Mods::PatchRowState::OnByEntry);
+				options.emplace_back(FSUI_STR("On, for this game"), state == VR::Mods::PatchRowState::On);
+				options.emplace_back(FSUI_STR("Off for this game"), state == VR::Mods::PatchRowState::OffByPlayer);
+				const bool game_settings = IsEditingGameSettings(bsi);
+				OpenChoiceDialog(pi.name.c_str(), false, std::move(options),
+					[game_settings, section, name = pi.name](s32 index, const std::string& title, bool checked) {
+						static constexpr VR::Mods::PatchRowChoice choices[] = {
+							VR::Mods::PatchRowChoice::ByEntry, VR::Mods::PatchRowChoice::PlayerOn, VR::Mods::PatchRowChoice::PlayerOff};
+						if (index >= 0 && index < static_cast<s32>(std::size(choices)))
+						{
+							auto lock = Host::GetSettingsLock();
+							SettingsInterface* bsi = GetEditingSettingsInterface(game_settings);
+							std::vector<std::string> enable = bsi->GetStringList(section, Patch::PATCH_ENABLE_CONFIG_KEY);
+							std::vector<std::string> disable = bsi->GetStringList(section, Patch::PATCH_DISABLE_CONFIG_KEY);
+							if (VR::Mods::ApplyPatchRowChoice(name, choices[index], enable, disable))
+							{
+								bsi->SetStringList(section, Patch::PATCH_ENABLE_CONFIG_KEY, enable);
+								bsi->SetStringList(section, Patch::PATCH_DISABLE_CONFIG_KEY, disable);
+								s_enabled_game_patch_cache = enable;
+								s_disabled_game_patch_cache = disable;
+								SetSettingsChanged(bsi);
+							}
+						}
+						CloseChoiceDialog();
+					});
+			}
+			continue;
+		}
+#endif
 		const auto enable_it = std::find(enable_list.begin(), enable_list.end(), pi.name);
 
 		bool state = (enable_it != enable_list.end());
@@ -5655,6 +5725,7 @@ void FullscreenUI::DrawGameFixesSettingsPage()
 
 #if 0
 TRANSLATE_NOOP("FullscreenUI", "Use Global Setting");
+TRANSLATE_NOOP("FullscreenUI", "As Shipped");
 TRANSLATE_NOOP("FullscreenUI", "Automatic binding failed, no devices are available.");
 TRANSLATE_NOOP("FullscreenUI", "Game title copied to clipboard.");
 TRANSLATE_NOOP("FullscreenUI", "Game serial copied to clipboard.");

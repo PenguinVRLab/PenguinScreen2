@@ -163,10 +163,8 @@ namespace VR::PadXR
 			return true;
 		if (a == Claim::Exclusive || b == Claim::Exclusive)
 			return false;
-#ifndef VR_PADXR_PLANTED_TWO_OWN
 		if (a == Claim::Own && b == Claim::Own)
 			return false;
-#endif
 		return true;
 	}
 
@@ -194,14 +192,12 @@ namespace VR::PadXR
 			return true;
 		for (size_t i = 0; i < a.buttons.size(); i++)
 		{
-#ifndef VR_PADXR_PLANTED_BUTTON_TWO_OWN
 			if (a.buttons[i] == Claim::Own && b.buttons[i] == Claim::Own)
 			{
 				if (bit)
 					*bit = static_cast<int>(i);
 				return false;
 			}
-#endif
 		}
 		return true;
 	}
@@ -268,9 +264,10 @@ namespace VR::PadXR
 		bool has_set = false;
 		u8 set = 0x80;
 		int add = 0;
+		int yield = 0;
 
 		void Clear() { *this = StickCell{}; }
-		bool Empty() const { return !has_own && !has_set && add == 0; }
+		bool Empty() const { return !has_own && !has_set && add == 0 && yield == 0; }
 
 		void Write(Claim mode, float value)
 		{
@@ -310,6 +307,12 @@ namespace VR::PadXR
 
 		void AddUnits(int units) { add += units; }
 
+		void WriteYield(float value)
+		{
+			if (std::isfinite(value))
+				yield += static_cast<int>(std::lround(std::clamp(value, -1.0f, 1.0f) * 127.0f));
+		}
+
 		void Merge(const StickCell& o)
 		{
 			if (o.has_own && !has_own)
@@ -323,17 +326,19 @@ namespace VR::PadXR
 				set = o.set;
 			}
 			add += o.add;
+			yield += o.yield;
 		}
 
-		u8 Apply(u8 real) const
+		u8 Apply(u8 real, bool player_moved = false) const
 		{
 			if (has_own)
 				return own;
 			if (has_set)
 				return set;
-			if (add == 0)
+			const int units = add + (player_moved ? 0 : yield);
+			if (units == 0)
 				return real;
-			return static_cast<u8>(std::clamp(static_cast<int>(real) + add, 0, 255));
+			return static_cast<u8>(std::clamp(static_cast<int>(real) + units, 0, 255));
 		}
 	};
 
@@ -349,15 +354,9 @@ namespace VR::PadXR
 
 	inline u32 MergeWord(u32 real, const WordCell& c)
 	{
-#ifdef VR_PADXR_PLANTED_LAST_WRITER
-		if (!c.Empty())
-			return (real & ~0xFFFFu) | (0xFFFFu & ~static_cast<u32>(c.press | (c.own_mask & c.own_down)));
-		return real;
-#else
 		u32 w = real & ~static_cast<u32>(c.press);
 		w = (w & ~static_cast<u32>(c.own_mask)) | (static_cast<u32>(c.own_mask) & ~static_cast<u32>(c.own_down));
 		return w;
-#endif
 	}
 
 	struct PressureCell

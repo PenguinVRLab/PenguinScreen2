@@ -3,6 +3,8 @@
 
 #pragma once
 
+#include "VR/ViewTier.h"
+
 #include "common/Pcsx2Types.h"
 
 #include <optional>
@@ -16,6 +18,7 @@ namespace VR::OptionsReadout
 		Global,
 		GameSettings,
 		Profile,
+		YourChoice,
 		Default,
 		NotAvailable,
 	};
@@ -32,8 +35,11 @@ namespace VR::OptionsReadout
 		bool vr_on = false;
 		bool running = false;
 
-		Setting<bool> stereo_mode{true}, stereo_use_profile{true}, head_camera{true}, game_fov{true}, world_projection{false},
+		Setting<bool> stereo_mode{true}, stereo_use_profile{true}, head_camera{true}, game_fov{true},
 			follows_patch_aspect{false};
+		bool has_view = false;
+		ViewTier::Decision view;
+		ViewTier::Set view_offered = 0;
 		Setting<float> stereo_separation{0.02f}, stereo_convergence{20.0f}, screen_distance{2.0f}, screen_height{1.4f},
 			screen_vertical_offset{0.0f}, screen_arc_deg{100.0f}, display_fit_fill{0.85f};
 		Setting<std::string> curve_fallback{"flat"};

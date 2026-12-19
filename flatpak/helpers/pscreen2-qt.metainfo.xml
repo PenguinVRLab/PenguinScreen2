@@ -36,6 +36,6 @@
   </requires>
   <content_rating type="oars-1.1"/>
     <releases>
-    <release version="1.0" date="2026-12-18" />
+    <release version="1.0.1" date="2026-12-19" />
   </releases>
   </component>

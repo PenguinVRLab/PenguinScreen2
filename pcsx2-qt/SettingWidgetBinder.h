@@ -1182,7 +1182,7 @@ namespace SettingWidgetBinder
 		}
 
 
-		auto value_changed = [widget, section = std::move(section), key = std::move(key), default_value, use_relative]() {
+		auto value_changed = [widget, section = std::move(section), key, default_value, use_relative]() {
 			const std::string new_value(widget->text().toStdString());
 			if (!new_value.empty())
 			{

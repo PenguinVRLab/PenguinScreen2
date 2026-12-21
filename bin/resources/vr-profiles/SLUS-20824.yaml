@@ -145,7 +145,7 @@ SLUS-20824:
   fov:
     default: game
     levers:
-      - name: cockpit-vfov
+      - name: fov-lever
         address: 0x0037F530
         encoding: f32
         calibration:
@@ -153,7 +153,7 @@ SLUS-20824:
           pairs: [[40.0, 65.81], [55.0, 85.57], [75.0, 107.51]]
     scenes:
       - label: cockpit
-        lever: cockpit-vfov
+        lever: fov-lever
         target: screen
         ramp: 0.0
         when:

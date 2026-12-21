@@ -56,7 +56,7 @@ SLUS-20851:
   fov:
     default: game
     levers:
-      - name: cockpit-focal
+      - name: fov-lever
         address: 0x00440830
         encoding: f32
         calibration:
@@ -64,7 +64,7 @@ SLUS-20851:
           pairs: [[243.11, 105.53], [269.05, 99.72], [360.17, 83.06], [571.26, 58.44], [686.21, 50.16]]
     scenes:
       - label: cockpit
-        lever: cockpit-focal
+        lever: fov-lever
         target: screen
         ramp: 0.0
         when: [ { address: 0x00959C0C, equals: 2, width: 1 },

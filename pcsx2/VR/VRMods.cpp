@@ -27,6 +27,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <initializer_list>
 #include <mutex>
 #include <cmath>
@@ -53,9 +54,16 @@ namespace
 	{
 		if (s.size() > 2 && s[0] == '0' && (s[1] == 'x' || s[1] == 'X'))
 			s = s.substr(2);
-		if (s.empty() || s.size() > 8)
+		if (s.empty() || s.size() > 8 || !std::all_of(s.begin(), s.end(), [](char c) { return std::isxdigit(static_cast<unsigned char>(c)) != 0; }))
 			return std::nullopt;
 		return StringUtil::FromChars<u32>(s, 16);
+	}
+
+	std::optional<u32> parseDigit(std::string_view s)
+	{
+		if (s.size() != 1 || s[0] < '0' || s[0] > '9')
+			return std::nullopt;
+		return static_cast<u32>(s[0] - '0');
 	}
 
 	bool parseWords(const ryml::ConstNodeRef& seq, std::vector<u32>& out, std::string& why)
@@ -80,8 +88,9 @@ namespace
 
 	std::optional<u32> parseFloatBits(std::string_view s)
 	{
-		const std::optional<float> f = StringUtil::FromChars<float>(s);
-		if (!f.has_value() || !std::isfinite(f.value()))
+		std::string_view rest;
+		const std::optional<float> f = StringUtil::FromChars<float>(s, &rest);
+		if (!f.has_value() || !rest.empty() || !std::isfinite(f.value()))
 			return std::nullopt;
 		u32 u;
 		std::memcpy(&u, &f.value(), 4);
@@ -115,22 +124,65 @@ namespace
 		return true;
 	}
 
-	bool parseAt(const ryml::ConstNodeRef& n, bool find, const char* what, u32& at, std::string& why)
+	std::optional<u32> parseHexWhole(std::string_view s)
+	{
+		return parseHex(s);
+	}
+
+	bool parseAt(const ryml::ConstNodeRef& n, bool find, const char* what, u32& at, std::string& why,
+		const char* under = "find:")
 	{
 		const bool a = n.has_child("address"), o = n.has_child("offset");
 		if (find ? (!o || a) : (!a || o))
 		{
-			why = fmt::format("{} {}", what,
-				find ? "under find: says 'offset' (and not 'address')" : "says 'address' (and 'offset' only under find:)");
+			why = find ? fmt::format("{} under {} says 'offset' (and not 'address')", what, under) :
+						 fmt::format("{} says 'address' (and 'offset' only under find:)", what);
 			return false;
 		}
-		const std::optional<u32> v = parseHex(nodeVal(n[find ? "offset" : "address"]));
+		const bool whole = find && std::string_view(under) == "at:";
+		const std::string_view text = nodeVal(n[find ? "offset" : "address"]);
+		const std::optional<u32> v = whole ? parseHexWhole(text) : parseHex(text);
 		if (!v.has_value())
 		{
-			why = fmt::format("{}: the {} is not hex", what, find ? "offset" : "address");
+			why = whole ? fmt::format("offset is not a hex number of up to 8 digits: '{}'", text) :
+						  fmt::format("{}: the {} is not hex", what, find ? "offset" : "address");
 			return false;
 		}
 		at = v.value();
+		return true;
+	}
+
+	bool parseRegion(const ryml::ConstNodeRef& a, VR::Mods::At& out, std::string& why)
+	{
+		if (!a.is_map() || !a.has_child("address") || !a.has_child("length") || !a.has_child("sha256") ||
+			a.num_children() != 3)
+		{
+			why = "at: gives exactly 'address', 'length' and 'sha256'";
+			return false;
+		}
+		const std::optional<u32> address = parseHexWhole(nodeVal(a["address"]));
+		const std::optional<u32> length = parseHexWhole(nodeVal(a["length"]));
+		if (!address.has_value() || !length.has_value())
+		{
+			why = fmt::format("at: {} is not a hex number of up to 8 digits: '{}'", !address.has_value() ? "address" : "length",
+				nodeVal(a[!address.has_value() ? "address" : "length"]));
+			return false;
+		}
+		out.address = address.value();
+		out.length = length.value();
+		if (out.length < 4 || out.length > VR::Mods::kAtPage || (out.address % VR::Mods::kAtPage) + out.length > VR::Mods::kAtPage)
+		{
+			why = "at: a region is 4 to 1000 (hex) bytes inside one 4 KiB page of the game's address space";
+			return false;
+		}
+		const std::string_view d = nodeVal(a["sha256"]);
+		if (d.size() != 64 || !std::all_of(d.begin(), d.end(), [](char c) { return std::isxdigit(static_cast<unsigned char>(c)) != 0; }))
+		{
+			why = "at: sha256 is 64 hex digits";
+			return false;
+		}
+		for (size_t i = 0; i < 32; i++)
+			out.sha256[i] = static_cast<u8>(StringUtil::FromChars<u32>(d.substr(2 * i, 2), 16).value_or(0));
 		return true;
 	}
 
@@ -160,7 +212,10 @@ namespace
 				}
 				else
 				{
-					const std::optional<u8> v = (tok.size() == 2) ? StringUtil::FromChars<u8>(tok, 16) : std::nullopt;
+					const std::optional<u8> v = (tok.size() == 2 && std::isxdigit(static_cast<unsigned char>(tok[0])) &&
+												  std::isxdigit(static_cast<unsigned char>(tok[1]))) ?
+													 StringUtil::FromChars<u8>(tok, 16) :
+													 std::nullopt;
 					if (!v.has_value())
 					{
 						why = fmt::format("find: bytes: '{}' is not a byte", tok);
@@ -197,7 +252,7 @@ namespace
 		}
 		if (f.has_child("align"))
 		{
-			const std::optional<u32> a = StringUtil::FromChars<u32>(nodeVal(f["align"]));
+			const std::optional<u32> a = parseDigit(nodeVal(f["align"]));
 			if (!a.has_value() || (a.value() != 1 && a.value() != 2 && a.value() != 4))
 			{
 				why = "find: align is 1, 2 or 4";
@@ -271,8 +326,9 @@ namespace
 					why = fmt::format("settings: unknown key '{}' (known: eeCycleRate)", k);
 					return false;
 				}
-				const std::optional<int> r = StringUtil::FromChars<int>(nodeVal(c));
-				if (!r.has_value() || r.value() < -3 || r.value() > 3)
+				std::string_view rest;
+				const std::optional<int> r = StringUtil::FromChars<int>(nodeVal(c), 10, &rest);
+				if (!r.has_value() || !rest.empty() || r.value() < -3 || r.value() > 3)
 				{
 					why = fmt::format("settings.eeCycleRate: '{}' is not a whole number from -3 to 3", nodeVal(c));
 					return false;
@@ -338,6 +394,23 @@ namespace
 				return false;
 		}
 		const bool find = out.find.has_value();
+		if (m.has_child("at"))
+		{
+			if (find)
+			{
+				why = "a fix gives 'find' or 'at', not both";
+				return false;
+			}
+			out.at.emplace();
+			if (!parseRegion(m["at"], out.at.value(), why))
+				return false;
+			if (m.has_child("guards"))
+			{
+				why = "a fix under at: has no guards: the digest stands for every byte of the region";
+				return false;
+			}
+		}
+		const bool by_offset = find || out.at.has_value();
 
 		if (m.has_child("guards"))
 		{
@@ -356,7 +429,7 @@ namespace
 				gd.equals = e.value();
 				if (g.has_child("width"))
 				{
-					const std::optional<u32> w = StringUtil::FromChars<u32>(nodeVal(g["width"]));
+					const std::optional<u32> w = parseDigit(nodeVal(g["width"]));
 					if (!w.has_value() || (w.value() != 1 && w.value() != 2 && w.value() != 4))
 					{
 						why = "a guard width is 1, 2 or 4";
@@ -434,18 +507,62 @@ namespace
 			for (const ryml::ConstNodeRef& w : m["ee"].children())
 			{
 				EeWord ew;
-				ew.relative = find;
-				if (!parseAt(w, find, "an ee word", ew.address, why) || !parseValue(w, ew.value, ew.original, why))
+				ew.relative = by_offset;
+				const bool under_at = out.at.has_value();
+				if (!parseAt(w, by_offset, "an ee word", ew.address, why, under_at ? "at:" : "find:"))
 					return false;
+				if (!under_at && !parseValue(w, ew.value, ew.original, why))
+					return false;
+				if (w.has_child("width"))
+				{
+					if (!under_at)
+					{
+						why = "an ee word has a 'width' only under at:";
+						return false;
+					}
+					const std::string_view wt = nodeVal(w["width"]);
+					if (wt.size() != 1 || (wt[0] != '1' && wt[0] != '2' && wt[0] != '4'))
+					{
+						why = "an ee word's width is 1, 2 or 4";
+						return false;
+					}
+					ew.width = static_cast<u8>(wt[0] - '0');
+				}
+				if (under_at)
+				{
+					if (ew.address % ew.width)
+					{
+						why = ew.width == 4 ? "an ee word's address or offset is 4-aligned" :
+											  "an ee word's offset is aligned to its width";
+						return false;
+					}
+					if (!parseValue(w, ew.value, ew.original, why))
+						return false;
+				}
 				if (find && !ew.original.has_value())
 				{
 					why = "an ee word under find: carries 'original' (F3)";
 					return false;
 				}
-				if ((!find && static_cast<u64>(ew.address) + 4 > EE_MAIN_RAM_BYTES) || ew.address % 4)
+				if (!under_at && ((!by_offset && static_cast<u64>(ew.address) + 4 > EE_MAIN_RAM_BYTES) || ew.address % 4))
 				{
-					why = fmt::format("ee {} {:#x} is not an aligned EE main-RAM {}", find ? "offset" : "address",
-						ew.address, find ? "offset" : "address");
+					why = fmt::format("ee {} {:#x} is not an aligned EE main-RAM {}", by_offset ? "offset" : "address",
+						ew.address, by_offset ? "offset" : "address");
+					return false;
+				}
+				if (ew.width < 4 && (ew.value >> (8 * ew.width)) != 0)
+				{
+					why = "an ee word's value fits its width";
+					return false;
+				}
+				if (out.at.has_value() && ew.original.has_value())
+				{
+					why = "an ee word under at: carries no 'original': the file holds no byte of the game";
+					return false;
+				}
+				if (out.at.has_value() && static_cast<u64>(ew.address) + ew.width > out.at->length)
+				{
+					why = "an ee word under at: lies inside the region";
 					return false;
 				}
 				out.ee.push_back(ew);
@@ -660,6 +777,19 @@ namespace
 			Host::AddKeyedOSDMessage("VRModsOverlap", std::move(text), 12.0f);
 		}
 		s_overlap_key = overlap_key;
+		for (auto it = s_active.begin(); it != s_active.end();)
+		{
+			if (!(*it)->at.has_value())
+			{
+				++it;
+				continue;
+			}
+			Console.WriteLnFmt("(VR) Mods: '{}' not applied: it places its words with at:, which this PS2 build reads "
+							   "but does not apply yet. [{}]",
+				(*it)->name, (*it)->source);
+			s_section_held.emplace_back(*it, "Uses at:, which this build reads but does not apply yet");
+			it = s_active.erase(it);
+		}
 		{
 			const std::vector<std::string> on_patches = Patch::GetActiveGamePatchNames();
 			s_bound_patches = on_patches;
@@ -710,7 +840,7 @@ namespace
 			Console.WriteLnFmt("(VR) Mods: '{}' not applied: the network adapter is on and its runs_in ({}) lists "
 							   "neither lan nor online. [{}]",
 				m->name, VR::Mods::RunsInText(*m), m->source);
-			if (!m->find.has_value() && !m->ee.empty() &&
+			if (!m->find.has_value() && !m->at.has_value() && !m->ee.empty() &&
 				std::all_of(m->ee.begin(), m->ee.end(), [](const VR::Mods::EeWord& w) {
 					return static_cast<u64>(w.address) + 4 <= EE_MAIN_RAM_BYTES && memRead32(w.address) == w.value;
 				}))
@@ -1390,8 +1520,13 @@ namespace VR::Mods
 			for (const ryml::ConstNodeRef& c : e["crcs"].children())
 			{
 				const std::optional<u32> v = parseHex(nodeVal(c));
-				if (v.has_value())
-					crcs.push_back(v.value());
+				if (!v.has_value())
+				{
+					L.issues.push_back(fmt::format("{}: skipped: a conversion's crcs: '{}' is not a hex CRC", f.path, nodeVal(c)));
+					refuse(fmt::format("a conversion's crcs: '{}' is not a hex CRC", nodeVal(c)));
+					return;
+				}
+				crcs.push_back(v.value());
 			}
 		}
 		if (crcs.empty())
@@ -1417,6 +1552,7 @@ namespace VR::Mods
 				continue;
 			}
 			mod.crcs = crcs;
+			mod.from_fallback = entry->fallback;
 			mod.name = fmt::format("{} v{}: {}", mod_name, mod_version, mod.name);
 			mod.version = name->version;
 			mod.slug = name->slug;
@@ -1581,7 +1717,7 @@ namespace VR::Mods
 		for (size_t j = 0; j < active.size(); j++)
 		{
 			const Mod& m = *active[j];
-			if (m.find.has_value())
+			if (m.find.has_value() || m.at.has_value())
 				continue;
 			for (const EeWord& w : m.ee)
 			{
@@ -1601,7 +1737,7 @@ namespace VR::Mods
 		for (size_t j = 0; j < active.size(); j++)
 		{
 			const Mod& m = *active[j];
-			if (m.find.has_value())
+			if (m.find.has_value() || m.at.has_value())
 				continue;
 			for (const Guard& g : m.guards)
 			{
@@ -1653,6 +1789,18 @@ namespace VR::Mods
 			c.a->name, c.a->source, c.b->name, c.b->source, what);
 	}
 
+	bool AppliesOnCrc(const Mod& m, u32 crc)
+	{
+		if (!m.crcs.empty() && std::find(m.crcs.begin(), m.crcs.end(), crc) == m.crcs.end())
+			return false;
+		if (m.from_fallback && crc != 0)
+		{
+			const VR::ProfileDB::Profile* p = VR::ProfileDB::Lookup(m.serial, crc);
+			return p && p->mod.has_value() && p->source_path == m.source;
+		}
+		return true;
+	}
+
 	namespace
 	{
 		std::vector<const Mod*> selectFrom(const std::vector<Mod>& mods, std::string_view serial, u32 crc, NetMode mode,
@@ -1664,7 +1812,7 @@ namespace VR::Mods
 		{
 			if (!m.enabled || m.serial != want)
 				continue;
-			if (!m.crcs.empty() && std::find(m.crcs.begin(), m.crcs.end(), crc) == m.crcs.end())
+			if (!AppliesOnCrc(m, crc))
 				continue;
 			if (!RunsInMode(m, mode))
 				continue;
@@ -1850,10 +1998,23 @@ namespace VR::Mods
 			if (g.has_child("role"))
 			{
 				const ryml::ConstNodeRef rw = g["role"];
-				const auto h = [&](const char* k) { return rw.is_map() && rw.has_child(ryml::to_csubstr(k)) ? parseHex(nodeVal(rw[ryml::to_csubstr(k)])) : std::nullopt; };
+				const char* unreadable = nullptr;
+				const auto h = [&](const char* k) -> std::optional<u32> {
+					if (!rw.is_map() || !rw.has_child(ryml::to_csubstr(k)))
+						return std::nullopt;
+					const std::optional<u32> v = parseHex(nodeVal(rw[ryml::to_csubstr(k)]));
+					if (!v.has_value() && !unreadable)
+						unreadable = k;
+					return v;
+				};
 				RoleWord w;
 				const std::optional<u32> host = h("host"), joiner = h("joiner"), addr = h("address"), ptr = h("pointer"),
 										 off = h("offset");
+				if (unreadable)
+				{
+					why = fmt::format("netplay.gate.role.{}: '{}' is not hex", unreadable, nodeVal(rw[ryml::to_csubstr(unreadable)]));
+					return false;
+				}
 				w.via_pointer = ptr.has_value();
 				const bool placed = w.via_pointer ? (!addr.has_value() && off.has_value()) : addr.has_value();
 				if (!host.has_value() || !joiner.has_value() || host.value() == joiner.value() || !placed)
@@ -2049,7 +2210,7 @@ namespace VR::Mods
 					}
 				}
 			}
-			if (m.ee.empty())
+			if (m.ee.empty() || m.at.has_value())
 				continue;
 			u32 base = 0;
 			if (m.find.has_value())
@@ -2195,8 +2356,8 @@ namespace VR::Mods
 		if (ram && !m.ee.empty())
 		{
 			u32 base = 0;
-			bool placed = true;
-			if (m.find.has_value())
+			bool placed = !m.at.has_value();
+			if (placed && m.find.has_value())
 			{
 				u32 at = 0;
 				placed = FindSearch(m, ram, ram_size, &at) == 1;
@@ -2309,7 +2470,7 @@ namespace VR::Mods
 				f.has_ee |= !m.ee.empty();
 				f.has_vu1 |= !m.vu1.empty();
 				f.has_find |= m.find.has_value();
-				crc_ok |= m.crcs.empty() || std::find(m.crcs.begin(), m.crcs.end(), crc) != m.crcs.end();
+				crc_ok |= AppliesOnCrc(m, crc);
 				in_set |= std::find(on.begin(), on.end(), &m) != on.end();
 				if (bound_here && f.not_here.empty())
 					for (const auto& h : s_section_held)
@@ -2386,7 +2547,7 @@ namespace VR::Mods
 			{
 				std::vector<const Mod*> active;
 				for (const Mod* m : set)
-					if ((m->crcs.empty() || std::find(m->crcs.begin(), m->crcs.end(), crc) != m->crcs.end()) && RunsInMode(*m, mode))
+					if (AppliesOnCrc(*m, crc) && RunsInMode(*m, mode))
 						active.push_back(m);
 				for (const Collision& c : DropCollisions(active))
 				{
@@ -2459,7 +2620,7 @@ namespace VR::Mods
 
 		bool listsCrc(const Mod& m, u32 crc)
 		{
-			return crc == 0 || m.crcs.empty() || std::find(m.crcs.begin(), m.crcs.end(), crc) != m.crcs.end();
+			return crc == 0 || AppliesOnCrc(m, crc);
 		}
 
 		std::vector<const Mod*> bindsAsSelect(const std::vector<FileFix>& fixes, u32 crc, NetMode mode)
@@ -2645,7 +2806,7 @@ namespace VR::Mods
 
 	std::string NotHereReason(const Mod& m, u32 crc, NetMode mode)
 	{
-		if (crc != 0 && !m.crcs.empty() && std::find(m.crcs.begin(), m.crcs.end(), crc) == m.crcs.end())
+		if (crc != 0 && !AppliesOnCrc(m, crc))
 			return "Not for this disc";
 		if (!RunsInMode(m, mode))
 			return mode == NetMode::Offline ? "Not in offline play" : "Not in LAN or online play";

@@ -45,6 +45,16 @@ namespace VR::Mods
 		u32 value = 0;
 		std::optional<u32> original;
 		bool relative = false;
+		u8 width = 4;
+	};
+
+	inline constexpr u32 kAtPage = 4096;
+
+	struct At
+	{
+		u32 address = 0;
+		u32 length = 0;
+		std::array<u8, 32> sha256{};
 	};
 
 	struct Find
@@ -116,6 +126,7 @@ namespace VR::Mods
 		std::vector<OnlineApproval> online_approval;
 		bool user = false;
 		std::vector<u32> crcs;
+		bool from_fallback = false;
 		bool enabled = true;
 		bool restart_required = true;
 		bool own_enabled = true;
@@ -123,6 +134,7 @@ namespace VR::Mods
 		std::vector<Vu1Patch> vu1;
 		std::vector<EeWord> ee;
 		std::optional<Find> find;
+		std::optional<At> at;
 		std::optional<int> ee_cycle_rate;
 		std::vector<std::string> patch_sections;
 	};
@@ -239,6 +251,7 @@ namespace VR::Mods
 	std::vector<Mod> ModsOf(std::string_view serial);
 	std::string CollidesWith(const std::vector<Mod>& mods, std::string_view slug, const std::vector<std::string>& on);
 	std::vector<const Mod*> Select(std::string_view serial, u32 crc, NetMode mode, std::vector<Collision>* collisions = nullptr);
+	bool AppliesOnCrc(const Mod& m, u32 crc);
 	std::vector<const Mod*> Select(std::string_view serial, u32 crc);
 	bool NeedsGate(const Mod& m);
 	bool NeedsRoleWord(const Mod& m);

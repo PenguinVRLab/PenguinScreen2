@@ -31,7 +31,7 @@ SLUS-20919:
   fov:
     default: game
     levers:
-      - name: lens
+      - name: fov-lever
         address: 0x00B2EE50
         encoding: f32
         readback: 0x00B2ECB0
@@ -40,7 +40,7 @@ SLUS-20919:
           pairs: [[12.6, 107.0], [18.0, 89.2], [27.0, 66.7]]
     scenes:
       - label: first-person
-        lever: lens
+        lever: fov-lever
         target: screen
         ramp: 0.0
         when: [ { address: 0x00B2EE30, equals: 4, width: 4 } ]

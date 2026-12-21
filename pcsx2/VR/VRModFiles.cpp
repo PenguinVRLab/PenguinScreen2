@@ -170,6 +170,20 @@ namespace VR::ModFiles
 				return fail(fmt::format("restart_required: '{}' is not true or false", val(e["restart_required"])));
 			entry.restart_required = rr.value();
 		}
+		if (e.has_child("fallback"))
+		{
+			const std::optional<bool> fb = trueOrFalse(e["fallback"]);
+			if (!fb.has_value())
+			{
+				const ryml::ConstNodeRef fbn = e["fallback"];
+				if (fbn.is_seq() || fbn.is_map())
+					return fail(fmt::format("fallback: a {} is not true or false", fbn.is_seq() ? "list" : "map"));
+				return fail(fmt::format("fallback: '{}' is not true or false", val(fbn)));
+			}
+			if (entry.kind != Kind::Conversion)
+				return fail("fallback: is for a conversion");
+			entry.fallback = fb.value();
+		}
 		if (e.has_child("dependencies"))
 		{
 			const ryml::ConstNodeRef d = e["dependencies"];
@@ -197,7 +211,7 @@ namespace VR::ModFiles
 
 		if (entry.kind == Kind::Feature)
 		{
-			for (const char* k : {"ee", "ram", "vu1", "find", "guards", "fixes"})
+			for (const char* k : {"ee", "ram", "vu1", "find", "at", "guards", "fixes"})
 			{
 				if (e.has_child(ryml::to_csubstr(k)))
 					return fail(fmt::format("a feature switches emulator code and carries no '{}:'", k));
@@ -643,6 +657,7 @@ namespace VR::ModFiles
 		{
 			std::string kind;
 			std::optional<bool> enabled;
+			bool fallback = false;
 		};
 
 		Peek peek(const std::string& path)
@@ -662,6 +677,8 @@ namespace VR::ModFiles
 				out.kind = std::string(val(e["kind"]));
 			if (e.has_child("enabled"))
 				out.enabled = trueOrFalse(e["enabled"]);
+			if (e.has_child("fallback"))
+				out.fallback = out.kind == "conversion" && trueOrFalse(e["fallback"]).value_or(false);
 			return out;
 		}
 	}
@@ -772,6 +789,7 @@ namespace VR::ModFiles
 	std::vector<File> Scan(std::vector<std::string>* notes)
 	{
 		std::vector<File> user, shipped, out;
+		std::vector<size_t> fallback_out;
 		scanDir(EmuFolders::VRMods, true, user);
 		scanDir(Path::Combine(EmuFolders::Resources, kShippedDirName), false, shipped);
 		std::unordered_map<std::string, size_t> user_keys;
@@ -783,6 +801,15 @@ namespace VR::ModFiles
 		for (File& f : shipped)
 		{
 			const auto it = user_keys.find(relKey(f.path));
+			if (it != user_keys.end() && peek(out[it->second].path).fallback)
+			{
+				if (notes)
+					notes->push_back(fmt::format("{} is a fallback: the shipped file of the same name {} loads instead",
+						out[it->second].path, f.path));
+				fallback_out.push_back(it->second);
+				out.push_back(std::move(f));
+				continue;
+			}
 			if (it != user_keys.end())
 			{
 				if (notes)
@@ -812,8 +839,28 @@ namespace VR::ModFiles
 				groups[StringUtil::toLower(names.back()->serial) + "/" + names.back()->slug].push_back(i);
 		}
 		std::vector<bool> keep(out.size(), true);
-		for (const auto& [key, idx] : groups)
+		for (const size_t i : fallback_out)
+			keep[i] = false;
+		for (auto& [key, idx] : groups)
 		{
+			if (std::any_of(idx.begin(), idx.end(), [&out](size_t i) { return !out[i].user; }))
+			{
+				std::vector<size_t> rest;
+				for (const size_t i : idx)
+				{
+					if (out[i].user && keep[i] && peek(out[i].path).fallback)
+					{
+						keep[i] = false;
+						if (notes)
+							notes->push_back(fmt::format("{} is a fallback: a shipped version of {} loads instead", out[i].path,
+								names[i]->slug));
+						continue;
+					}
+					if (keep[i])
+						rest.push_back(i);
+				}
+				idx = std::move(rest);
+			}
 			if (idx.size() < 2)
 				continue;
 			const auto number = [&names](size_t i) { return names[i]->number; };

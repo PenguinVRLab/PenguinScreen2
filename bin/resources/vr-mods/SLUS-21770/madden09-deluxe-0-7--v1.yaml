@@ -1,0 +1,19 @@
+# SPDX-FileCopyrightText: 2026 Patrick Carey <patrickfcarey@gmail.com>
+# SPDX-License-Identifier: CC-BY-NC-4.0
+# Original vr-mods DATA (not GPL program code; not derived from PCSX2 or any game). Non-commercial
+# use/share/adapt with attribution; COMMERCIAL RIGHTS RESERVED. See vr-mods/LICENSE.md.
+# About, not of (vr-mods/LICENSE.md, "Not ours"): this entry describes the Madden 09 Deluxe total conversion so
+# PenguinScreen2 can tell its discs apart by CRC, show its name and load its texture pack. The conversion and its
+# textures belong to the Madden Deluxe team (mod.by). No part of them is in this file; nothing here licenses, grants
+# or claims them, and the name appears only to identify the conversion.
+SLUS-21770:
+  kind: conversion
+  origin: PenguinVR
+  version: "1"
+  enabled: true
+  name: "Madden 09 Deluxe 0.7"
+  notes: "Data about the Madden Deluxe team's conversion (0.7): the disc CRC that tells it from Madden NFL 09, the flat screen tier and the texture pack it loads. No VR camera is described for it yet."
+  mod: { name: "Madden 09 Deluxe", version: "0.7", by: "the Madden Deluxe team" }
+  crcs: [0x0647B0F8]
+  tiers: [screen]
+  textures: { pack: madden09deluxe-0-7, classicNames: true }

@@ -75,7 +75,7 @@ SLUS-20090:
   fov:
     default: game
     levers:
-      - name: zoom-target
+      - name: fov-lever
         address: 0x108
         encoding: f32
         base: { pointer: 0x003A40A4, validate: { offset: 0x10, equals: 0xDF } }
@@ -87,7 +87,7 @@ SLUS-20090:
           - { address: 0x003A17D4, stock: 1.6666666, reference: 60.0 }
     scenes:
       - label: first-person
-        lever: zoom-target
+        lever: fov-lever
         target: screen
         ramp: 0.0
         when:

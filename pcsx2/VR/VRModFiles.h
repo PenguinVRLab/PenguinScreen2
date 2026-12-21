@@ -99,6 +99,7 @@ namespace VR::ModFiles
 		bool list_form = false;
 		bool enabled = false;
 		bool restart_required = true;
+		bool fallback = false;
 		std::vector<Dependency> dependencies;
 	};
 

@@ -799,6 +799,7 @@ namespace VR::ProfileDB
 		std::string notes;
 		std::string source_path;
 		bool from_user_folder = false;
+		bool fallback = false;
 	};
 
 	void EnsureLoaded();

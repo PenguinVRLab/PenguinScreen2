@@ -29,6 +29,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <map>
 #include <mutex>
 #include <optional>
 #include <regex>
@@ -114,6 +115,57 @@ static std::optional<float> parseWholeFloat(std::string_view text, const std::st
 		return std::nullopt;
 	}
 	return v;
+}
+
+static std::string_view trimNumber(std::string_view text)
+{
+	const auto is_ws = [](const char c) { return c == ' ' || c == '\t' || c == '\r' || c == '\n'; };
+	while (!text.empty() && is_ws(text.front()))
+		text.remove_prefix(1);
+	while (!text.empty() && is_ws(text.back()))
+		text.remove_suffix(1);
+	return text;
+}
+
+template <typename T>
+static std::optional<T> readWholeInt(const std::string_view trimmed, const int base, std::string_view* rest)
+{
+	std::string_view digits = trimmed;
+	if (base == 16 && digits.size() > 2 && digits[0] == '0' && (digits[1] == 'x' || digits[1] == 'X'))
+		digits.remove_prefix(2);
+	return StringUtil::FromChars<T>(digits, base, rest);
+}
+
+template <typename T>
+static std::optional<T> parseWholeInt(std::string_view text, const std::string_view key, const int base = 10)
+{
+	text = trimNumber(text);
+	std::string_view rest;
+	const std::optional<T> v = readWholeInt<T>(text, base, &rest);
+	if (!v.has_value())
+		return std::nullopt;
+	if (!rest.empty())
+	{
+		Console.WarningFmt("(VR) ProfileDB: refused {} = '{}' (not a whole number)", key, text);
+		return std::nullopt;
+	}
+	return v;
+}
+
+template <typename T>
+static bool notWhole(const std::string_view text, const int base = 10)
+{
+	std::string_view rest;
+	return readWholeInt<T>(trimNumber(text), base, &rest).has_value() && !rest.empty();
+}
+
+template <typename T>
+static std::optional<T> wholeIntQuiet(std::string_view text, const int base = 10)
+{
+	text = trimNumber(text);
+	std::string_view rest;
+	const std::optional<T> v = readWholeInt<T>(text, base, &rest);
+	return (v.has_value() && rest.empty()) ? v : std::nullopt;
 }
 
 static std::optional<VR::ProfileDB::Tier> parseTier(const std::string_view s)
@@ -826,7 +878,7 @@ static void warnHexTrap(const std::string_view serial, const std::string_view ra
 	const bool has_prefix = (raw.size() > 2 && raw[0] == '0' && (raw[1] == 'x' || raw[1] == 'X'));
 	if (has_prefix)
 		return;
-	const std::optional<u32> dec = StringUtil::FromChars<u32>(raw, 10);
+	const std::optional<u32> dec = wholeIntQuiet<u32>(raw);
 	if (dec.has_value() && dec.value() != parsed)
 		Console.WarningFmt("(VR) ProfileDB: Serial '{}' {} '{}' is parsed as HEX {:#x}; if you meant "
 						   "decimal {}, write it 0x-prefixed.", serial, field, raw, parsed, dec.value());
@@ -881,7 +933,12 @@ static bool parseGuardList(const std::string_view serial, const ryml::ConstNodeR
 		guard.not_equals = has_ne;
 		if (g.has_child("width"))
 		{
-			const std::optional<u32> wdt = StringUtil::FromChars<u32>(nodeVal(g["width"]));
+			const std::optional<u32> wdt = parseWholeInt<u32>(nodeVal(g["width"]), "width");
+			if (notWhole<u32>(nodeVal(g["width"])))
+			{
+				Console.WarningFmt("(VR) ProfileDB: Serial '{}' has a {} whose width is not a whole number; skipping it.", serial, what);
+				continue;
+			}
 			if (wdt.has_value() && (wdt.value() == 1 || wdt.value() == 2 || wdt.value() == 4))
 				guard.width = static_cast<u8>(wdt.value());
 		}
@@ -1637,7 +1694,7 @@ static bool parseAobPattern(std::string_view str, std::vector<u8>& pattern, std:
 		}
 		if (tok.size() != 2)
 			return false;
-		const std::optional<u32> b = StringUtil::FromChars<u32>(tok, 16);
+		const std::optional<u32> b = parseWholeInt<u32>(tok, "pattern", 16);
 		if (!b.has_value() || b.value() > 0xFF)
 			return false;
 		pattern.push_back(static_cast<u8>(b.value()));
@@ -1657,30 +1714,40 @@ static std::optional<VR::ProfileDB::CameraBase> parseCameraBase(const std::strin
 		const std::optional<u32> ia = bnode.has_child("indexAddr") ? parseAddress(nodeVal(bnode["indexAddr"])) : std::nullopt;
 		const std::optional<s64> ao = bnode.has_child("arrayOffset") ? parseSignedOffset(nodeVal(bnode["arrayOffset"])) : std::nullopt;
 		const std::optional<u32> st = bnode.has_child("stride") ? parseHexU32(nodeVal(bnode["stride"])) : std::nullopt;
-		if (ib.has_value() && ia.has_value() && st.has_value() && st.value() != 0)
+		if (bnode.has_child("arrayOffset") && !ao.has_value())
+		{
+			Console.WarningFmt("(VR) ProfileDB: Serial '{}' camera.base arrayOffset '{}' is not a signed hex offset; ignoring the base.",
+				serial, nodeVal(bnode["arrayOffset"]));
+		}
+		else if (ib.has_value() && ia.has_value() && st.has_value() && st.value() != 0)
 		{
 			base.is_indexed = true;
 			base.indexed_base = ib.value();
 			base.index_addr = ia.value();
 			base.array_offset = ao.value_or(0);
 			base.stride = st.value();
+			base_ok = true;
 			if (bnode.has_child("indexWidth"))
 			{
-				const std::optional<u32> iw = StringUtil::FromChars<u32>(nodeVal(bnode["indexWidth"]));
+				const std::optional<u32> iw = parseWholeInt<u32>(nodeVal(bnode["indexWidth"]), "indexWidth");
 				if (iw.has_value() && (iw.value() == 1 || iw.value() == 2 || iw.value() == 4))
 					base.index_width = static_cast<u8>(iw.value());
+				else if (notWhole<u32>(nodeVal(bnode["indexWidth"])))
+				{
+					Console.WarningFmt("(VR) ProfileDB: Serial '{}' camera.base indexWidth is not a whole number; ignoring the base.", serial);
+					base_ok = false;
+				}
 			}
-			base_ok = true;
 			const std::optional<u32> cnt =
-				bnode.has_child("count") ? StringUtil::FromChars<u32>(nodeVal(bnode["count"])) : std::nullopt;
-			if (!cnt.has_value() || cnt.value() == 0 || cnt.value() > 65536)
+				bnode.has_child("count") ? parseWholeInt<u32>(nodeVal(bnode["count"]), "count") : std::nullopt;
+			if (base_ok && (!cnt.has_value() || cnt.value() == 0 || cnt.value() > 65536))
 			{
 				Console.WarningFmt("(VR) ProfileDB: Serial '{}' camera.base indexed mode needs `count:` (the number of "
 								   "elements, decimal 1..65536) so a runtime index cannot run off the array; ignoring the base.",
 					serial);
 				base_ok = false;
 			}
-			else
+			else if (base_ok)
 			{
 				base.count = cnt.value();
 				const s64 last = static_cast<s64>(base.indexed_base) + base.array_offset +
@@ -2222,7 +2289,7 @@ static std::optional<VR::ProfileDB::CameraProfile> parseCamera(const std::string
 		const auto readReg = [&](const ryml::ConstNodeRef& n, const char* key, u8& dst) {
 			if (!n.has_child(key))
 				return;
-			const std::optional<u32> r = StringUtil::FromChars<u32>(nodeVal(n[key]));
+			const std::optional<u32> r = parseWholeInt<u32>(nodeVal(n[key]), key);
 			if (r.has_value() && r.value() <= 31)
 				dst = static_cast<u8>(r.value());
 			else
@@ -2326,7 +2393,7 @@ static std::optional<VR::ProfileDB::CameraProfile> parseCamera(const std::string
 		CameraDirectLook dl;
 		std::string why;
 
-		const auto parseRegister = [](const std::string_view text) -> std::optional<u8> {
+		const auto parseRegister = [](const std::string_view text, const char* key) -> std::optional<u8> {
 			static const char* const names[32] = {"zero", "at", "v0", "v1", "a0", "a1", "a2", "a3", "t0", "t1", "t2",
 				"t3", "t4", "t5", "t6", "t7", "s0", "s1", "s2", "s3", "s4", "s5", "s6", "s7", "t8", "t9", "k0", "k1",
 				"gp", "sp", "fp", "ra"};
@@ -2335,7 +2402,7 @@ static std::optional<VR::ProfileDB::CameraProfile> parseCamera(const std::string
 				if (StringUtil::compareNoCase(text, names[i]))
 					return i;
 			}
-			const std::optional<u32> n = StringUtil::FromChars<u32>(text);
+			const std::optional<u32> n = parseWholeInt<u32>(text, key);
 			if (n.has_value() && n.value() <= 31)
 				return static_cast<u8>(n.value());
 			return std::nullopt;
@@ -2385,8 +2452,8 @@ static std::optional<VR::ProfileDB::CameraProfile> parseCamera(const std::string
 						  "`eye` + `target` (the registers that hold the two points' addresses)";
 					return std::nullopt;
 				}
-				const std::optional<u8> r = has_dir ? parseRegister(nodeVal(n["direction"])) : parseRegister(nodeVal(n["target"]));
-				const std::optional<u8> e = has_eye ? parseRegister(nodeVal(n["eye"])) : std::optional<u8>(static_cast<u8>(0));
+				const std::optional<u8> r = has_dir ? parseRegister(nodeVal(n["direction"]), "direction") : parseRegister(nodeVal(n["target"]), "target");
+				const std::optional<u8> e = has_eye ? parseRegister(nodeVal(n["eye"]), "eye") : std::optional<u8>(static_cast<u8>(0));
 				if (!r.has_value() || r.value() == 0 || !e.has_value() || (has_eye && e.value() == 0) || r.value() == e.value())
 				{
 					why = "aim's registers are not integer registers (fp, a1, ... or 1..31), or name the same one twice";
@@ -2403,7 +2470,7 @@ static std::optional<VR::ProfileDB::CameraProfile> parseCamera(const std::string
 			}
 			else if (has_reg)
 			{
-				const std::optional<u8> r = parseRegister(nodeVal(n["register"]));
+				const std::optional<u8> r = parseRegister(nodeVal(n["register"]), "register");
 				if (!r.has_value() || r.value() == 0)
 				{
 					why = fmt::format("{} register is not an integer register (s2, a1, ... or 1..31)", axis);
@@ -2428,8 +2495,8 @@ static std::optional<VR::ProfileDB::CameraProfile> parseCamera(const std::string
 				const std::optional<u32> who = n.has_child("caller") ? parseAddress(nodeVal(n["caller"])) : std::nullopt;
 				const auto parseOffset = [](const std::string_view t) -> std::optional<u32> {
 					if (t.size() > 2 && t[0] == '0' && (t[1] == 'x' || t[1] == 'X'))
-						return StringUtil::FromChars<u32>(t.substr(2), 16);
-					return StringUtil::FromChars<u32>(t);
+						return parseWholeInt<u32>(t, "callerAt", 16);
+					return parseWholeInt<u32>(t, "callerAt");
 				};
 				const std::optional<u32> at = n.has_child("callerAt") ? parseOffset(nodeVal(n["callerAt"])) : std::nullopt;
 				if (!who.has_value() || !at.has_value() || who.value() == 0 || at.value() == 0 || (at.value() & 3) != 0 ||
@@ -2887,7 +2954,7 @@ static void readOptionalS32(const std::string_view serial, const ryml::ConstNode
 {
 	if (!node.has_child(key))
 		return;
-	const std::optional<s32> v = StringUtil::FromChars<s32>(nodeVal(node[key]));
+	const std::optional<s32> v = parseWholeInt<s32>(nodeVal(node[key]), key);
 	if (v.has_value())
 		dst = v.value();
 	else
@@ -3449,14 +3516,14 @@ static std::optional<VR::ProfileDB::SpatialControlSpec> parseControlEntry(const 
 
 	if (c.has_child("pad"))
 	{
-		const std::optional<u32> v = StringUtil::FromChars<u32>(nodeVal(c["pad"]));
+		const std::optional<u32> v = parseWholeInt<u32>(nodeVal(c["pad"]), "pad");
 		if (!v.has_value() || v.value() < 1 || v.value() > 8)
 			return reject("pad must be 1..8 (the DualShock port, 1-based)");
 		spec.pad_port = v.value() - 1;
 	}
 	if (c.has_child("usbPort"))
 	{
-		const std::optional<u32> v = StringUtil::FromChars<u32>(nodeVal(c["usbPort"]));
+		const std::optional<u32> v = parseWholeInt<u32>(nodeVal(c["usbPort"]), "usbPort");
 		if (!v.has_value() || v.value() < 1 || v.value() > 2)
 			return reject("usbPort must be 1 or 2 (1-based)");
 		spec.usb_port = static_cast<int>(v.value()) - 1;
@@ -3806,8 +3873,8 @@ static std::optional<VR::ProfileDB::ProjectionProfile> parseProjectionAxes(const
 		if (!h.is_map() || !h.has_child("frames") || !h.has_child("enter"))
 			return refuse("hold must be a map { frames: 0..120, enter: 1..60 }");
 		warnUnknownKeys(serial, h, "projection hold", {"frames", "enter"});
-		const std::optional<u32> hf = StringUtil::FromChars<u32>(nodeVal(h["frames"]));
-		const std::optional<u32> hk = StringUtil::FromChars<u32>(nodeVal(h["enter"]));
+		const std::optional<u32> hf = parseWholeInt<u32>(nodeVal(h["frames"]), "frames");
+		const std::optional<u32> hk = parseWholeInt<u32>(nodeVal(h["enter"]), "enter");
 		if (!hf.has_value() || hf.value() > 120)
 			return refuse("hold.frames must be 0..120 reads");
 		if (!hk.has_value() || hk.value() < 1 || hk.value() > 60)
@@ -3864,7 +3931,7 @@ static std::optional<VR::ProfileDB::ProjectionProfile> parseProjectionAxes(const
 			u32 max_age = 2;
 			if (h.has_child("maxAge"))
 			{
-				const std::optional<u32> m = StringUtil::FromChars<u32>(nodeVal(h["maxAge"]));
+				const std::optional<u32> m = parseWholeInt<u32>(nodeVal(h["maxAge"]), "maxAge");
 				if (!m.has_value() || m.value() < 1 || m.value() > 8)
 					return refuse(fmt::format("axes.{}.drawn.hook.maxAge must be 1..8 vsyncs", name));
 				max_age = m.value();
@@ -3936,7 +4003,7 @@ static std::optional<VR::ProfileDB::ProjectionProfile> parseProjectionAxes(const
 						reg = i;
 				if (reg < 0)
 				{
-					const std::optional<u32> n = StringUtil::FromChars<u32>(b);
+					const std::optional<u32> n = parseWholeInt<u32>(b, "base");
 					if (n.has_value() && n.value() >= 1 && n.value() <= 31)
 						reg = static_cast<int>(n.value());
 				}
@@ -3957,7 +4024,7 @@ static std::optional<VR::ProfileDB::ProjectionProfile> parseProjectionAxes(const
 			int seen = 0, inversions = 0, bsign = 1, perm[3] = {0, 0, 0};
 			for (const ryml::ConstNodeRef& e : bn.children())
 			{
-				const std::optional<s32> v = StringUtil::FromChars<s32>(nodeVal(e));
+				const std::optional<s32> v = parseWholeInt<s32>(nodeVal(e), "basis");
 				const int a = v.has_value() ? (v.value() < 0 ? -v.value() : v.value()) : 0;
 				if (!v.has_value() || a < 1 || a > 3 || (seen & (1 << a)))
 					return refuse("axes.rotation.drawn.hook.basis must be a signed permutation of rows 1, 2, 3");
@@ -3973,7 +4040,7 @@ static std::optional<VR::ProfileDB::ProjectionProfile> parseProjectionAxes(const
 				return refuse("axes.rotation.drawn.hook.basis is a mirror (determinant -1): the view would turn inside out");
 			if (h.has_child("maxAge"))
 			{
-				const std::optional<u32> m = StringUtil::FromChars<u32>(nodeVal(h["maxAge"]));
+				const std::optional<u32> m = parseWholeInt<u32>(nodeVal(h["maxAge"]), "maxAge");
 				if (!m.has_value() || m.value() < 1 || m.value() > 8)
 					return refuse("axes.rotation.drawn.hook.maxAge must be 1..8 vsyncs");
 				out.visit_max_age = m.value();
@@ -3992,7 +4059,7 @@ static std::optional<VR::ProfileDB::ProjectionProfile> parseProjectionAxes(const
 			bool op_rolls = false;
 			if (b.has_child("lever"))
 			{
-				const std::optional<u32> op = StringUtil::FromChars<u32>(nodeVal(b["lever"]));
+				const std::optional<u32> op = parseWholeInt<u32>(nodeVal(b["lever"]), "lever");
 				if (!op.has_value() || !camera.has_value() || op.value() >= camera->matrix_writes.size())
 					return refuse("axes.rotation.body.lever names no camera.matrixWrites op");
 				const CameraMatrixOp& mop = camera->matrix_writes[op.value()];
@@ -4026,7 +4093,7 @@ static std::optional<VR::ProfileDB::ProjectionProfile> parseProjectionAxes(const
 			if (!m.is_map() || !m.has_child("address") || !m.has_child("op"))
 				return refuse("axes.rotation.drawn.matrix needs `address` and `op` (the camera.matrixWrites index)");
 			const std::optional<u32> a = address(m["address"]);
-			const std::optional<u32> op = StringUtil::FromChars<u32>(nodeVal(m["op"]));
+			const std::optional<u32> op = parseWholeInt<u32>(nodeVal(m["op"]), "op");
 			if (!a.has_value())
 				return refuse("axes.rotation.drawn.matrix.address is not an aligned main-RAM address");
 			if (!op.has_value() || !camera.has_value() || op.value() >= camera->matrix_writes.size())
@@ -4138,7 +4205,7 @@ static std::optional<VR::ProfileDB::ProjectionProfile> parseProjectionAxes(const
 			if (bk == "minusOwn")
 			{
 				body = PP::Body::MinusOwn;
-				op = StringUtil::FromChars<u32>(nodeVal(b["minusOwn"]));
+				op = parseWholeInt<u32>(nodeVal(b["minusOwn"]), "minusOwn");
 				if (!op.has_value() || op.value() > 63)
 					return refuse(fmt::format("axes.{}.body.minusOwn is not a camera.writes index", name));
 			}
@@ -4146,7 +4213,7 @@ static std::optional<VR::ProfileDB::ProjectionProfile> parseProjectionAxes(const
 				body = PP::Body::Identity;
 			else if (bk == "anchored")
 			{
-				op = StringUtil::FromChars<u32>(nodeVal(b["anchored"]));
+				op = parseWholeInt<u32>(nodeVal(b["anchored"]), "anchored");
 				if (!op.has_value() || op.value() > 63)
 					return refuse(fmt::format("axes.{}.body.anchored is not a camera.writes index", name));
 			}
@@ -4300,7 +4367,7 @@ static std::optional<VR::ProfileDB::ProjectionProfile> parseProjectionAxes(const
 				return refuse("timing frameAges must list 1 to 4 ages");
 			for (const ryml::ConstNodeRef& e : as.children())
 			{
-				const std::optional<u32> a = StringUtil::FromChars<u32>(nodeVal(e));
+				const std::optional<u32> a = parseWholeInt<u32>(nodeVal(e), "frameAges");
 				if (!a.has_value() || a.value() < 1 || a.value() > 8)
 					return refuse("timing frameAges: each age must be 1..8 vsyncs (measured)");
 				for (u32 seen_age : out.frame_ages)
@@ -4312,7 +4379,7 @@ static std::optional<VR::ProfileDB::ProjectionProfile> parseProjectionAxes(const
 		}
 		else
 		{
-			const std::optional<u32> age = StringUtil::FromChars<u32>(nodeVal(t["frameAge"]));
+			const std::optional<u32> age = parseWholeInt<u32>(nodeVal(t["frameAge"]), "frameAge");
 			if (!age.has_value() || age.value() < 1 || age.value() > 8)
 				return refuse("timing frameAge must be 1..8 vsyncs (measured)");
 			out.frame_age = age.value();
@@ -4329,7 +4396,7 @@ static std::optional<VR::ProfileDB::ProjectionProfile> parseProjectionAxes(const
 		}
 		if (t.has_child("readToDraw"))
 		{
-			const std::optional<u32> d = StringUtil::FromChars<u32>(nodeVal(t["readToDraw"]));
+			const std::optional<u32> d = parseWholeInt<u32>(nodeVal(t["readToDraw"]), "readToDraw");
 			if (!out.latch_first_draw)
 				return refuse("timing readToDraw belongs to `latch: firstDraw`");
 			if (!d.has_value() || d.value() > 8)
@@ -4338,7 +4405,7 @@ static std::optional<VR::ProfileDB::ProjectionProfile> parseProjectionAxes(const
 		}
 		if (t.has_child("writeToRead"))
 		{
-			const std::optional<u32> w = StringUtil::FromChars<u32>(nodeVal(t["writeToRead"]));
+			const std::optional<u32> w = parseWholeInt<u32>(nodeVal(t["writeToRead"]), "writeToRead");
 			if (!w.has_value() || w.value() > 8)
 				return refuse("timing writeToRead must be 0..8 vsyncs");
 			out.write_to_read = w.value();
@@ -4540,7 +4607,7 @@ static void parseProjectionScenes(const std::string_view serial, const ryml::Con
 			return {};
 		};
 		const auto op = [&](const char* key) -> std::optional<u32> {
-			const std::optional<u32> v = e.has_child(key) ? StringUtil::FromChars<u32>(nodeVal(e[key])) : std::nullopt;
+			const std::optional<u32> v = e.has_child(key) ? parseWholeInt<u32>(nodeVal(e[key]), key) : std::nullopt;
 			return (v.has_value() && v.value() <= 63) ? v : std::nullopt;
 		};
 		const std::optional<u32> yo = op("yawOp");
@@ -4656,7 +4723,7 @@ static std::optional<VR::ProfileDB::ProjectionProfile> parseProjection(const std
 		return std::nullopt;
 	}
 	const auto op_index = [&](const char* key, std::optional<u32>& dst) {
-		const std::optional<u32> v = StringUtil::FromChars<u32>(nodeVal(node[key]));
+		const std::optional<u32> v = parseWholeInt<u32>(nodeVal(node[key]), key);
 		if (!v.has_value() || v.value() > 63)
 		{
 			Console.ErrorFmt("(VR) ProfileDB: Serial '{}' projection.{} is not a camera.writes index; ignoring the "
@@ -4702,7 +4769,7 @@ static std::optional<VR::ProfileDB::ProjectionProfile> parseProjection(const std
 	}
 	if (node.has_child("frameAge"))
 	{
-		const std::optional<u32> v = StringUtil::FromChars<u32>(nodeVal(node["frameAge"]));
+		const std::optional<u32> v = parseWholeInt<u32>(nodeVal(node["frameAge"]), "frameAge");
 		if (!v.has_value() || v.value() < 1 || v.value() > 8)
 		{
 			Console.ErrorFmt("(VR) ProfileDB: Serial '{}' projection.frameAge must be 1..8 vsyncs (measured); ignoring "
@@ -5198,7 +5265,12 @@ bool VR::ProfileDB::parseProfile(const std::string_view serial, const ryml::Node
 				StereoSceneRule rule;
 				if (w.has_child("width"))
 				{
-					const std::optional<u32> wdt = StringUtil::FromChars<u32>(nodeVal(w["width"]));
+					const std::optional<u32> wdt = parseWholeInt<u32>(nodeVal(w["width"]), "width");
+					if (notWhole<u32>(nodeVal(w["width"])))
+					{
+						Console.WarningFmt("(VR) ProfileDB: Serial '{}' has a stereo scene whose when.width is not a whole number; skipping it.", serial);
+						continue;
+					}
 					if (wdt.has_value() && (wdt.value() == 1 || wdt.value() == 2 || wdt.value() == 4))
 						rule.width = static_cast<u8>(wdt.value());
 				}
@@ -6255,6 +6327,7 @@ static ScanResult scanProfiles()
 static u32 loadConversions(const std::vector<VR::ModFiles::File>& files)
 {
 	u32 added = 0;
+	std::vector<VR::ProfileDB::Profile> deferred;
 	for (const VR::ModFiles::File& f : files)
 	{
 		std::string why;
@@ -6314,6 +6387,19 @@ static u32 loadConversions(const std::vector<VR::ModFiles::File>& files)
 		profile.mod = std::move(id);
 		profile.source_path = f.path;
 		profile.from_user_folder = f.user;
+		profile.fallback = entry->fallback;
+		if (profile.fallback && !f.user)
+		{
+			Console.WarningFmt("(VR) ProfileDB: {}: fallback: is for a conversion in your own vrmods folder", f.path);
+			s_load_issues.push_back({f.path, "fallback: is for a conversion in your own vrmods folder"});
+			continue;
+		}
+
+		if (profile.fallback)
+		{
+			deferred.push_back(std::move(profile));
+			continue;
+		}
 
 		std::vector<VR::ProfileDB::Profile>& variants = s_profiles[serial];
 		const auto replaceable = [&f](const VR::ProfileDB::Profile& v) { return v.mod.has_value() && v.from_user_folder != f.user; };
@@ -6366,6 +6452,53 @@ static u32 loadConversions(const std::vector<VR::ModFiles::File>& files)
 		Console.WriteLnFmt("(VR) ProfileDB: {}: the conversion '{}' v{} (by {}) is a variant chosen by {} CRC(s).",
 			StringUtil::toUpper(serial), profile.mod->name, profile.mod->version, profile.mod->by, profile.crcs.size());
 		variants.push_back(std::move(profile));
+		added++;
+	}
+
+	const auto named = [](const VR::ProfileDB::Profile& v) {
+		return v.mod.has_value() ? fmt::format("{} (v{})", v.source_path, v.mod->version) : v.source_path;
+	};
+	std::map<std::pair<std::string, u32>, u32> fallback_lists;
+	for (VR::ProfileDB::Profile& fb : deferred)
+	{
+		const auto it = s_profiles.find(fb.serial);
+		if (it != s_profiles.end())
+		{
+			for (const VR::ProfileDB::Profile& v : it->second)
+			{
+				for (const u32 crc : v.crcs)
+				{
+					if (std::find(fb.crcs.begin(), fb.crcs.end(), crc) == fb.crcs.end())
+						continue;
+					Console.WriteLnFmt("(VR) ProfileDB: {} is a fallback: {} serves CRC {:08X}.", named(fb), named(v), crc);
+					fb.crcs.erase(std::remove(fb.crcs.begin(), fb.crcs.end(), crc), fb.crcs.end());
+				}
+			}
+		}
+		for (const u32 crc : fb.crcs)
+			fallback_lists[{fb.serial, crc}]++;
+	}
+	for (VR::ProfileDB::Profile& fb : deferred)
+	{
+		const std::string upper = StringUtil::toUpper(fb.serial);
+		std::vector<u32> clashed;
+		for (const u32 crc : fb.crcs)
+			if (fallback_lists[{fb.serial, crc}] > 1)
+				clashed.push_back(crc);
+		for (const u32 crc : clashed)
+		{
+			Console.ErrorFmt("(VR) ProfileDB: {}: CRC {:08X} is already listed for {}.", fb.source_path, crc, upper);
+			s_load_issues.push_back({fb.source_path,
+				fmt::format("CRC {:08X} is already listed by another variant of {} — a CRC may select only one", crc, upper)});
+			fb.crcs.erase(std::remove(fb.crcs.begin(), fb.crcs.end(), crc), fb.crcs.end());
+		}
+		if (fb.crcs.empty())
+			continue;
+		if (railsApplyTo(true))
+			railProfile(fb.serial, fb);
+		Console.WriteLnFmt("(VR) ProfileDB: {}: the conversion '{}' v{} (by {}) is a variant chosen by {} CRC(s).",
+			upper, fb.mod->name, fb.mod->version, fb.mod->by, fb.crcs.size());
+		s_profiles[fb.serial].push_back(std::move(fb));
 		added++;
 	}
 	return added;

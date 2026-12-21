@@ -287,7 +287,7 @@ SLUS-20062:
   fov:
     default: game
     levers:
-      - name: inCar
+      - name: fov-lever
         address: 0x00258F58
         encoding: f32hi
         readback: 0x00413438
@@ -295,8 +295,8 @@ SLUS-20062:
           model: degrees
           pairs: [[60.0, 60.0], [110.0, 110.0]]
     scenes:
-      - label: inCar-worldProjection
-        lever: inCar
+      - label: in-car
+        lever: fov-lever
         target: screen
         ramp: 0.0
         when: [ { address: 0x000F1244, equals: 0x3F800000, width: 4 } ]

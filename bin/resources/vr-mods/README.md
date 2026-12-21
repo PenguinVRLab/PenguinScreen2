@@ -101,7 +101,8 @@ or value refuses the file (logged) and the game is treated as one with network p
 a serial too; it wins over the shipped one. A shipped game marked `network: none` ships no mod whose `runs_in` lists
 `lan` or `online` (a build test checks it).
 
-Every number is hex. With the network adapter off a mod needs `offline`; with it on, `lan` or `online` (the emulator
+Every number is hex, and is read whole: nothing may follow its digits (`0x0038333X` is refused, not read as
+`0x0038333`). With the network adapter off a mod needs `offline`; with it on, `lan` or `online` (the emulator
 cannot tell the two apart at boot, so a mod listing one of them must check the game's own word, named in `gate`).
 Gate and role words are logged at runtime when they show a mode or role the mod excludes; nothing is switched off.
 On a LAN connection each emulator sends the other its applied mods, its timing settings (EE cycle rate and skip,
@@ -147,6 +148,26 @@ emulator also lists, yours serves that CRC, whatever the two files are named:
   (by folder and file name) does not load, and the log says `(VR) ProfileDB: <file>: CRC <crc> is already listed for
   <SERIAL>.` A conversion that lists a CRC the serial's own VR profile lists is refused the same way.
 
+**A fallback conversion (`fallback: true`).** A conversion in your folder may say `fallback: true` (exactly true or
+false; left out, false). It then serves a CRC only when no other file lists it, and never replaces anything:
+
+- A shipped conversion, a file of your own without `fallback:`, or the serial's own VR profile that lists the same CRC
+  serves it instead. The log says so in one line per CRC:
+  `(VR) ProfileDB: <fallback file> (v<its mod.version>) is a fallback: <the other file> serves CRC 3293EB6A.`
+- It keeps serving every CRC no other file lists. A fallback left with no CRC of its own is not loaded, and that is
+  not a load issue.
+- If two fallback files list one CRC and no other file does, neither serves it: each file gets an "is already listed"
+  load issue for that CRC and keeps every other CRC it lists. If another file also lists the CRC, that file serves
+  it and both fallbacks step aside, with no load issue. The order of the file names never changes the result.
+- A fallback never replaces anything by name: a fallback file with a shipped file's name, or the same mod at any
+  version, is left out and the shipped file loads.
+- A fallback file's `fixes:` apply only on the discs it serves.
+- A shipped file may not say `fallback: true`, and neither may a fix or a feature.
+- A launcher can write such a file for a mod version this emulator does not know yet, and leave it in place: once a
+  later version of the emulator ships its own file for that disc, the shipped one serves and the launcher's steps
+  aside. Older versions of the emulator ignore the key, so there the file replaces the shipped one as above, and when
+  two of your own files list one CRC the first by file name serves it.
+
 ## How a `vu1` patch is applied
 
 - **Shadow copy:** every VIF1 `MPG` upload updates a shadow of VU1 micro memory.
@@ -164,3 +185,19 @@ emulator also lists, yours serves that CRC, whatever the two files are named:
 Every vsync, for the running game: if every guard holds, each word that differs is written. Re-asserting
 each vsync is what makes a word survive a loader writing its data after the code, which a one-shot write does
 not. Nothing is restored on a game change: that memory belongs to the next program.
+
+## `at:` and `width:` (read, not applied yet)
+
+A fix may locate its words by a region of the game's memory instead of by `find:`, the form PenguinBox uses:
+
+```yaml
+    at: { address: 0x00123400, length: 0x40, sha256: <64 hex digits> }
+    ee:
+      - { offset: 0x0, value: 0x24020001 }
+      - { offset: 0x6, value: 0x1234, width: 2 }   # width 1, 2 or 4 (left out: 4), only under at:
+```
+
+`length` is 4 to 0x1000 bytes inside one 4 KiB page; `sha256` is the region's digest in the unchanged game, with the
+bytes the file's words write taken as zero. Words under `at:` say `offset:`, carry no `original:` and lie inside the
+region; a fix with `at:` has no `find:` and no `guards:`. This build reads such a file and checks it, but does not
+apply it yet: the log and the Mods menu say "Uses at:, which this build reads but does not apply yet".
